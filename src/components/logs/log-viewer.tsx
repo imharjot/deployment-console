@@ -257,8 +257,16 @@ export function LogViewer({ env, services, compact, toolbarStart, className, ini
   const compiled = parsed.ok ? parsed.q : null;
   useEffect(() => {
     if (!onQueryChange) return;
-    const t = setTimeout(() => onQueryChange(query), 400);
-    return () => clearTimeout(t);
+    const report = () => onQueryChange(query);
+    const t = setTimeout(report, 400);
+    // Leaving the field reports at once: the page puts the query in the URL, and a write after the click on a link would
+    // cancel the navigation that click started.
+    const el = root.current;
+    el?.addEventListener("focusout", report);
+    return () => {
+      clearTimeout(t);
+      el?.removeEventListener("focusout", report);
+    };
   }, [query, onQueryChange]);
 
   // A saved query: here when it is for this view, otherwise the page moves to its environment and services.

@@ -2,7 +2,7 @@
 // CloudWatch itself; these tests pin the rules that were learnt there.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ALWAYS, binFor, NEVER, PlanError, planQuery, ptrOffset } from "./logplan.ts";
+import { ALWAYS, binFor, LEVEL_NOTE, NEVER, PlanError, planQuery, ptrOffset } from "./logplan.ts";
 import { parseQuery } from "./logquery.ts";
 import type { Level } from "./loglevel.ts";
 
@@ -22,7 +22,7 @@ test("an empty query needs no commands and no filter", () => {
 });
 
 test("text is a case-insensitive literal, with slashes and regex characters escaped", () => {
-  assert.equal(plan("a/b.c").filter, "@message like /(?i)a\\/b\\.c/");
+  assert.equal(plan("a/b.c").filter, "@message like /(?iu)a\\/b\\.c/");
 });
 
 test("coalesce never takes more than the 10 arguments Insights allows", () => {
@@ -46,7 +46,7 @@ test("a parse name is defined once, however often its field is used", () => {
 });
 
 test("what CloudWatch can't run is refused with a sentence, not approximated", () => {
-  assert.throws(() => plan("/a(?=b)/"), PlanError);
+  assert.throws(() => plan("/(?<=a)b/"), PlanError);
   assert.throws(() => plan("/(a)\\1/"), PlanError);
 });
 
@@ -58,6 +58,53 @@ test("level ranges and durations with units work, and a comparison without a num
   assert.match(plan("duration:>2s").filter!, /> 2000/);
   const bad = parseQuery("status:>abc");
   assert.ok(!bad.ok && /needs a number/.test(bad.error));
+});
+
+test("no pattern is parsed twice, even when two fields share a name: CloudWatch can't compile that", () => {
+  const cmds = plan("duration:>1s took:>5ms responsetime:<9 path:/a url:/b").pre.filter((c) => c.startsWith("parse @message"));
+  const shapes = cmds.map((c) => c.replace(/\(\?<\w+>/g, "("));
+  assert.equal(new Set(shapes).size, shapes.length);
+});
+
+test("ispresent only ever takes a field: CloudWatch can't compile it around a function", () => {
+  for (const q of ["duration:>1s", "status:>=500", "a:b"]) assert.doesNotMatch(plan(q).filter!, /ispresent\(\w+\(/);
+});
+
+test("loops over alternatives are possessive: Java overflows its stack on them, and the query never ends", () => {
+  for (const q of ["msg:x", "user.id:1", "duration:>1s", "level:error"]) {
+    for (const cmd of plan(q).pre) assert.doesNotMatch(cmd, /"\]\*\+\)\*(?!\+)/, cmd);
+  }
+});
+
+test("equality is a pattern, because CloudWatch finds the texts 10 and 10.0 equal", () => {
+  assert.doesNotMatch(plan("amount:10").filter!, / = /);
+  assert.match(plan("amount:=10").filter!, /like \/\(\?iu\)\^10\\z\//);
+});
+
+test("lines without a level pass down to info: what is left out is named", () => {
+  assert.equal(plan("", 1).filter, undefined);
+  assert.match(plan("", 3).filter!, /^not \(lvraw in \[.*"debug".*\]\)$/);
+  assert.doesNotMatch(plan("", 3).filter!, /"info"/);
+  assert.match(plan("", 4).filter!, /^lvraw in \[.*"warn".*\]$/);
+});
+
+test("a result chosen by level says that stack traces are not in it", () => {
+  assert.equal(plan("level:error").note, LEVEL_NOTE);
+  assert.equal(plan("", 4).note, LEVEL_NOTE);
+  // Lines without a level are in these.
+  for (const [q, min] of [["timeout", 0], ["-level:info", 0], ["", 3]] as const) assert.equal(plan(q, min).note, undefined, q);
+});
+
+test("a term that ends in a backslash doesn't run on into the next one", () => {
+  for (const q of ["C:\\logs\\ done", "C:\\logs\\ OR /health", "/logs\\\\/ /done/", "path:*\\ msg:x\\"]) {
+    const p = plan(q);
+    for (const text of [...p.pre, p.filter!]) assert.doesNotMatch(text, /\\\\\/(?:[ ),]|$)/, q);
+  }
+});
+
+test("a filter too long for CloudWatch is refused before it is sent", () => {
+  assert.throws(() => plan(Array.from({ length: 40 }, (_, i) => `field${i}:>5`).join(" ")), /too long/);
+  assert.doesNotThrow(() => plan("status:>=500 duration:>1s level:error method:GET"));
 });
 
 test("a histogram stays within its bar count from five minutes to thirty days", () => {
