@@ -415,6 +415,13 @@ function makeSvc(E: Estate, env: EnvName, name: string, o: { desired?: number; n
     tasks: taskHistory(key, revs.map((r) => r.registeredAt + 30_000), desired),
     ...(o.net ? { net: o.net } : {}),
   };
+  // The deployments of the versions before it, as its events tell them: every deploy run on GitHub had one.
+  if (cfg.repo) {
+    svc.past = revs.slice(0, live).reverse().map((r) => ({
+      id: `ecs-svc/${Math.floor(rnd(`${key}:${r.revision}`) * 1e18)}`, status: "INACTIVE", rolloutState: "COMPLETED", taskDefinition: r.arn,
+      desired: 0, running: 0, pending: 0, failedTasks: 0, createdAt: r.registeredAt + 30_000, updatedAt: r.registeredAt + 120_000,
+    }));
+  }
   // Prod demo: a rollout that failed 12 minutes ago and was rolled back by the circuit breaker. ECS has stopped listing
   // it since; its events say what happened.
   if (key === "production/billing") {
@@ -422,7 +429,7 @@ function makeSvc(E: Estate, env: EnvName, name: string, o: { desired?: number; n
       id: "ecs-svc/failed-rollout", status: "INACTIVE", rolloutState: "FAILED", rolloutReason: CIRCUIT_BREAKER,
       taskDefinition: `${revs[live].arn.replace(/:\d+$/, "")}:${revs[live].revision + 1}`, desired: 0, running: 0, pending: 0, failedTasks: 3,
       createdAt: T0 - 17 * MIN, updatedAt: T0 - 12 * MIN,
-    }];
+    }, ...(svc.past ?? [])];
   }
   return svc;
 }
@@ -641,13 +648,14 @@ function rawService(E: Estate, s: MSvc, now: number): RawService {
   const up = !onBox || (starting && now - s.startAt! < START_MS) ? [] : s.tasks.flat().filter((t) => t.start <= now && now < (t.end ?? Infinity));
   const next = onBox && !up.length ? s.tasks.flat().filter((t) => t.end === undefined).slice(0, 1) : [];
   const running = up.length;
-  let health: RawTask["health"] = starting || (inProg && now - inProg.createdAt < 18_000) ? "UNKNOWN" : "HEALTHY";
   const hasHc = !!s.healthcheck;
-  if (!hasHc) health = "UNKNOWN";
+  // A new task hasn't reported yet; the one a rollout replaces stays healthy until it stops.
+  const waiting = (t: MTask) => starting || (!!inProg && t.start >= inProg.createdAt && now - inProg.createdAt < 18_000);
+  const healthOf = (t: MTask): RawTask["health"] => (hasHc && !waiting(t) ? "HEALTHY" : "UNKNOWN");
   const digests = Object.fromEntries(containersOf(s, td.image).map((c) => [c.name, digestOf(c.image)]));
   // A running task's ENI address and the digest its container runs (F18, F68); EC2 tasks run on the staging box.
   const live = (t: MTask, lastStatus: "RUNNING" | "PENDING"): RawTask => ({
-    id: t.id, taskDefinition: td.arn, lastStatus, desiredStatus: "RUNNING", health, hasHealthcheck: hasHc,
+    id: t.id, taskDefinition: td.arn, lastStatus, desiredStatus: "RUNNING", health: healthOf(t), hasHealthcheck: hasHc,
     startedAt: t.start, cpu: s.cpu, memory: s.memory, imageDigests: digests,
     ...(lastStatus === "RUNNING" && taskIp(s, t.id) ? { privateIp: taskIp(s, t.id) } : {}),
     ...(s.launch === "EC2" ? { host: BOX_ID } : {}),
@@ -670,7 +678,7 @@ function rawService(E: Estate, s: MSvc, now: number): RawService {
     tasks,
     taskDef: {
       arn: sd.arn, family: famOf(s), revision: sd.revision, image: sd.image, cpu: s.cpu, memory: s.memory,
-      memoryReservation: s.memoryReservation, networkMode: s.launch === "EC2" ? "host" : "awsvpc", launchTypes: [s.launch],
+      memoryLimit: s.launch === "EC2" ? Number(s.memory) : undefined, memoryReservation: s.memoryReservation, networkMode: s.launch === "EC2" ? "host" : "awsvpc", launchTypes: [s.launch],
       arch: s.kind === "console" ? "arm64" : undefined, // the console itself runs on Graviton in the demo
       healthcheck: s.healthcheck, ports: s.port ? [s.port] : [], logGroup: logGroup(s.env, s.name), registeredAt: sd.registeredAt,
       main: mainOf(s),
@@ -684,7 +692,10 @@ function rawService(E: Estate, s: MSvc, now: number): RawService {
       ...taskDefExtras(s),
     },
     targetGroupArns: s.tgArn ? [s.tgArn] : [],
+    ...(s.tgArn ? { servedBy: { [s.tgArn]: { container: mainOf(s), port: s.port ?? 0 } } } : {}),
+    minHealthyPercent: 0, // every rollout here stops the old task before it starts the new one
     circuitBreaker: true,
+    circuitBreakerRollback: true,
     createdAt: s.bornAt ?? T0 - 20 * 86_400_000,
     tags: tagsOf(s),
     securityGroups: s.net?.sgs ?? (s.env === "production" ? [PROD_SG[s.name]] : []),
@@ -917,7 +928,7 @@ function buildRuns(repo: string, now: number, back = 0): MRun[] {
   for (const branch of BRANCHES) {
     const list = pushes(repo, branch);
     // A live push on staging that restarts every 9 minutes (repos with a test workflow), so there is always
-    // something in progress to watch.
+    // something in progress to watch. It is tested and never deployed: no simulated service would run its commit.
     const liveAt = (Math.floor(now / (9 * MIN)) - back) * 9 * MIN;
     const live: Push | null = branch === STAGING_BRANCH && tested
       ? { sha: hex40(`${repo}:live:${liveAt}`), at: liveAt, title: pick(TITLES, rnd(`${liveAt}${repo}`)), author: AUTHORS[0], failed: false }
@@ -928,7 +939,7 @@ function buildRuns(repo: string, now: number, back = 0): MRun[] {
         const id = 17_000_000_000 + (strHash(`${repo}:${branch}:${p.sha}:${wf.name}`) % 900_000_000);
         const failJob = p.failed && wf.name !== "deploy" ? 0 : -1;
         const isDeploy = wf.name === "deploy";
-        if (isDeploy && p.failed) continue;
+        if (isDeploy && (p.failed || p === live)) continue;
         const start = p.at + offset * 1000 + wi * 2000;
         if (!isDeploy) offset = Math.max(...wf.jobs.map((j) => j.steps.reduce((a, s) => a + s.secs, 0))) + 8;
         out.push({
@@ -956,10 +967,10 @@ function buildRuns(repo: string, now: number, back = 0): MRun[] {
     const done = now - m.startedAt >= total;
     m.run.status = now < m.startedAt ? "queued" : done ? "completed" : "in_progress";
     m.run.conclusion = done ? (m.failAt ? "failure" : "success") : null;
-    m.run.createdAt = new Date(m.startedAt).toISOString();
+    m.run.startedAt = new Date(m.startedAt).toISOString(); // this attempt; createdAt stays with the first, as on GitHub
     m.run.updatedAt = new Date(Math.min(now, m.startedAt + total)).toISOString();
   }
-  return out.filter((m) => m.startedAt <= now + 60_000).sort((a, b) => b.startedAt - a.startedAt);
+  return out.filter((m) => m.startedAt <= now + 60_000).sort((a, b) => b.run.createdAt.localeCompare(a.run.createdAt));
 }
 
 function jobsOf(m: MRun, now: number): CiJob[] {
@@ -1130,7 +1141,7 @@ function simulatedCloud(region: string): Cloud {
       const s = [...E.svcs.values()].find((x) => famOf(x) === family);
       if (!s) return [];
       return [...s.revs].reverse().map<RawRevision>((r) => ({
-        arn: r.arn, revision: r.revision, image: r.image, registeredAt: r.registeredAt, status: "ACTIVE", containers: containersOf(s, r.image),
+        arn: r.arn, revision: r.revision, image: r.image, registeredAt: r.registeredAt, status: "ACTIVE", cpu: s.cpu, memory: s.memory, containers: containersOf(s, r.image),
       }));
     },
     async imageTags(repository) {
@@ -1154,6 +1165,13 @@ function simulatedCloud(region: string): Cloud {
         }
       }
       return { exists: false };
+    },
+    async imagesExist(repository, refs) {
+      return Promise.all(refs.map((ref) => this.imageExists(repository, ref)));
+    },
+    async alarmsFiring() {
+      const { simAlarms } = await import("./providers/mock/alarms.ts");
+      return { metric: (await simAlarms(E.region)).metric.filter((a) => a.StateValue === "ALARM"), composite: [] };
     },
     async events(cluster, service) {
       const s = svcOf(E, envOfCluster(E, cluster) ?? cluster, service);
@@ -1216,6 +1234,9 @@ function simulatedCloud(region: string): Cloud {
       if (!Object.hasOwn(E.rds, id)) throw Object.assign(new Error("DBInstanceNotFound"), { name: "DBInstanceNotFoundFault" });
       E.rds[id] = { ...E.rds[id], ...(action === "stop" ? { state: "stopping", to: "stopped" } : { state: "starting", to: "available" }), at: now + 20_000 };
       return `mock-${now.toString(36)}`;
+    },
+    async logGroup(name) {
+      return { retentionDays: logGroupOf(E, name).retentionDays };
     },
     async logStreams(group, prefix) {
       return logStreams(logGroupOf(E, group), prefix);
@@ -1531,8 +1552,12 @@ export function mockCi(born?: number): Ci {
 function simulatedCi(): Ci {
   return {
     kind: "mock",
-    async runs(repo, branch, limit) {
-      return buildRuns(repo, Date.now()).filter((m) => !branch || m.run.branch === branch).slice(0, limit).map((m) => m.run);
+    async runs(repo, branch, limit, { status, from = 0, to = Infinity } = {}) {
+      const wanted = ({ run }: MRun) => {
+        const at = Math.floor(Date.parse(run.createdAt) / 1000) * 1000;
+        return (!branch || run.branch === branch) && (!status || run.status === status || run.conclusion === status) && at >= from && at <= to;
+      };
+      return buildRuns(repo, Date.now()).filter(wanted).slice(0, limit).map((m) => m.run);
     },
     async run(repo, id) {
       return findRun(repo, id).run;

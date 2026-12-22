@@ -19,10 +19,8 @@ export { LEVELS, levelOf, type Level };
 export interface QueryState {
   q: Compiled | null;
   minLevel: Level;
-  range: [number, number] | null; // time window from the histogram brush
-  mode: "filter" | "highlight";
 }
-const NO_QUERY: QueryState = { q: null, minLevel: 0, range: null, mode: "filter" };
+const NO_QUERY: QueryState = { q: null, minLevel: 0 };
 
 // What a line costs in memory, roughly: UTF-16 text plus its slots in the parallel arrays.
 export const lineBytes = (m: string) => m.length * 2 + 40;
@@ -32,7 +30,7 @@ export function defaultMaxBytes(): number {
 }
 
 // Where a page's lines come from: LogLine[1] is an index into a list of these. A bare name is a stream without a service.
-export type LineSource = string | { stream: string; service?: string };
+export type LineSource = string | { stream: string; group?: string; service?: string; container?: string };
 
 // A line that continues another (a stack frame) belongs to the one before it only when both were written together.
 const CONTINUES_MS = 1000;
@@ -75,13 +73,14 @@ export class LogStore {
   level: Level[] = []; // what the line itself declares; 0 when it declares nothing
   streams: string[] = [];
   services: (string | undefined)[] = []; // the service of each stream, when the reader named it
+  containers: (string | undefined)[] = []; // and its container
+  groups: (string | undefined)[] = []; // and its log group: two groups can have a stream of the same name
   dropped = 0; // lines trimmed from the front since creation
   // What a continuation line takes from the line it continues; -1 for a line that stands on its own.
   private carry: number[] = [];
   private shown: number[] = []; // per line, only while something filters: hidden, a match, or carried by a match
   private qs: QueryState = NO_QUERY;
   private index: number[] | null = null; // visible line indices when anything filters
-  matchRows: number[] = []; // visible row numbers of query matches (for n / N navigation)
   private streamIds = new Map<string, number>();
   private newest = 0; // ids of appended lines count up, of older pages down: "arrived since" is a comparison
   private oldest = 0;
@@ -147,12 +146,6 @@ export class LogStore {
     const i = lowerBound(this.ts, ts);
     return Math.min(this.index ? lowerBound(this.index, i) : i, Math.max(0, this.visibleCount - 1));
   }
-  // The position in matchRows of the next match after a row (1) or the last one before it (-1); undefined when there is none.
-  matchFrom(row: number, dir: 1 | -1): number | undefined {
-    const at = dir === 1 ? lowerBound(this.matchRows, row + 1) : lowerBound(this.matchRows, row) - 1;
-    return at >= 0 && at < this.matchRows.length ? at : undefined;
-  }
-
   // The level to draw a line with: its own, else that of the line it continues.
   levelAt(i: number): Level {
     return (this.level[i] || Math.max(0, this.carry[i])) as Level;
@@ -170,14 +163,17 @@ export class LogStore {
 
   private streamsOf(sources: LineSource[]): number[] {
     return sources.map((s) => {
-      const { stream, service } = typeof s === "string" ? { stream: s, service: undefined } : s;
-      let id = this.streamIds.get(stream);
+      const { stream, group, service, container }: Exclude<LineSource, string> = typeof s === "string" ? { stream: s } : s;
+      const key = `${group ?? ""}:${stream}`; // neither name can hold a colon
+      let id = this.streamIds.get(key);
       if (id === undefined) {
         id = this.streams.length;
         this.streams.push(stream);
-        this.streamIds.set(stream, id);
+        this.groups.push(group);
+        this.streamIds.set(key, id);
       }
       this.services[id] ??= service;
+      this.containers[id] ??= container;
       return id;
     });
   }
@@ -283,8 +279,8 @@ export class LogStore {
     const end = this.inherit(from, from + id.length);
     // A late error can also bring out frames held behind it: they leave the old count here and enter the new one below.
     if (this.index) for (let i = from + id.length; i < end; i++) if (this.id[i] > this.seenId && this.shown[i - add.length] !== HIDDEN) unseen--;
-    if (this.active()) {
-      if (this.index) this.shown = replaced(this.shown, from, to, new Array<number>(id.length).fill(HIDDEN));
+    if (this.index) {
+      this.shown = replaced(this.shown, from, to, new Array<number>(id.length).fill(HIDDEN));
       this.reindex(from, end, add.length);
     }
     this.unseenCount = unseen + this.unseenIn(from, this.index ? end : from + id.length);
@@ -315,16 +311,11 @@ export class LogStore {
 
   // Judge lines from…to again after `grown` lines were added among them; the rows behind them keep their verdict and move.
   private reindex(from: number, to: number, grown: number) {
-    const rows = this.index;
-    const a = rows ? lowerBound(rows, from) : from, b = rows ? lowerBound(rows, to - grown) : to - grown;
-    const behind = rows ? rows.slice(b) : [];
-    const matchesBehind = this.matchRows.slice(lowerBound(this.matchRows, b));
-    if (rows) rows.length = a;
-    this.matchRows.length = lowerBound(this.matchRows, a);
+    const rows = this.index!;
+    const behind = rows.slice(lowerBound(rows, to - grown));
+    rows.length = lowerBound(rows, from);
     for (let i = from; i < to; i++) this.consider(i);
-    const moved = rows ? rows.length - b : grown;
-    if (rows) for (const i of behind) rows.push(i + grown);
-    for (const r of matchesBehind) this.matchRows.push(r + moved);
+    for (const i of behind) rows.push(i + grown);
   }
 
   private trim(): number {
@@ -338,12 +329,10 @@ export class LogStore {
     while (held > this.maxBytes && n < this.msg.length) held -= lineBytes(this.msg[n++]);
     if (!n) return 0;
     this.leftUntil = Math.max(this.leftUntil, this.ts[n - 1]);
-    const rows = this.index ? lowerBound(this.index, n) : n;
     if (this.index) {
-      this.index = this.index.slice(rows).map((i) => i - n);
+      this.index = this.index.slice(lowerBound(this.index, n)).map((i) => i - n);
       this.shown.splice(0, n);
     }
-    this.matchRows = this.matchRows.slice(lowerBound(this.matchRows, rows)).map((r) => r - rows);
     for (const a of [this.id, this.ts, this.stream, this.msg, this.level, this.carry]) a.splice(0, n);
     this.bytes = held;
     this.dropped += n;
@@ -353,7 +342,7 @@ export class LogStore {
 
   private active() {
     const q = this.qs;
-    return !!(q.q || q.minLevel || q.range);
+    return !!(q.q || q.minLevel);
   }
 
   private isVisible(i: number) {
@@ -370,32 +359,25 @@ export class LogStore {
   }
   private passes(i: number, level: Level) {
     const q = this.qs;
-    return (!q.minLevel || passesMin(level, q.minLevel)) && (q.mode === "highlight" || this.hit(i, level));
+    return (!q.minLevel || passesMin(level, q.minLevel)) && this.hit(i, level);
   }
 
-  // Place line i: visible or not, match or not. Called in time order. A line that doesn't pass on its own level but does
+  // Place line i, while something filters: visible or not, match or not. Called in time order. A line that doesn't pass on its own level but does
   // with the level it inherits is shown with the line it continues, and isn't a match.
   private consider(i: number) {
-    const q = this.qs;
-    const inRange = !q.range || (this.ts[i] >= q.range[0] && this.ts[i] <= q.range[1]);
     let how = HIDDEN;
-    if (inRange && this.passes(i, this.level[i])) how = MATCH;
-    else if (inRange && this.carry[i] > 0 && this.passes(i, this.carry[i] as Level)) how = CARRIED;
-    if (this.index) {
-      this.shown[i] = how;
-      if (how === HIDDEN) return;
-      this.index.push(i);
-    }
-    if (q.q && how === MATCH && (q.mode === "filter" || this.hit(i, this.level[i]))) this.matchRows.push(this.index ? this.index.length - 1 : i);
+    if (this.passes(i, this.level[i])) how = MATCH;
+    else if (this.carry[i] > 0 && this.passes(i, this.carry[i] as Level)) how = CARRIED;
+    this.shown[i] = how;
+    if (how !== HIDDEN) this.index!.push(i);
   }
 
   setQuery(next: Partial<QueryState>) {
     this.qs = { ...this.qs, ...next };
-    this.matchRows = [];
-    const needIndex = !!(this.qs.minLevel || this.qs.range || (this.qs.q && this.qs.mode === "filter"));
-    this.index = needIndex ? [] : null;
-    this.shown = needIndex ? new Array<number>(this.size).fill(HIDDEN) : [];
-    if (this.active()) for (let i = 0; i < this.size; i++) this.consider(i);
+    const on = this.active();
+    this.index = on ? [] : null;
+    this.shown = on ? new Array<number>(this.size).fill(HIDDEN) : [];
+    if (on) for (let i = 0; i < this.size; i++) this.consider(i);
     this.unseenCount = this.unseenIn(0, this.size);
   }
 
@@ -474,6 +456,8 @@ export class LogStore {
     this.clearedUntil = -Infinity;
     this.streams = [];
     this.services = [];
+    this.containers = [];
+    this.groups = [];
     this.streamIds.clear();
   }
 
@@ -498,7 +482,6 @@ export class LogStore {
     this.level = [];
     this.carry = [];
     this.shown = [];
-    this.matchRows = [];
     if (this.index) this.index = [];
     this.markSeen();
   }

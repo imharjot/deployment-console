@@ -54,3 +54,7 @@ test("plain text passes through without terminal colours", () => {
   assert.equal(prettyLine("\x1b[31mERROR\x1b[0m boom"), "ERROR boom");
   assert.equal(prettyLine('{"msg":"\\u001b[32mready\\u001b[0m"}'), "ready");
 });
+
+test("a number longer than a double holds is shown with the line's digits, also inside an object", () => {
+  assert.equal(prettyLine('{"msg":"order paid","orderId":7215489345123456789,"o":{"id":-7215489345123456789}}'), 'order paid  orderId=7215489345123456789  o={"id":-7215489345123456789}');
+});

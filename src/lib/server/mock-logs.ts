@@ -7,6 +7,9 @@
 // - DescribeLogStreams' last event is 8 to 22 minutes behind.
 // - Insights returns lines of one millisecond in no particular order.
 // Pure of the account's state: mock.ts says which containers write where, and since when.
+import { commandsIn } from "../insights-text.ts";
+import { extract } from "../logfields.ts";
+import { parseQuery } from "../logquery.ts";
 import { levelOf, rawLevel, type Level } from "../loglevel.ts";
 import type { InsightsResult } from "../types.ts";
 import type { EventsPage, FilterLogsPage, FilterLogsQuery, InsightsQuery, LogEventsQuery, SimLine, StreamInfo } from "./sources.ts";
@@ -299,7 +302,7 @@ const cellOf = (ts: number) => Math.floor(ts / CELL);
 // ---------- the CloudWatch Logs API ----------
 
 // CloudWatch filter pattern subset: "exact phrase", term (AND), ?term (OR group), -term, { $.field op value }.
-export function cwPattern(p?: string): ((m: string) => boolean) | undefined {
+function cwPattern(p?: string): ((m: string) => boolean) | undefined {
   if (!p?.trim()) return undefined;
   const t = p.trim();
   const json = /^\{\s*\$\.([\w.]+)\s*(=|!=|>=|<=|>|<)\s*("?)([^"}]*)\3\s*\}$/.exec(t);
@@ -448,14 +451,59 @@ function pointer(l: Asked): string {
   return Buffer.from(bytes).toString("base64");
 }
 
-type Question = { match: (l: SimLine) => boolean; binMs?: number; rows?: (found: SimLine[]) => Record<string, string>[]; column?: string };
+// The commands the simulation runs. Anything else is refused, as CloudWatch does with a word it doesn't know: an answer that
+// left a command out would look like a result.
+const RUNS = new Set(["fields", "filter", "stats", "sort", "limit", "parse"]);
 
-// Query text a person typed, as far as the simulation goes: filter @message like /re/ or "text", a level filter,
-// stats count(*) by bin(…), and the request-performance statistics over Caddy's access log.
-function questionOf(text: string): Question {
+type Question = { limit?: number; match: (l: SimLine) => boolean; binMs?: number; rows?: (found: SimLine[]) => Record<string, string>[]; column?: string; count?: string };
+
+// A table's rows by `sort x desc`, numbers as numbers.
+function sorted(rows: Record<string, string>[], text: string) {
+  const key = /sort\s+([\w.@]+)\s+desc/i.exec(text)?.[1];
+  return key ? rows.sort((a, b) => Number(b[key]) - Number(a[key]) || (b[key] > a[key] ? 1 : -1)) : rows;
+}
+
+// Query text a person typed, as far as the simulation goes: the page's own filter (the console leaves it in a comment, "# where
+// …"), filter @message like /re/ or "text", a level filter, stats count(*) in all, by bin(…) or by a field, chosen fields, and the
+// request-performance statistics over Caddy's access log.
+function questionOf(whole: string): Question {
+  // The commands between the comments say the same for CloudWatch, in patterns only its engine runs.
+  const where = /^# where (.*)\n[^]*?^# end of where$/m.exec(whole);
+  const text = where ? whole.replace(where[0], "") : whole;
+  const commands = commandsIn(text), odd = commands.find((c) => !RUNS.has(c.word));
+  if (odd) {
+    const before = text.slice(0, odd.start).split("\n");
+    throw new Error(`unexpected symbol found ${odd.word} at line ${before.length} and position ${before.at(-1)!.length}`);
+  }
+  const limit = Number(/^\s*limit\s+(\d+)/i.exec(commands.filter((c) => c.word === "limit").map((c) => text.slice(c.start, c.end)).at(-1) ?? "")?.[1]) || undefined;
+  return { ...answerOf(text, where?.[1] ?? ""), limit };
+}
+
+function answerOf(text: string, filter: string): Question {
+  const parsed = parseQuery(filter);
+  const asked = parsed.ok ? parsed.q : null;
+  const passes = (l: SimLine) => !asked || asked.test({ msg: l.msg, level: l.level, stream: l.stream, service: l.service });
+  const by = /stats\s+count\(\*\)\s+as\s+(\w+)\s+by\s+([\w.]+)(?![\w.(])/i.exec(text);
+  const chosen = /^[\s|]*fields\s+([^|\n]+)/i.exec(text)?.[1].split(",").map((f) => f.trim());
+  if (by || (chosen && !chosen.includes("@message"))) {
+    const field = (l: SimLine, f: string) => (f === "@timestamp" ? insightsTime(l.ts) : f === "@logStream" ? l.stream : extract(l.msg, f));
+    const present = /ispresent\(([\w.]+)\)/i.exec(text)?.[1];
+    return {
+      match: (l) => passes(l) && (!present || extract(l.msg, present) !== undefined),
+      rows(found) {
+        if (!by) return sorted(found.map((l) => Object.fromEntries(chosen!.flatMap((f) => (field(l, f) === undefined ? [] : [[f, field(l, f)!]])))), text);
+        const n = new Map<string, number>();
+        for (const l of found) n.set(field(l, by[2]) ?? "", (n.get(field(l, by[2]) ?? "") ?? 0) + 1);
+        return sorted([...n].map(([v, k]): Record<string, string> => ({ ...(v ? { [by[2]]: v } : {}), [by[1]]: String(k) })), text);
+      },
+    };
+  }
+  const total = /stats\s+count\(\*\)(?:\s+as\s+(\w+))?\s*(?:\||$)/i.exec(text);
+  if (total) return { match: passes, rows: (found) => [{ [total[1] ?? "count(*)"]: String(found.length) }] };
   const bin = /by\s+bin\((\d+)([smh])\)/i.exec(text);
   const binMs = bin ? Number(bin[1]) * (bin[2] === "h" ? HOUR : bin[2] === "m" ? MIN : SEC) : undefined;
   const column = bin ? `bin(${bin[1]}${bin[2]})` : undefined;
+  const count = /stats\s+count\(\*\)\s+as\s+(\w+)/i.exec(text)?.[1];
   const only5xx = /status\s*>=\s*500/.test(text);
   if (binMs && column && (/pct\(duration/.test(text) || only5xx)) {
     const byHost = /request\.host/.test(text.split(/\bby\b/i)[1] ?? "");
@@ -476,7 +524,7 @@ function questionOf(text: string): Question {
             [column]: insightsTime(Number(t)), ...(byHost ? { "request.host": host } : {}),
             ...(only5xx
               ? { e: String(d.length) }
-              : { n: String(d.length), avg: String(d.reduce((a, b) => a + b, 0) / d.length), p50: pct(d, 50), p90: pct(d, 90), p99: pct(d, 99) }),
+              : { n: String(d.length), avg: String(d.reduce((a, b) => a + b, 0) / d.length), p50: pct(d, 50), p90: pct(d, 90), p95: pct(d, 95), p99: pct(d, 99) }),
           };
         });
       },
@@ -490,7 +538,7 @@ function questionOf(text: string): Question {
     const x = new RegExp(re[1], re[2].replace(/[^ims]/g, ""));
     test = (m) => x.test(m);
   }
-  return { match: (l) => test(l.msg) && (!levelErr || l.level >= 5), ...(bin && /stats\s+count\(\*\)/i.test(text) ? { binMs, column } : {}) };
+  return { match: (l) => passes(l) && test(l.msg) && (!levelErr || l.level >= 5), ...(bin && /stats\s+count\(\*\)/i.test(text) ? { binMs, column, count } : {}) };
 }
 
 interface Query { readyAt: number; result?: InsightsResult }
@@ -505,7 +553,8 @@ function lineRows(found: Asked[], limit: number): Record<string, string>[] {
     .map((l) => ({ "@timestamp": insightsTime(l.ts), "@message": l.msg, "@logStream": l.stream, "@log": l.log, "@ptr": pointer(l) }));
 }
 
-async function run(q: Query, groups: SimGroup[], ask: Question, raw: boolean, start: number, end: number, limit: number, now: number) {
+async function run(q: Query, groups: SimGroup[], ask: Question, raw: boolean, start: number, end: number, most: number | undefined, now: number) {
+  const limit = most ?? ask.limit ?? 10_000; // the one beside the text goes before the one in it, as with CloudWatch
   const stats = { recordsMatched: 0, recordsScanned: 0, bytesScanned: 0 };
   const kept: Asked[] = [];
   const counts = new Map<string, number>();
@@ -540,18 +589,25 @@ async function run(q: Query, groups: SimGroup[], ask: Question, raw: boolean, st
     rows = [...counts].map(([k, n]): Record<string, string> => {
       const [at, lvraw] = k.split("|");
       const t = insightsTime(Number(at));
-      return ask.column ? { [ask.column]: t, "count(*)": String(n) } : { t, ...(lvraw ? { lvraw } : {}), n: String(n) };
+      return ask.column ? { [ask.column]: t, [ask.count ?? "count(*)"]: String(n) } : { t, ...(lvraw ? { lvraw } : {}), n: String(n) };
     });
     rows.sort((a, b) => (Object.values(a)[0] < Object.values(b)[0] ? 1 : -1));
   } else rows = lineRows(kept, limit);
   q.result = { status: "Complete", rows: rows.slice(0, limit), stats };
 }
 
+// A query a person typed. What the console puts in front of it, the services and the window, is not the question.
+function asked(text: string): Question {
+  const [own, from, to] = /^(?:filter \(@log like [^\n]*\n\| )?filter toMillis\(@timestamp\) >= (\d+) and toMillis\(@timestamp\) <= (\d+)\n\| /.exec(text) ?? [""];
+  const q = questionOf(text.slice(own.length));
+  return own ? { ...q, match: (l) => l.ts >= Number(from) && l.ts <= Number(to) && q.match(l) } : q;
+}
+
 // The query runs on; insightsResults says "Running" until it is done, and for the first 900 ms.
-export function insightsStart(groups: SimGroup[], query: InsightsQuery, start: number, end: number, limit: number, now = Date.now()): string {
+export function insightsStart(groups: SimGroup[], query: InsightsQuery, start: number, end: number, limit?: number, now = Date.now()): string {
   let ask: Question;
   try {
-    ask = query.simulate ?? questionOf(query.text);
+    ask = query.simulate ?? asked(query.text);
   } catch (e) {
     throw fail("MalformedQueryException", (e as Error).message);
   }

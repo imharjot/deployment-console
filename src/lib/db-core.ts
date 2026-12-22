@@ -205,6 +205,18 @@ export const MIGRATIONS: Statement[][] = [
     addColumn("users", "totp_last_step BIGINT"),
     addColumn("users", "totp_recovery TEXT"),
   ],
+  // 9: what happened to ECS services (src/lib/server/changes.ts). ECS keeps the newest 100 events of a service and lists a
+  // deployment only until it is replaced; the console keeps both. `cluster` is the ARN, so two accounts never mix.
+  [
+    `CREATE TABLE IF NOT EXISTS ecs_events (cluster TEXT NOT NULL, service TEXT NOT NULL, id TEXT NOT NULL, at BIGINT NOT NULL,
+      message TEXT NOT NULL, PRIMARY KEY (cluster, service, id))`,
+    `CREATE INDEX IF NOT EXISTS ecs_events_at ON ecs_events(cluster, at)`,
+    `CREATE TABLE IF NOT EXISTS ecs_deployments (cluster TEXT NOT NULL, service TEXT NOT NULL, id TEXT NOT NULL, started_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL, state TEXT NOT NULL, revision INTEGER, sha TEXT, reason TEXT, PRIMARY KEY (cluster, service, id))`,
+  ],
+  // 10: what a stored state change is worth. exact = the console was watching when it happened (else it is only when it
+  // first looked); serving = 0 while a deployment leaves nothing running. Older rows hold neither.
+  [addColumn("state_changes", "exact INTEGER"), addColumn("state_changes", "serving INTEGER")],
 ];
 
 export const sqlFor = (s: Statement, kind: Db["kind"]) => (typeof s === "string" ? s : s[kind]);

@@ -48,7 +48,7 @@ const DROPPED = [
   "__consoleCloud", "__consoleClouds", "__consoleCi", // sources.ts: the Clouds and the CI source, with their SDK clients
   "__consoleBilling", "__consoleCosts", "__consoleCostsInflight", // billing.ts: the source and the costs snapshot
   "__consoleEnabledRegions", // regions.ts: the account's enabled regions (all-enabled)
-  "__consoleRegionErrors", // discovery.ts: regions skipped for a minute after failing
+  "__consoleRegionErrors", "__consoleRegionClusters", // discovery.ts: regions skipped for a minute after failing, and the clusters each last named
   "__consoleInventory", // inventory.ts: runs, the built map, the account id, activity metrics
   "__computeEcsHosts", "__computeEks", "__consoleEnvFilesDeniedUntil", "__ecsImagePlans", // providers' hints
 ];

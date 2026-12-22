@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Level } from "./loglevel.ts";
-import { parseQuery, type LineCtx } from "./logquery.ts";
+import { andTerms, barIn, parseQuery, type LineCtx } from "./logquery.ts";
 
 const pino = (o: Record<string, unknown>, level: Level = 3, stream = "ecs/api/abc"): LineCtx => ({ msg: JSON.stringify(o), level, stream });
 const text = (msg: string, level: Level = 0, stream = "ecs/worker/def"): LineCtx => ({ msg, level, stream });
@@ -86,13 +86,8 @@ test("errors carry a position; empty query is null", () => {
   assert.deepEqual(parseQuery("   "), { ok: true, q: null });
 });
 
-test("highlight covers positive terms only", () => {
-  const c = q('smtp -health "rate limited" /ret\\w+/ status:200');
-  assert.ok(c.highlight!.test("SMTP"));
-  assert.ok(c.highlight!.test("rate limited"));
-  assert.ok(c.highlight!.test("retry"));
-  assert.ok(!c.highlight!.test("health"));
-  assert.deepEqual(c.fields, ["status"]);
+test("the fields a query reads are listed", () => {
+  assert.deepEqual(q('smtp -health "rate limited" status:200').fields, ["status"]);
 });
 
 const finds = (query: string, msg: string) => q(query).test(text(msg));
@@ -217,4 +212,19 @@ test("200k lines filter in well under a second", () => {
   const ms = performance.now() - t0;
   assert.ok(n > 2000);
   assert.ok(ms < 1500, `took ${ms}ms`);
+});
+
+test("the conditions of a filter, as they were typed; alternatives are one", () => {
+  assert.deepEqual(andTerms('a "b c" -d NOT (e OR f)  AND path:/x|y  -"g h"'), ["a", '"b c"', "-d", "NOT (e OR f)", "path:/x|y", '-"g h"']);
+  assert.deepEqual(andTerms(" a OR b "), ["(a OR b)"]);
+  assert.deepEqual(andTerms("(a OR b)"), ["(a OR b)"]);
+  assert.deepEqual(andTerms("((a) b) handler(ctx)"), ["((a) b)", "handler(ctx)"]);
+});
+
+test("a filter ends at the first bar outside quotes and regular expressions", () => {
+  const end = (s: string) => (barIn(s) < 0 ? s : s.slice(0, barIn(s)));
+  assert.equal(end('"a | b" msg:"c | d" /e | f/i handler(a) | stats'), '"a | b" msg:"c | d" /e | f/i handler(a) ');
+  assert.equal(end("level:>=error|stats"), "level:>=error");
+  assert.equal(end("/health | stats"), "/health ");
+  for (const s of ["a b", '"open | quote']) assert.equal(barIn(s), -1);
 });

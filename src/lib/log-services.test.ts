@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { defaultLogServices, pagesOwnChoice, type LogService } from "./log-services.ts";
+import { defaultLogServices, pagesOwnChoice, shownServices, type LogService } from "./log-services.ts";
 
 const list: LogService[] = [
   { id: "console", name: "Admin console", state: "DEGRADED", self: true },
@@ -25,6 +25,21 @@ test("the console's own service is only a last resort", () => {
   assert.deepEqual(defaultLogServices(list.slice(0, 1), []), ["console"]);
   assert.deepEqual(defaultLogServices(list, ["console"]), ["console"], "unless it was chosen");
   assert.deepEqual(defaultLogServices([], ["api"]), []);
+});
+
+test("the link's services are shown when they exist, else the ones read last, else the default", () => {
+  const with2 = [...list, { id: "pay", name: "Pay", containers: [{ name: "app" }, { name: "proxy", why: "another log driver" }] }];
+  const last = () => ["api"];
+  assert.deepEqual(shownServices(with2, ["pay/app", "old", "pay/proxy"], last), { ids: ["pay/app"], gone: ["old", "pay/proxy"], chosen: true });
+  assert.deepEqual(shownServices(with2, ["old"], last), { ids: ["api"], gone: ["old"], chosen: false });
+  assert.deepEqual(shownServices(with2, [], () => ["old"]), { ids: ["worker"], gone: [], chosen: false });
+});
+
+test("no list, or an empty one, never takes away the services a link names", () => {
+  for (const none of [undefined, []]) {
+    assert.deepEqual(shownServices(none, ["api"], () => ["worker"]), { ids: ["api"], gone: [], chosen: true });
+    assert.deepEqual(shownServices(none, [], () => ["worker"]), { ids: [], gone: [], chosen: false });
+  }
 });
 
 test("the page's own choice isn't remembered, until a person makes it theirs", () => {

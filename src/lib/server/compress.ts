@@ -8,7 +8,7 @@ const MIN_BYTES = 1024; // below this the headers cost more than gzip saves
 const gzipAsync = promisify(gzip); // on zlib's thread pool: a 400 KB map takes about 4 ms and never blocks a request
 
 // Whether an Accept-Encoding header takes gzip: listed (or "*") and not refused with q=0.
-export function acceptsGzip(header: string | null): boolean {
+function acceptsGzip(header: string | null): boolean {
   return (header ?? "").split(",").some((part) => {
     const [name, ...params] = part.trim().toLowerCase().split(";");
     return (name.trim() === "gzip" || name.trim() === "*") && !params.some((p) => /^\s*q\s*=\s*0(\.0*)?\s*$/.test(p));

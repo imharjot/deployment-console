@@ -1,11 +1,13 @@
 import { envOf, handle, json, readJson, userOf } from "@/lib/server/http";
-import { insightsStart, servicesParam } from "@/lib/server/logs";
+import { groupScope, servicesScope, startQuery } from "@/lib/server/logs";
 
-// Read-only query; POST only because the query text can be long. Log groups are fixed server-side. Rate-limited per
-// person and across the console; the id it returns is readable only by whoever started it (or an admin).
+// A query someone wrote, in Logs Insights' own language. Read-only; POST only because the text can be long. The log groups
+// follow from the services (or ?group's key), never from the text. Limited per person and across the console; the id it
+// returns is readable only by whoever started it (or an admin).
 export const POST = handle(async (req) => {
   const user = userOf(req);
-  const b = await readJson(req);
-  const env = envOf(b.env);
-  return json(await insightsStart(await servicesParam(env, Array.isArray(b.services) ? b.services.join(",") : b.services), String(b.query ?? ""), Number(b.start), Number(b.end), user));
+  const b = await readJson(req, 20_000);
+  const services = Array.isArray(b.services) ? b.services.join(",") : typeof b.services === "string" ? b.services : null;
+  const scope = await (typeof b.group === "string" && b.group ? groupScope(b.group) : servicesScope(envOf(b.env), services));
+  return json(await startQuery(scope, String(b.query ?? ""), { from: Number(b.start), to: Number(b.end) }, Number(b.limit) || undefined, user));
 });

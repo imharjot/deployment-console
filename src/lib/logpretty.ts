@@ -5,11 +5,12 @@
 // Plain text passes through without its terminal colours. Only called for the rows on screen, so parsing cost is
 // irrelevant even on 200k-line buffers.
 import { formatDuration, parseDuration, unitOf } from "./duration.ts";
+import { jsonText, LongNumber, parseJson } from "./logjson.ts";
 import { levelFromValue } from "./loglevel.ts";
 import { stripAnsi } from "./logregex.ts";
 
 type Json = Record<string, unknown>;
-const isObject = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
+const isObject = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v) && !(v instanceof LongNumber);
 const isText = (v: unknown): v is string => typeof v === "string" && v !== "";
 
 // The time, level and process a line carries for machines: the row shows the first two, the last only repeats.
@@ -30,11 +31,11 @@ const statusText = (v: unknown): string | undefined => (typeof v === "number" &&
 
 // A field of the rest. A time written as a bare number gets the unit it was read with, so a wrong guess can be seen.
 function fieldText(key: string, v: unknown, line: string): string {
-  if (typeof v === "number") {
+  if (typeof v === "number" || v instanceof LongNumber) {
     const d = parseDuration(String(v)), u = unitOf(key, String(v), line);
     if (d && u) return `${key}=${formatDuration(d.n * u.ms)}`;
   }
-  return `${key}=${typeof v === "object" ? JSON.stringify(v) : String(v)}`;
+  return `${key}=${typeof v === "object" ? jsonText(v) : String(v)}`;
 }
 
 export function prettyLine(raw: string): string {
@@ -42,7 +43,7 @@ export function prettyLine(raw: string): string {
   if (t[0] !== "{" || t.length > 20_000) return stripAnsi(raw);
   let o: Json;
   try {
-    o = JSON.parse(t);
+    o = parseJson(t) as Json;
   } catch {
     return stripAnsi(raw);
   }

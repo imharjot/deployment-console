@@ -10,7 +10,7 @@ const lines = (from: number, n: number, text = "req"): LogLine[] =>
 const filter = (s: LogStore, query: string, minLevel: Level = 0) => {
   const r = parseQuery(query);
   assert.ok(r.ok, query);
-  s.setQuery({ q: r.q, minLevel, mode: "filter" });
+  s.setQuery({ q: r.q, minLevel });
 };
 const shown = (s: LogStore) => Array.from({ length: s.visibleCount }, (_, r) => s.msg[s.lineAt(r)]);
 
@@ -68,11 +68,9 @@ test("a page that overlaps the newest lines is merged into time order, filters i
   assert.deepEqual(s.streams, ["a", "b"]);
   assert.deepEqual(s.stream, [0, 1, 1, 0, 0, 1]);
   assert.deepEqual(shown(s), ["a err 10", "b err 11", "a err 20", "b err 21"]);
-  assert.deepEqual(s.matchRows, [0, 1, 2, 3]);
-  s.setQuery({ mode: "highlight" });
   s.append([[12, 0, "c err 12"]], ["c"]);
   assert.deepEqual(s.ts, [10, 11, 12, 13, 15, 20, 21]);
-  assert.deepEqual(s.matchRows.map((i) => s.msg[i]), ["a err 10", "b err 11", "c err 12", "a err 20", "b err 21"]);
+  assert.deepEqual(shown(s), ["a err 10", "b err 11", "c err 12", "a err 20", "b err 21"]);
 });
 
 test("stream ids are stable across pages", () => {
@@ -110,22 +108,15 @@ test("100k lines are added, filtered and read again fast", () => {
   assert.ok(again < 150, `an overlapping read took ${again} ms`);
 });
 
-test("query modes: filter shows matches only; highlight shows all and records match rows", () => {
+test("a filter shows its matches, also among lines that arrive later; without one every line is shown", () => {
   const s = new LogStore();
   s.append([[1, 0, '{"level":30,"msg":"ok"}'], [2, 0, '{"level":50,"msg":"boom"}'], [3, 0, '{"level":30,"msg":"ok"}'], [4, 0, '{"level":50,"msg":"boom 2"}']], ["a"]);
-  const r = parseQuery("level:error");
-  assert.ok(r.ok);
-  s.setQuery({ q: r.q, mode: "filter" });
+  filter(s, "level:error");
   assert.equal(s.visibleCount, 2);
-  assert.deepEqual(s.matchRows, [0, 1]);
-  s.setQuery({ mode: "highlight" });
-  assert.equal(s.visibleCount, 4);
-  assert.deepEqual(s.matchRows, [1, 3]);
   s.append([[5, 0, '{"level":50,"msg":"boom 3"}']], ["a"]);
-  assert.deepEqual(s.matchRows, [1, 3, 4], "incremental on append");
-  s.setQuery({ range: [2, 4] });
   assert.equal(s.visibleCount, 3);
-  assert.deepEqual(s.matchRows, [0, 2]);
+  s.setQuery({ q: null });
+  assert.equal(s.visibleCount, 5);
 });
 
 test("histogram buckets by level and facets count values", () => {
@@ -225,7 +216,7 @@ test("an id stays with its line through late lines, older pages, trims and reset
   assert.deepEqual(s.streams, ["b"]);
 });
 
-test("rows of the filtered view: where a line is shown, where its time is, and the next match from here", () => {
+test("rows of the filtered view: where a line is shown, and where its time is", () => {
   const s = new LogStore();
   s.append(lines(100, 20), ["a"]);
   filter(s, "/[02468]$/");
@@ -236,10 +227,6 @@ test("rows of the filtered view: where a line is shown, where its time is, and t
   assert.equal(s.rowOf(id), 10, "five of the ten older lines are shown above it");
   assert.equal(s.lineAt(s.rowAtTime(111)), s.indexOf(id) + 2);
   assert.equal(s.rowAtTime(9999), s.visibleCount - 1);
-  s.setQuery({ mode: "highlight" });
-  assert.equal(s.matchRows[s.matchFrom(4, 1)!], 6);
-  assert.equal(s.matchRows[s.matchFrom(4, -1)!], 2);
-  assert.equal(s.matchFrom(0, -1), undefined);
 });
 
 test("unseen counts only new lines that pass the filter", () => {
@@ -270,8 +257,7 @@ test("a trace shows with the error it belongs to, marked, and counts as nothing"
   filter(s, "level:error");
   assert.deepEqual(shown(s), ["ERROR: boom", "    at f (/a.js:1:2)", "    at g (/a.js:2:2)"]);
   assert.deepEqual([0, 1, 2].map((r) => s.isCarried(s.lineAt(r))), [false, true, true]);
-  assert.deepEqual(s.matchRows, [0], "the matches are the lines a range search returns");
-  assert.equal(s.levelCounts().reduce((a, b) => a + b), 1);
+  assert.equal(s.levelCounts().reduce((a, b) => a + b), 1, "what counts are the lines a range search returns");
   assert.deepEqual(s.streamCounts(), [{ name: "x", count: 1 }]);
   filter(s, "", 4);
   assert.equal(s.visibleCount, 3);
@@ -305,7 +291,8 @@ test("lines without a level stay under info and leave from warn up", () => {
 
 test("service: uses the service the reader named, not a guess from the stream", () => {
   const s = new LogStore();
-  s.append([[1, 0, "a"], [2, 1, "b"]], [{ stream: "app/web/1", service: "api" }, { stream: "app/web/2", service: "worker" }]);
+  s.append([[1, 0, "a"], [2, 1, "b"]], [{ stream: "app/web/1", service: "api", container: "web" }, { stream: "app/web/2", service: "worker" }]);
+  assert.deepEqual([s.services, s.containers], [["api", "worker"], ["web", undefined]]);
   filter(s, "service:api");
   assert.deepEqual(shown(s), ["a"]);
   assert.deepEqual(s.services, ["api", "worker"]);
@@ -350,14 +337,14 @@ test("trimmed lines stay out too, while older history can still be paged in", ()
 });
 
 // Whatever arrives, in whatever pieces, the incremental view equals one computed from scratch.
-test("random pages: the filtered view, matches and inherited levels equal a fresh computation", () => {
+test("random pages: the filtered view and inherited levels equal a fresh computation", () => {
   let seed = 3;
   const rnd = (n: number) => ((seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) >> 12) % n;
   const texts = ["ERROR: boom", "    at f (/a.js:1:2)", "INFO ok", "WARN slow", "plain", '{"level":50,"msg":"x"}', "  more"];
   for (let round = 0; round < 60; round++) {
     const s = new LogStore(150, 1e6);
     const queries = ["level:error", "-level:info", "boom OR ok", ""];
-    s.setQuery({ q: (parseQuery(queries[round % 4]) as { q: null }).q, minLevel: (rnd(3) ? 0 : 4) as Level, mode: rnd(4) ? "filter" : "highlight" });
+    s.setQuery({ q: (parseQuery(queries[round % 4]) as { q: null }).q, minLevel: (rnd(3) ? 0 : 4) as Level });
     const all = new Map<number, LogLine[]>();
     const page = (from: number, to: number) => Array.from({ length: to - from }, (_, k) => from + k).flatMap((t) => {
       if (!all.has(t)) all.set(t, Array.from({ length: rnd(3) }, () => [t * 300, rnd(2), texts[rnd(texts.length)]] as LogLine));
@@ -367,12 +354,26 @@ test("random pages: the filtered view, matches and inherited levels equal a fres
     for (let step = 0; step < 25; step++) {
       if (rnd(3)) s.append(page(Math.max(lo, hi - rnd(12)), (hi += rnd(10))), ["x", "y"]);
       else s.prepend(page((lo -= rnd(8)), lo + 10), ["x", "y"]);
-      const index = shown(s), rows = [...s.matchRows], unseen = s.unseen;
+      const index = shown(s), unseen = s.unseen;
       assert.ok(s.ts.every((t, i) => i === 0 || t >= s.ts[i - 1]));
       s.setQuery({});
       assert.deepEqual(index, shown(s));
-      assert.deepEqual(rows, s.matchRows);
       assert.equal(unseen, s.unseen);
     }
   }
+});
+
+test("streams of the same name in two log groups stay apart", () => {
+  const s = new LogStore();
+  s.append([[1, 0, "a"], [1, 1, "a"]], [{ stream: "main", group: "/acme/one", service: "one" }, { stream: "main", group: "/acme/two", service: "two" }]);
+  assert.deepEqual([s.size, s.stream.map((i) => s.services[i]), s.groups], [2, ["one", "two"], ["/acme/one", "/acme/two"]]);
+});
+
+test("after a reset every line names the log group it came from, in whatever order the streams come back", () => {
+  const s = new LogStore(), src = (n: string) => ({ stream: `ecs/app/${n}`, group: `/acme/${n}`, service: n });
+  s.append([[1, 0, "a"], [2, 1, "b"]], [src("one"), src("two")]);
+  s.reset();
+  s.append([[3, 0, "c"], [4, 1, "d"], [5, 2, "e"]], [src("three"), src("two"), src("one")]);
+  assert.deepEqual(s.stream.map((i) => s.groups[i]), s.stream.map((i) => `/acme/${s.services[i]}`));
+  assert.equal(s.groups.length, s.streams.length);
 });

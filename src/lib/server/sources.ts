@@ -8,6 +8,7 @@ import type {
 } from "../types.ts";
 // Type-only (erased at build time, so this adds no module to the import graph — see the note above getCloud).
 import type { ImageCheck, LbConfig, ScalableTarget, TargetHealthDetail } from "../aws-mapping.ts";
+import type { RawCompositeAlarm, RawMetricAlarm } from "../inventory/alarms.ts";
 import type { SimDecision } from "../capability-rules.ts";
 import type { LogsAround } from "../log-around.ts";
 import type { Level } from "../loglevel.ts";
@@ -23,6 +24,12 @@ export interface MetricSpec {
   // No CloudWatch Unit is ever requested: callers attach a *display* unit as `unit` ("%", "ms", "/min" — console.ts,
   // metric-specs.ts), and sending that as the CloudWatch Unit would fail the query. Add a differently named field if a
   // CloudWatch unit is ever needed.
+}
+
+// How far back a log group goes. No `retentionDays`: it never expires.
+export interface LogGroupInfo {
+  createdAt?: number;
+  retentionDays?: number;
 }
 
 export interface StreamInfo {
@@ -109,6 +116,7 @@ export interface Cloud {
   targetHealth(arns: string[]): Promise<TargetHealthDetail[]>;
   // One point per bucket CloudWatch has data for, stamped with the bucket's start; Sum series are per-bucket sums.
   metrics(specs: MetricSpec[], window: MetricWindow): Promise<Record<string, [number, number][]>>;
+  alarmsFiring(): Promise<{ metric: RawMetricAlarm[]; composite: RawCompositeAlarm[] }>; // CloudWatch alarms in ALARM now
   targetGroupLbs(arns: string[]): Promise<Record<string, string>>; // target group ARN → load balancer ARN
   // A load balancer's listeners, rules and target groups, without health (F58; cached 10 min).
   lbConfig(arn: string): Promise<LbConfig>;
@@ -118,6 +126,8 @@ export interface Cloud {
   // this account and region, or registry-qualified (<account>.dkr.ecr.<region>.amazonaws.com/<name>). null: not an
   // ECR image (nothing here can check it). Throws when ECR refuses the read (AccessDenied): "unknown", never "missing".
   imageExists(repository: string, ref: { tag?: string; digest?: string }): Promise<ImageCheck | null>;
+  // The same for many images of one repository, in the order asked: one call per 100 while all of them are there, a few more to find the ones that are gone.
+  imagesExist(repository: string, refs: { tag?: string; digest?: string }[]): Promise<(ImageCheck | null)[]>;
   // Newest first. services() carries the same events (RawService.events); this is the per-service fallback.
   events(cluster: string, service: string): Promise<RawEvent[]>;
   // Application Auto Scaling targets of the cluster's services (min, max, policies); cached 5 min (CC-20).
@@ -128,12 +138,14 @@ export interface Cloud {
   hostPower(instanceId: string, action: BoxAction): Promise<string>;
   dbPower(id: string, action: BoxAction): Promise<string>;
   // logs
+  logGroup(name: string): Promise<LogGroupInfo>; // throws when there is no such group
   logStreams(group: string, prefix?: string): Promise<StreamInfo[]>;
   // `n` lines on each side of a moment of one stream, with tokens for logEvents() to go on from either end. `gate` runs
   // each GetLogEvents it makes, so the caller can hold them to the budget its other reads share.
   logAround(group: string, stream: string, ts: number, n: number, gate?: <T>(read: () => Promise<T>) => Promise<T>): Promise<LogsAround>;
-  // Start and end in ms; Insights works in whole seconds, so up to a second more on each side can match.
-  insightsStart(groups: string[], query: InsightsQuery, start: number, end: number, limit: number): Promise<string>;
+  // Start and end in ms; Insights works in whole seconds, so up to a second more on each side can match. `limit` goes before
+  // one in the text, also when that is smaller.
+  insightsStart(groups: string[], query: InsightsQuery, start: number, end: number, limit?: number): Promise<string>;
   // Every row up to the query's limit. Rows of lines carry @ptr, the line's pointer (logplan.ts ptrOffset): drop it
   // before showing raw rows. Insights returns lines of one millisecond in no particular order.
   insightsResults(id: string): Promise<InsightsResult>;
@@ -310,9 +322,16 @@ export interface Compare {
   complete?: boolean; // false when GitHub truncated the file or commit list (R25: "no migration changed" is then unknown)
 }
 
+// Which of a repository's runs to list. `status` is GitHub's word for a status or a conclusion ("failure").
+export interface RunFilter {
+  status?: string;
+  from?: number; // created at or after
+  to?: number; // created at or before
+}
+
 export interface Ci {
   kind: "github" | "mock";
-  runs(repo: string, branch: string | undefined, limit: number): Promise<CiRun[]>;
+  runs(repo: string, branch: string | undefined, limit: number, filter?: RunFilter): Promise<CiRun[]>; // newest first
   run(repo: string, id: number): Promise<CiRun>;
   jobs(repo: string, runId: number): Promise<CiJob[]>;
   jobLog(repo: string, jobId: number): Promise<string>;

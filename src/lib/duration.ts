@@ -30,7 +30,7 @@ export function parseDuration(v: string): { n: number; unit: boolean } | undefin
 }
 
 // Units a field name states itself. Case matters: durationNs is a unit, columns is not.
-export const NAMED_UNITS: readonly { name: string; ms: number }[] = [
+const NAMED_UNITS: readonly { name: string; ms: number }[] = [
   { name: String.raw`(?:^ns|_ns|Ns|[nN]anos|[nN]anoseconds)$`, ms: 1 / 1_000_000 },
   { name: String.raw`(?:^us|_us|Us|[mM]icros|[mM]icroseconds)$`, ms: 1 / 1000 },
   { name: String.raw`(?:^ms|_ms|Ms|[mM]illis|[mM]illiseconds|^[rR]esponseTime)$`, ms: 1 },
@@ -81,4 +81,14 @@ export function formatDuration(ms: number): string {
   if (a < 60_000) return `${short(ms / 1000)}s`;
   const s = Math.round(a / 100) / 10;
   return `${ms < 0 ? "-" : ""}${Math.floor(s / 60)}m${short(s % 60)}s`;
+}
+
+// How long something took, in whole seconds, as people say it: "45s", "2m 14s", "1h 5m".
+export function duration(ms: number) {
+  if (!Number.isFinite(ms) || ms < 0) return "—";
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
 }

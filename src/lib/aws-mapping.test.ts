@@ -10,7 +10,6 @@ import {
   policyLabel, revisionOf, scalableTargetsOf, securityGroupOf, serviceOf, taggedHostFilters, taggedHostOf, targetHealthOf, taskDefOf, taskOf, versionWithStage,
   type ClusterTasks, type SdkContainerDef, type SdkService, type SdkTask, type TaskReader,
 } from "./aws-mapping.ts";
-import { periodFor } from "./metric-specs.ts";
 import { lastMinutes } from "./metric-window.ts";
 import { HttpError } from "./server/errors.ts";
 import { mockCi, mockCloud } from "./server/mock.ts";
@@ -93,9 +92,9 @@ test("clusterTasks pages every RUNNING task, keeps one STOPPED page and finds ta
   assert.equal(out.byService.get("small")!.filter((t) => t.desiredStatus === "RUNNING").length, 1);
   assert.equal(out.runningComplete, true);
   assert.equal(out.stoppedComplete, false, "150 stopped tasks: the one page held 100");
-  // Newest three stopped per service, after the running ones.
+  // The newest ten stopped per service (LIMITS.stoppedTasksKept), after the running ones.
   const small = out.byService.get("small")!;
-  assert.equal(small.filter((t) => t.desiredStatus === "STOPPED").length, 3);
+  assert.equal(small.filter((t) => t.desiredStatus === "STOPPED").length, 10);
   assert.ok(small.slice(1).every((t, i, a) => i === 0 || (a[i - 1].stoppedAt ?? 0) >= (t.stoppedAt ?? 0)));
   // Each task definition once; a stopped task's deleted definition doesn't fail the cluster.
   assert.equal(new Set(calls.taskDef).size, calls.taskDef.length);
@@ -126,7 +125,7 @@ test("running and stopped describes share one concurrency budget", async () => {
   assert.deepEqual(calls.describe.sort((a, b) => a - b), [50, 100, 100, 100, 100, 100]);
   assert.equal(calls.maxInFlight, 4, `at most 4 describes at once (saw ${calls.maxInFlight})`);
   assert.equal(out.byService.get("big")!.filter((t) => t.desiredStatus === "RUNNING").length, 300);
-  assert.equal(out.byService.get("small")!.filter((t) => t.desiredStatus === "STOPPED").length, 3);
+  assert.equal(out.byService.get("small")!.filter((t) => t.desiredStatus === "STOPPED").length, 10);
 });
 
 test("clusterTasks places each running task on its EC2 instance, reading each container instance once; a failed read only loses placement", async () => {
@@ -201,6 +200,14 @@ test("taskDefOf takes the service's named container; a task's health check count
   assert.equal(taskOf(t, taskDefOf(sdk)).hasHealthcheck, true, "the api has no check of its own, but ECS judges the task by edge's");
 });
 
+test("taskDefOf keeps the container's own memory limit apart from the task's", () => {
+  const def = (memory: string | undefined, limit?: number) => taskDefOf({ taskDefinitionArn: tdArn("api", 3), family: "api", revision: 3, memory, containerDefinitions: [{ name: "api", image: "acme/api:v3", memory: limit }] });
+  const mem = (d: ReturnType<typeof taskDefOf>) => [d.memory, d.memoryLimit];
+  assert.deepEqual(mem(def("2048")), ["2048", undefined], "only the task sets one: the container may use all of it");
+  assert.deepEqual(mem(def("2048", 512)), ["2048", 512]);
+  assert.deepEqual(mem(def(undefined, 512)), ["512", 512]);
+});
+
 test("taskOf: the address of running tasks only, digests per container, health and the main container's exit", () => {
   const t: SdkTask = {
     taskArn: taskArn("0a1b"), group: "service:api", taskDefinitionArn: tdArn("api", 1), lastStatus: "RUNNING", desiredStatus: "RUNNING", healthStatus: "HEALTHY",
@@ -253,18 +260,22 @@ test("serviceOf keeps every event, Cloud Map registries, capacity providers, pub
   assert.equal(serviceOf(CLUSTER, svc("legacy", 1, { deploymentController: { type: "CODE_DEPLOY" } }), empty, null).deploymentController, "CODE_DEPLOY");
   assert.deepEqual(s.tags, { "console:repo": "acme/storefront-api" });
   assert.equal(s.circuitBreaker, true);
+  const breaker = (rollback: boolean) => serviceOf(CLUSTER, { ...svc("api", 1), deploymentConfiguration: { deploymentCircuitBreaker: { enable: true, rollback } } }, { byService: new Map(), runningComplete: true, stoppedComplete: true }, null).circuitBreakerRollback;
+  assert.deepEqual([breaker(true), breaker(false)], [true, false], "a breaker can be on without going back");
+  const least = (minimumHealthyPercent?: number) => serviceOf(CLUSTER, svc("api", 1, { deploymentConfiguration: { minimumHealthyPercent } }), empty, null).minHealthyPercent;
+  assert.deepEqual([least(0), least(100), least()], [0, 100, undefined], "0: a rollout may stop every old task before a new one runs");
   const ec2 = serviceOf(CLUSTER, svc("caddy", 1, { launchType: "EC2" }), empty, null);
   assert.equal(ec2.assignPublicIp, undefined, "not an awsvpc service");
   assert.equal(ec2.serviceConnect, undefined);
 });
 
-test("taskDefOf maps roles and EFS volumes; revisionOf keeps every container's image (R24)", () => {
+test("taskDefOf maps roles and EFS volumes; revisionOf keeps every container's image and limits", () => {
   const d = taskDefOf({
     taskDefinitionArn: tdArn("worker", 7), family: "worker", revision: 7, requiresCompatibilities: ["FARGATE"], networkMode: "awsvpc", registeredAt: new Date(42_000),
     taskRoleArn: `arn:aws:iam::${ACCT}:role/acme-production-worker-task`, executionRoleArn: `arn:aws:iam::${ACCT}:role/acme-ecs-task-execution`,
     volumes: [{ name: "media", efsVolumeConfiguration: { fileSystemId: "fs-0acme0media000001", authorizationConfig: { accessPointId: "fsap-0acme0media00001" } } }, { name: "scratch" }],
     containerDefinitions: [
-      { name: "worker", image: `${ACCT}.dkr.ecr.${R}.amazonaws.com/acme/jobs:v7`, essential: true, portMappings: [{ containerPort: 8080 }], environment: [{ name: "DATABASE_URL", value: "postgres://app:SENTINEL-pass@db.internal:5432/x" }] },
+      { name: "worker", image: `${ACCT}.dkr.ecr.${R}.amazonaws.com/acme/jobs:v7`, essential: true, cpu: 0, memory: 256, memoryReservation: 128, portMappings: [{ containerPort: 8080 }], environment: [{ name: "DATABASE_URL", value: "postgres://app:SENTINEL-pass@db.internal:5432/x" }] },
       { name: "xray", image: "public.ecr.aws/xray/aws-xray-daemon:3", essential: false },
     ],
   });
@@ -275,7 +286,7 @@ test("taskDefOf maps roles and EFS volumes; revisionOf keeps every container's i
   assert.equal(d.registeredAt, 42_000);
   assert.ok(!JSON.stringify(d).includes("SENTINEL"), "environment values never leave the mapper");
   assert.deepEqual(revisionOf(d).containers, [
-    { name: "worker", image: `${ACCT}.dkr.ecr.${R}.amazonaws.com/acme/jobs:v7`, essential: true },
+    { name: "worker", image: `${ACCT}.dkr.ecr.${R}.amazonaws.com/acme/jobs:v7`, essential: true, memory: 256, memoryReservation: 128 },
     { name: "xray", image: "public.ecr.aws/xray/aws-xray-daemon:3", essential: false },
   ]);
 });
@@ -643,11 +654,11 @@ test("mock: env files carry ETags and refuse a stale write; secrets carry versio
 
 test("mock: metrics use CloudWatch's period for the window (F03)", async () => {
   const c = mockCloud(R);
-  for (const minutes of [60, 360, 7 * 1440]) {
+  for (const [minutes, period] of [[60, 60], [360, 300], [7 * 1440, 3600]]) {
     const out = await c.metrics([{ id: "cpu", namespace: "AWS/ECS", metric: "CPUUtilization", dims: { ClusterName: "acme-production", ServiceName: "api" }, stat: "Average" }], lastMinutes(minutes));
     const pts = out.cpu;
-    assert.equal(pts[1][0] - pts[0][0], periodFor(minutes) * 1000);
-    assert.ok(pts.length <= minutes / (periodFor(minutes) / 60) + 2, `${minutes} min → ${pts.length} points`);
+    assert.equal(pts[1][0] - pts[0][0], period * 1000);
+    assert.ok(pts.length <= minutes / (period / 60) + 2, `${minutes} min → ${pts.length} points`);
   }
 });
 
@@ -716,6 +727,7 @@ test("aws.ts: a write is sent once and a reset after sending is outcome unknown;
         case "ListTaskDefinitions": {
           // DESC lists "api-worker" (a longer family with the same prefix) before "api": api's revisions are on page 2.
           const tdA = (fam: string, n: number) => `arn:aws:ecs:${R}:${ACCT}:task-definition/${fam}:${n}`;
+          if (JSON.parse(body).familyPrefix === "many") return json(200, { taskDefinitionArns: Array.from({ length: 31 }, (_, i) => tdA("many", 31 - i)) });
           return JSON.parse(body).nextToken
             ? json(200, { taskDefinitionArns: [tdA("api-worker", 3), tdA("api-worker", 2), tdA("api", 7), tdA("api", 6)] })
             : json(200, { taskDefinitionArns: Array.from({ length: 100 }, (_, i) => tdA("api-worker", 200 - i)), nextToken: "page-2" });
@@ -731,6 +743,8 @@ test("aws.ts: a write is sent once and a reset after sending is outcome unknown;
           return json(200, { ScalingPolicies: [{ PolicyARN: "arn:p", PolicyName: "acme-api-cpu-target", ServiceNamespace: "ecs", ResourceId: "service/acme-production/api", ScalableDimension: "ecs:service:DesiredCount", PolicyType: "TargetTrackingScaling", CreationTime: 1_700_000_000, TargetTrackingScalingPolicyConfiguration: { TargetValue: 60, PredefinedMetricSpecification: { PredefinedMetricType: "ECSServiceAverageCPUUtilization" } } }] });
         case "FilterLogEvents":
           return json(200, { events: [{ eventId: "39", timestamp: 5, message: "boom", logStreamName: "ecs/api/1", ingestionTime: 6 }], nextToken: "b/1" });
+        case "DescribeLogGroups":
+          return json(200, { logGroups: [{ logGroupName: "/ecs/api", creationTime: 5, retentionInDays: 7, storedBytes: 1 }] });
         case "StartQuery":
           return json(200, { queryId: "q-1" });
         case "GetQueryResults": {
@@ -741,6 +755,7 @@ test("aws.ts: a write is sent once and a reset after sending is outcome unknown;
             : json(200, { status: "Complete", results: [row("1"), row("2")], statistics, nextToken: "page-2" });
         }
         case "DescribeImages":
+          if (body.includes("v7")) return json(200, { imageDetails: [{ imageDigest: "sha256:77", imageTags: ["v7"], imagePushedAt: 1_700_000_000 }] });
           return json(400, { __type: "ImageNotFoundException", message: "The image with imageId {imageTag:'gone'} does not exist" });
         case "DescribeParameters":
           return json(200, { Parameters: [{ Name: "/acme/production/api/JWT_SIGNING_KEY", Type: "SecureString", Version: 3, Tier: "Standard", KeyId: "alias/aws/ssm" }] });
@@ -791,6 +806,8 @@ test("aws.ts: a write is sent once and a reset after sending is outcome unknown;
     await tryIt("update", () => c.updateService("acme-staging", "api", { desired: 2 }));
     await tryIt("events", () => c.events("acme-staging", "api"));
     await tryIt("newest", () => c.filterLogs("/ecs/api", { pattern: "boom", start: 1, end: 9, limit: 50, prefix: "ecs/api/", newestFirst: true, timeoutMs: 9000 }));
+    await tryIt("group", () => c.logGroup("/ecs/api"));
+    await tryIt("otherGroup", () => c.logGroup("/ecs/ap"));
     await tryIt("query", async () => c.insightsResults(await c.insightsStart(["/ecs/api"], { text: "fields @message", simulate: { match: () => true } }, 1500, 9900, 20000)));
     await tryIt("runTask", () => c.runTask({ cluster: "acme-staging", service: "worker", taskDefinition: "arn:td", capacityProviderStrategy: [], placementConstraints: [], placementStrategy: [], tags: { "console:created": "true" }, clientToken: "op_" + "x".repeat(80) }));
     await tryIt("health1", () => c.targetHealth(["arn:aws:elasticloadbalancing:${R}:${ACCT}:targetgroup/api-prod/1"]));
@@ -801,6 +818,8 @@ test("aws.ts: a write is sent once and a reset after sending is outcome unknown;
     await tryIt("secret", () => c.writeSecret("arn:aws:ssm:${R}:${ACCT}:parameter/acme/production/api/JWT_SIGNING_KEY", "v", { ifVersion: "3" }));
     await tryIt("version", () => c.secretVersion("/acme/production/api/JWT_SIGNING_KEY"));
     await tryIt("revisions", () => c.revisions("api"));
+    await tryIt("cut", async () => (await c.revisions("many")).map((x) => [x.revision, x.older]));
+    await tryIt("pushed", () => c.imagesExist("acme/storefront-api", [{ tag: "v7" }]));
     await tryIt("principal", () => c.principal());
     await tryIt("simulate", () => c.simulate(["ecs:UpdateService", "ec2:RunInstances"]));
     await tryIt("simulateDenied", () => c.simulate(["ecs:UpdateService"]));
@@ -833,6 +852,8 @@ test("aws.ts: a write is sent once and a reset after sending is outcome unknown;
     assert.deepEqual(JSON.parse(bodies.get("FilterLogEvents")![0]), {
       logGroupName: "/ecs/api", startTime: 1, endTime: 9, filterPattern: "boom", logStreamNamePrefix: "ecs/api/", startFromHead: false, limit: 50,
     });
+    assert.deepEqual(r.group.ok, { createdAt: 5, retentionDays: 7 });
+    assert.match(r.otherGroup.message, /not found/, "a longer name that starts the same is another group");
     assert.deepEqual(JSON.parse(bodies.get("StartQuery")![0]), { logGroupNames: ["/ecs/api"], queryString: "fields @message", startTime: 1, endTime: 9, limit: 20000 });
     assert.deepEqual(r.query.ok, {
       status: "Complete", rows: ["1", "2", "3"].map((n) => ({ "@message": n, "@ptr": `p${n}` })), stats: { recordsMatched: 7, recordsScanned: 9, bytesScanned: 100 },
@@ -860,7 +881,10 @@ test("aws.ts: a write is sent once and a reset after sending is outcome unknown;
     assert.equal(r.version.ok, "3");
     // R24: a family whose name prefixes another's is paged past the longer one (DESC lists that one first).
     assert.deepEqual(r.revisions.ok.map((x: { revision: number; containers: unknown[] }) => [x.revision, x.containers.length]), [[7, 1], [6, 1]]);
-    assert.equal(count("ListTaskDefinitions"), 2);
+    assert.equal(count("ListTaskDefinitions"), 3);
+    // The newest 30 of 31, and the last one says that there are older ones.
+    assert.deepEqual([r.cut.ok.length, r.cut.ok[0], r.cut.ok[28], r.cut.ok[29]], [30, [31, null], [3, null], [2, true]]);
+    assert.deepEqual(r.pushed.ok, [{ exists: true, digest: "sha256:77", pushedAt: 1_700_000_000_000 }]);
     // F06: the role (not the session) is simulated, for any resource; a refused simulation is {}.
     assert.equal(r.principal.ok, `arn:aws:iam::${ACCT}:role/acme-deployment-console`);
     const sim = new URLSearchParams(bodies.get("SimulatePrincipalPolicy")![0]);
@@ -877,4 +901,13 @@ test("aws.ts: a write is sent once and a reset after sending is outcome unknown;
   } finally {
     server.close();
   }
+});
+
+test("a stopped task keeps the container's own reason, who stopped it and which deployment it belonged to", () => {
+  const t = taskOf({
+    taskArn: "arn:aws:ecs:us-east-1:123456789012:task/acme-production/a1", lastStatus: "STOPPED", desiredStatus: "STOPPED", stoppedAt: new Date(1_000),
+    stoppedReason: "Essential container in task exited", stopCode: "EssentialContainerExited", startedBy: "ecs-svc/1",
+    containers: [{ name: "api", exitCode: 143 }, { name: "worker", exitCode: 137, reason: "OutOfMemoryError: Container killed due to memory usage" }],
+  }, undefined);
+  assert.deepEqual([t.stoppedReason, t.containerReason, t.exitCode, t.stopCode, t.startedBy], ["Essential container in task exited", "OutOfMemoryError: Container killed due to memory usage", 137, "EssentialContainerExited", "ecs-svc/1"]);
 });

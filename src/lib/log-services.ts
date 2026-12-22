@@ -7,12 +7,33 @@ export interface LogService {
   name: string;
   state?: State; // the sampler's last value; absent before its first pass
   self?: boolean; // the console's own service
+  containers?: { name: string; why?: string }[]; // when it has several: each one's logs open as "<id>/<name>", unless `why` says they can't
 }
 
 // The services the page chose itself ("" = none), after a render that shows `key`. They are not something to remember, or
 // the first unhealthy service would stay the default for good. Anything else shown was chosen by a person or a link, and
 // from then on the page's own choice is one too when they come back to it.
 export const pagesOwnChoice = (own: string, key: string, chosen: boolean): string => (!chosen || own === key ? key : "");
+
+// Whether the log API would take this choice: "all", a service, or one of its containers ("api/pdf").
+function known(services: readonly LogService[], id: string): boolean {
+  const [service, container] = id.split("/");
+  const s = services.find((x) => x.id === service);
+  return id === "all" ? services.length > 0 : !!s && (!container || !s.containers || s.containers.some((c) => c.name === container && !c.why));
+}
+
+// What the page shows: the services the link asks for that exist, else the ones read last, else the default. `gone` are those
+// it asked for that don't exist. A list that hasn't come yet, or came empty, says nothing against the link: the log API itself
+// answers for it, and a view that is following a service never disappears because a list did.
+export function shownServices(
+  services: readonly LogService[] | undefined, asked: readonly string[], last: () => readonly string[],
+): { ids: string[]; gone: string[]; chosen: boolean } {
+  if (!services?.length) return { ids: [...asked], gone: [], chosen: asked.length > 0 };
+  const there = asked.filter((id) => known(services, id)), gone = asked.filter((id) => !there.includes(id));
+  if (there.length) return { ids: there, gone, chosen: true };
+  const kept = last().filter((id) => known(services, id));
+  return { ids: kept.length ? kept : defaultLogServices(services, []), gone, chosen: false };
+}
 
 const BROKEN: ReadonlySet<State | undefined> = new Set<State>(["DOWN", "DEGRADED"]);
 

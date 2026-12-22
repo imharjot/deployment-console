@@ -7,9 +7,11 @@ export class ApiError extends Error {
   code?: string;
   setup?: string;
   operationId?: string;
-  constructor(status: number, message: string, extra: { code?: string; setup?: string; operationId?: string } = {}) {
+  answered: boolean; // the console itself said so; false = something in front of it answered, or gave up on it
+  constructor(status: number, message: string, extra: { code?: string; setup?: string; operationId?: string; answered?: boolean } = {}) {
     super(message);
     this.status = status;
+    this.answered = extra.answered ?? false;
     if (extra.code) this.code = extra.code;
     if (extra.setup) this.setup = extra.setup;
     if (extra.operationId) this.operationId = extra.operationId;
@@ -42,13 +44,13 @@ async function parse(res: Response) {
   }
   if (!res.ok) {
     const b = (body && typeof body === "object" ? body : {}) as { error?: unknown; code?: unknown; setup?: unknown; operationId?: unknown };
-    throw new ApiError(res.status, str(b.error) ?? `HTTP ${res.status}`, { code: str(b.code), setup: str(b.setup), operationId: str(b.operationId) });
+    throw new ApiError(res.status, str(b.error) ?? `HTTP ${res.status}`, { code: str(b.code), setup: str(b.setup), operationId: str(b.operationId), answered: !!str(b.error) });
   }
   return body;
 }
 
-export async function getJson<T>(url: string): Promise<T> {
-  const res = await fetch(url, { cache: "no-store", headers: { Accept: "application/json" } });
+export async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, { cache: "no-store", headers: { Accept: "application/json" }, signal });
   return parse(res) as Promise<T>;
 }
 

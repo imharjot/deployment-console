@@ -52,3 +52,9 @@ test("the start and the end of the stream: what is there, without asking forever
   assert.deepEqual([r.before.length, r.after.length], [0, 10]);
   assert.ok(calls.length <= 16);
 });
+
+test("a stack trace longer than the lines asked for is read to its last line", async () => {
+  const lines = [{ ts: 900, msg: "before" }, ...Array.from({ length: 700 }, (_, i) => ({ ts: 1000, msg: `at ${i}` })), { ts: 1001, msg: "after" }];
+  const r = await readAround(stream(lines), 1000, 1);
+  assert.deepEqual(r.after.filter((l) => l.ts === 1000).map((l) => l.msg), lines.slice(1, 701).map((l) => l.msg));
+});

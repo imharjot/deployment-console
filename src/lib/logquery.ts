@@ -35,7 +35,6 @@ export type Node =
 
 export interface Compiled {
   test(l: LineCtx): boolean;
-  highlight: RegExp | null; // positive text/regex terms as one pattern; to mark matches in a row use matchRanges
   // Where the positive terms match in a displayed text, [start, end) in order and never overlapping. Every term keeps its
   // own flags, and slicing by these positions leaves the text exactly as it was.
   matchRanges(text: string): [number, number][];
@@ -57,7 +56,8 @@ function regexAt(src: string, from: number): { body: string; flags: string; end:
   return { body: m[1], flags: m[2], end: from + m[0].length };
 }
 
-function tokenize(src: string): Tok[] {
+// `stop`: a character that ends the filter where it stands outside quotes and regular expressions.
+function tokenize(src: string, stop?: string): { toks: Tok[]; end: number } {
   const out: Tok[] = [];
   let i = 0;
   let groups = 0; // open ( … ); a ) without one is text, as in a pasted handler(ctx, req)
@@ -80,6 +80,7 @@ function tokenize(src: string): Tok[] {
       i++;
       continue;
     }
+    if (c === stop) break;
     const at = i;
     const re = c === "/" ? regexAt(src, i) : null;
     if (c === "(") {
@@ -103,7 +104,7 @@ function tokenize(src: string): Tok[] {
       // may follow "key:".
       let w = "";
       let open = 0;
-      while (i < src.length && !/\s/.test(src[i])) {
+      while (i < src.length && !/\s/.test(src[i]) && src[i] !== stop) {
         if (src[i] === "(") {
           if (/^(?:AND|OR|NOT)$/.test(w)) break;
           open++;
@@ -122,7 +123,35 @@ function tokenize(src: string): Tok[] {
       else out.push({ k: "word", v: w, at });
     }
   }
-  return out;
+  return { toks: out, end: i };
+}
+
+// Where the first | that is neither quoted nor part of a regular expression stands: the end of a filter that has a command
+// of Logs Insights behind it. -1 when there is none.
+export function barIn(src: string): number {
+  try {
+    const { end } = tokenize(src, "|");
+    return end < src.length ? end : -1;
+  } catch {
+    return -1; // an unclosed quote runs to the end
+  }
+}
+
+// The conditions of a filter that must all hold, each as it was typed: "a (b OR c) NOT d" has three. Alternatives are one
+// condition, and come in parentheses so that another one can stand beside them.
+export function andTerms(src: string): string[] {
+  const parts: { at: number; end?: number }[] = [];
+  let depth = 0, inside = false;
+  for (const t of tokenize(src).toks) {
+    if (!depth && t.k === "or") return [`(${src.trim()})`];
+    if (!inside && parts.length) parts[parts.length - 1].end ??= t.at;
+    if (!depth && t.k === "and") continue;
+    if (!inside) parts.push({ at: t.at });
+    if (t.k === "lp") depth++;
+    if (t.k === "rp") depth--;
+    inside = depth > 0 || t.k === "neg" || t.k === "not";
+  }
+  return parts.map((p) => src.slice(p.at, p.end).trim());
 }
 
 // "error or warn" looks for the word "or", which is right for a pasted sentence and surprising for a filter: say so.
@@ -381,20 +410,14 @@ function rangesOf(marks: RegExp[], text: string): [number, number][] {
 
 export function parseQuery(src: string): ParseResult {
   try {
-    const toks = tokenize(src);
+    const { toks } = tokenize(src);
     const node = parseTokens(toks);
     if (!node) return { ok: true, q: null };
     const marks: RegExp[] = [];
     const fields: string[] = [];
     collect(node, false, marks, fields);
-    let highlight: RegExp | null = null;
-    try {
-      highlight = marks.length ? new RegExp(`(${marks.map((m) => m.source).join("|")})`, "i") : null;
-    } catch {
-      highlight = null;
-    }
     const hint = hintFor(toks);
-    return { ok: true, q: { test: build(node), highlight, matchRanges: (text) => rangesOf(marks, text), fields, node }, ...(hint ? { hint } : {}) };
+    return { ok: true, q: { test: build(node), matchRanges: (text) => rangesOf(marks, text), fields, node }, ...(hint ? { hint } : {}) };
   } catch (e) {
     return { ok: false, error: (e as Error).message, at: (e as { at?: number }).at ?? -1 };
   }

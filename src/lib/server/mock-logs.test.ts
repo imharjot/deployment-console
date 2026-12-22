@@ -2,6 +2,7 @@
 // pages fails here first. Everything goes through the Cloud interface, as the console's readers do.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { levelOf } from "../loglevel.ts";
 import { ptrOffset } from "../logplan.ts";
 import { lastMinutes } from "../metric-window.ts";
 import { mockCloud } from "./mock.ts";
@@ -25,7 +26,7 @@ async function filterAll(group: string, o: { start: number; end: number; limit?:
   } while (token);
   return { pages, events };
 }
-async function insights(groups: string[], query: InsightsQuery, start: number, end: number, limit = 10_000) {
+async function insights(groups: string[], query: InsightsQuery, start: number, end: number, limit?: number) {
   const id = await c.insightsStart(groups, query, start, end, limit);
   for (;;) {
     const r = await c.insightsResults(id);
@@ -177,6 +178,27 @@ test("Insights text a person typed still works", async () => {
   const bins = await insights([API], { text: "stats count(*) as n by bin(5m)" }, NOW - HOUR, NOW);
   assert.ok(bins.rows.length >= 12 && Object.keys(bins.rows[0])[0] === "bin(5m)");
   await assert.rejects(c.insightsStart([API], { text: "filter @message like /(/" }, NOW - HOUR, NOW, 10), /MalformedQueryException/);
+});
+
+test("a typed query's total and limit are honoured, and a command the simulation can't run is refused, not left out", async () => {
+  const w = [NOW - 6 * HOUR, NOW - 10 * MIN] as const;
+  const all = await insights([API], { text: "stats count(*) as n" }, ...w);
+  assert.deepEqual(all.rows, [{ n: String(all.stats!.recordsMatched) }]);
+  assert.equal((await insights([API], { text: "fields @timestamp, @message | limit 5" }, ...w)).rows.length, 5);
+  assert.equal((await insights([API], { text: "fields @timestamp, @message | limit 5" }, ...w, 9)).rows.length, 9, "a limit beside the text goes first, as with CloudWatch");
+  for (const text of ["fields @message | where level:>=error", "fields @message | dedup x", "level:error"])
+    await assert.rejects(c.insightsStart([API], { text }, ...w, 10), /MalformedQueryException: unexpected symbol/, text);
+});
+
+test("the console's own filter in a typed query, counts by a field and chosen fields", async () => {
+  const errors = await insights([API], { text: "# where level:>=error\nfilter @message like /(?iu)x*+/\n# end of where\n| stats count(*) as errors by bin(1h)" }, NOW - 6 * HOUR, NOW);
+  const lines = await insights([API], { text: "fields @timestamp, @message\n# where level:>=error\n| parse @message /(?iu)x*+/\n# end of where\n| limit 10000" }, NOW - 6 * HOUR, NOW, 10_000);
+  assert.ok(lines.rows.length > 0 && lines.rows.every((x) => levelOf(x["@message"]) >= 5));
+  assert.equal(errors.rows.reduce((n, x) => n + Number(x.errors), 0), lines.rows.length);
+  const paths = await insights([API], { text: "filter ispresent(req.url)\n| stats count(*) as hits by req.url\n| sort hits desc" }, NOW - HOUR, NOW);
+  assert.ok(paths.rows.length > 3 && Number(paths.rows[0].hits) >= Number(paths.rows[1].hits) && paths.rows.every((x) => x["req.url"]));
+  const slow = await insights([API], { text: "fields @timestamp, responseTime\n| filter ispresent(responseTime)\n| sort responseTime desc" }, NOW - HOUR, NOW);
+  assert.ok(Number(slow.rows[0].responseTime) >= Number(slow.rows[1].responseTime) && !("@message" in slow.rows[0]));
 });
 
 test("a month of history, the same every time it is read; staging keeps a week", async () => {

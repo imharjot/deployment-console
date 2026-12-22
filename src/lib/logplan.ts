@@ -23,7 +23,7 @@ const MAX_CHARS = 9000;
 
 // The live view shows a stack trace with the line it belongs to. Insights sees each line alone, so a trace's lines, which
 // declare no level, are not in a result chosen by level.
-export const LEVEL_NOTE = "Chosen by level: the lines of a stack trace have none of their own. Open an error's context to read its trace.";
+export const LEVEL_NOTE = "Chosen by level: the lines of a stack trace have none of their own. Open an error and choose Lines around it to read its trace.";
 
 // How a service: term is said in Insights: the server knows each service's log group and stream prefix.
 export type ServiceClause = (match: (service: string) => boolean) => string;
@@ -67,7 +67,7 @@ export function levelCommands(): string[] {
 export const levelFilter = (accept: (l: Level) => boolean) => `lvraw in [${rawValuesFor(accept).map(str).join(", ")}]`;
 // passesMin() for Insights; undefined when every line passes. Down to info a line without a level stays, so what is left
 // out is named instead of what is kept.
-export function minLevelFilter(min: Level): string | undefined {
+function minLevelFilter(min: Level): string | undefined {
   if (min <= 1) return undefined;
   return passesMin(0, min) ? `not (${levelFilter((l) => l !== 0 && l < min)})` : levelFilter((l) => l >= min);
 }
@@ -226,8 +226,9 @@ export function binFor(rangeMs: number, max = 120): { ms: number; text: string }
 // ---------- order ----------
 
 // Insights returns lines that share a millisecond in no particular order, which would shuffle a stack trace. Its line
-// pointer (@ptr) is a base64 protobuf message whose field 2 is the line's position in the stream. AWS documents the
-// pointer as opaque, so this is only ever a tie-breaker: anything unexpected yields undefined and the given order stays.
+// pointer (@ptr) is a base64 protobuf message whose field 2 is the line's position among those CloudWatch received together.
+// AWS documents the pointer as opaque, so this is only ever a tie-breaker: anything unexpected yields undefined and the given
+// order stays.
 export function ptrOffset(ptr: string | undefined): bigint | undefined {
   if (!ptr) return undefined;
   let b: Uint8Array;
@@ -263,4 +264,35 @@ export function ptrOffset(ptr: string | undefined): bigint | undefined {
     else return undefined;
   }
   return undefined;
+}
+
+type Row = Record<string, string>;
+
+// Which of two rows of one stream and millisecond was written first (negative: a). Positions only compare within what
+// CloudWatch received together, so the time it did decides first, where the query asked for it.
+export function byWriting(a: Row, b: Row): number {
+  const x = a["@ingestionTime"], y = b["@ingestionTime"];
+  if (x && y && x !== y) return x < y ? -1 : 1;
+  const i = ptrOffset(a["@ptr"]), j = ptrOffset(b["@ptr"]);
+  return i === undefined || j === undefined || i === j ? 0 : i < j ? -1 : 1;
+}
+
+// Whether rows run from the oldest line to the newest; the usual order is the other way round.
+export const oldestFirst = (rows: readonly Row[]) => (rows[0]?.["@timestamp"] ?? "") < (rows.at(-1)?.["@timestamp"] ?? "");
+
+// The answer to a query someone wrote, with the lines of each stream that share a millisecond in the order they were written,
+// in the direction of the rest. Rows that aren't lines stay as they are.
+export function inWrittenOrder(rows: Row[]): Row[] {
+  if (!rows.every((r) => r["@timestamp"] && r["@message"] !== undefined)) return rows;
+  const ties = new Map<string, number[]>(); // where the rows of one stream and millisecond stand
+  rows.forEach((r, i) => {
+    const k = `${r["@timestamp"]}|${r["@log"] ?? ""}|${r["@logStream"] ?? ""}`, had = ties.get(k);
+    if (had) had.push(i);
+    else ties.set(k, [i]);
+  });
+  const s = oldestFirst(rows) ? 1 : -1, out = [...rows];
+  for (const at of ties.values()) {
+    if (at.length > 1) at.map((i) => rows[i]).sort((a, b) => s * byWriting(a, b)).forEach((r, k) => (out[at[k]] = r));
+  }
+  return out;
 }
