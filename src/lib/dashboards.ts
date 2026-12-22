@@ -149,7 +149,8 @@ export const WIDGETS: Record<WidgetType, WidgetSpec> = {
     widths: [6, 8, 12], heights: [2, 3], size: { w: 6, h: 2 }, defaults: { minutes: 60 },
   },
   costs: {
-    type: "costs", label: "Costs", description: "Spend this month, the forecast and last month (Cost Explorer).",
+    type: "costs", label: "Costs",
+    description: "Spend this month, the forecast and last month (Cost Explorer). While it is open, AWS bills a new snapshot (about $0.04) every 6 hours.",
     schema: obj({}), widths: [3, 4, 6], heights: [1, 2], size: { w: 4, h: 1 }, defaults: {}, needs: "operator",
   },
   activity: {

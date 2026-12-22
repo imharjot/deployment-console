@@ -26,12 +26,8 @@ export default function ReleasesPage() {
     <Page>
       <PageHeader
         title="Releases"
-        description={
-          <>
-            What runs where, in promotion order, and what each next environment would get.
-            {head && <> <b className={cx("font-medium", head.tone === "ok" ? "text-up" : head.tone === "warn" ? "text-degraded" : "text-fg-2")}>{head.text}</b></>}
-          </>
-        }
+        description="What runs where, in promotion order, and what each next environment would get."
+        status={head && <b className={cx("font-medium", head.tone === "ok" ? "text-up" : head.tone === "warn" ? "text-degraded" : "text-fg-2")}>{head.text}</b>}
       />
       <FreshnessBanner f={fresh} onRetry={() => void mutate()} />
       {error && !data && <Empty title="Could not load releases" hint={(error as Error).message} />}
@@ -102,7 +98,7 @@ function Release({ r, i, stale }: { r: ReleaseView; i: number; stale: boolean })
   const step = open !== null && open >= 0 ? r.steps[open] : undefined;
   const warn = step ? hopOf(step, r.stages[open!]?.sha, r.stages[open! + 1]?.sha, r.stages[open! + 1]?.label ?? step.to).warning : undefined;
   return (
-    <motion.section initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ ...enter, delay: Math.min(i, 8) * 0.03 }} className="@container rounded-2xl border border-line bg-panel p-4 shadow-card sm:p-5">
+    <section className="@container rounded-2xl border border-line bg-panel p-4 shadow-card sm:p-5">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
           <div className="text-[16px] font-semibold">{r.name}</div>
@@ -153,6 +149,6 @@ function Release({ r, i, stale }: { r: ReleaseView; i: number; stale: boolean })
           </motion.div>
         )}
       </AnimatePresence>
-    </motion.section>
+    </section>
   );
 }

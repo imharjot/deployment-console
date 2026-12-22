@@ -46,30 +46,29 @@ export function freshnessHeadline(f: Freshness, now: number = Date.now()): strin
   return undefined;
 }
 
-export function ago(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return s < 5 ? "just now" : `${s} s ago`;
-  const m = Math.round(s / 60);
-  if (m < 60) return `${m} min ago`;
-  const h = Math.round(m / 60);
-  if (h < 48) return `${h} h ago`;
-  return `${Math.round(h / 24)} d ago`;
+// An age in words, whole units rounded down: "just now" for the first minute, then "3m ago", "2h ago", "5d ago".
+export function ago(ageMs: number): string {
+  const s = Math.max(0, Math.floor(ageMs / 1000));
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
 }
 
-// "14:02 UTC" today, "2026-10-04 14:02 UTC" further back. UTC so the server and every viewer agree.
+// "14:02 UTC" today, "2026-10-04 14:02 UTC" further back: what the server writes. The UI passes its own (asOf()).
 function clock(at: number, now: number): string {
   const iso = new Date(at).toISOString();
   const day = now - at < 20 * 3600_000 && iso.slice(0, 10) === new Date(now).toISOString().slice(0, 10);
   return `${day ? "" : `${iso.slice(0, 10)} `}${iso.slice(11, 16)} UTC`;
 }
 
-// "as of 14:02 UTC (3 min ago) · partial: 2 sources denied"
-export function describeFreshness(f: Freshness, now: number = Date.now()): string {
+// "as of 14:02 UTC (3m ago) · partial: 2 sources denied". `at` writes the time, in the viewer's zone in the UI.
+export function describeFreshness(f: Freshness, now: number = Date.now(), at: (ms: number, now: number) => string = clock): string {
   const parts: string[] = [];
   if (!knownAge(f)) parts.push("age unknown");
   else {
     const stale = isStale(f, now);
-    parts.push(`${stale ? "stale — " : ""}as of ${clock(f.observedAt!, now)} (${ago(now - f.observedAt!)})`);
+    parts.push(`${stale ? "stale — " : ""}as of ${at(f.observedAt!, now)} (${ago(now - f.observedAt!)})`);
   }
   const notes = (f.notes ?? []).filter(Boolean);
   if (f.completeness === "partial") parts.push(notes.length ? `partial: ${notes.join(", ")}` : "partial");

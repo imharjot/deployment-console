@@ -12,6 +12,7 @@ import { useSearchParams } from "next/navigation";
 import { useState } from "react";
 import { Overview } from "@/components/overview/overview";
 import { Skeleton } from "@/components/ui";
+import { useEnvInUrl } from "@/lib/client/env";
 import { homeTarget, overviewLink } from "@/lib/dashboards";
 import { Page } from "@/app/_components/page-frame";
 import { DashboardSkeleton, DashboardView } from "./dashboard-view";
@@ -61,6 +62,7 @@ export function Home() {
   const [stay, setStay] = useState(wantsOverview);
   if (wantsOverview && !stay) setStay(true);
   const { prefs, error } = usePrefs();
+  useEnvInUrl(stay || (!!prefs && homeTarget(prefs.home).kind === "overview")); // not when the Overview only stands in
   if (stay) return <Overview />;
   if (!prefs) return error ? <Overview /> : <HomeSkeleton />;
   const t = homeTarget(prefs.home);

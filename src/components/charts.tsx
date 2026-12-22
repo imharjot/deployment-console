@@ -1,13 +1,11 @@
 "use client";
 // Charts. Geometry and number rules live in src/lib/chart-scale.ts (pure, tested): the x axis is time, lines break at
 // gaps, the y axis starts at 0 with 1-2-2.5-5 ticks, and neutral series are never drawn in red or amber (F13, F36).
-import { motion } from "motion/react";
 import { memo, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent } from "react";
 import { asOf, nearestIndex, niceScale, rateDisplay, timePath, withUnit, xOf, yFloor, yOf, type Frame, type HoverStore, type Point } from "@/lib/chart-scale";
 import { stamp, stampShort } from "@/lib/client/format";
 import type { MetricSeries, ObsChart, Observability } from "@/lib/types";
-import { EASE } from "./motion";
-import { cx } from "./ui";
+import { Time, cx } from "./ui";
 
 function pathOf(values: number[], w: number, h: number, max: number, pad = 2) {
   if (values.length < 2) return { line: "", area: "" };
@@ -34,8 +32,8 @@ export function Sparkline({ values, color = "var(--accent)", height = 28, max }:
           <stop offset="1" stopColor={color} stopOpacity="0" />
         </linearGradient>
       </defs>
-      <motion.path d={area} fill={`url(#${id})`} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.6, ease: EASE }} />
-      <motion.path d={line} fill="none" stroke={color} strokeWidth="1.25" strokeLinejoin="round" vectorEffect="non-scaling-stroke" initial={{ pathLength: 0 }} animate={{ pathLength: 1 }} transition={{ duration: 0.7, ease: EASE }} />
+      <path d={area} fill={`url(#${id})`} />
+      <path d={line} fill="none" stroke={color} strokeWidth="1.25" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
     </svg>
   );
 }
@@ -91,7 +89,7 @@ export function MetricChart({ series, color = "var(--text-2)", height = 150, ran
         <div className="min-w-0 truncate text-[14px] font-medium text-fg-2" title={series.label}>{series.label}</div>
         <div className="text-right">
           <div className="font-display text-[26px] leading-none tabular-nums">{hv ? fmt(hv[1]) : last ? fmt(last[1]) : "—"}</div>
-          {!hv && last && old !== undefined && <div className="mt-1 text-[11.5px] text-degraded">as of {stamp(old)}</div>}
+          {!hv && last && old !== undefined && <div className="mt-1 text-[11.5px] text-degraded">as of <Time at={old} exact /></div>}
         </div>
       </div>
       <div
@@ -122,8 +120,8 @@ export function MetricChart({ series, color = "var(--text-2)", height = 150, ran
                 {axisLabel(pw, yOf(v, frame), withUnit(v, unit, true))}
               </g>
             ))}
-            <motion.path d={area} fill={`url(#${id})`} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.6, ease: EASE }} />
-            <motion.path d={line} fill="none" stroke={color} strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round" initial={{ pathLength: 0, opacity: 0 }} animate={{ pathLength: 1, opacity: 1 }} transition={{ duration: 0.7, ease: EASE }} />
+            <path d={area} fill={`url(#${id})`} />
+            <path d={line} fill="none" stroke={color} strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round" />
             {hv && (
               <g>
                 <line x1={xOf(hv[0], frame)} x2={xOf(hv[0], frame)} y1="0" y2={height} stroke="var(--border-strong)" />
@@ -133,8 +131,8 @@ export function MetricChart({ series, color = "var(--text-2)", height = 150, ran
           </svg>
         )}
         <div className="mt-1.5 flex justify-between gap-2 text-[11px] text-fg-3" style={{ width: pw }}>
-          <span>{stamp(r[0])}</span>
-          <span>{hv ? stamp(hv[0]) : old !== undefined || !live ? stamp(r[1]) : "now"}</span>
+          <Time at={r[0]} exact />
+          <span>{hv || old !== undefined || !live ? <Time at={hv?.[0] ?? r[1]} exact /> : "now"}</span>
         </div>
       </div>
     </div>
@@ -143,8 +141,8 @@ export function MetricChart({ series, color = "var(--text-2)", height = 150, ran
 
 // ---------- multi-series chart with a shared crosshair + deploy markers (metrics page) ----------
 
-// Muted categorical colours, tuned per theme in globals.css (--series-1…8). Neutral series never take the red (4) or
-// the ambers (2, 7): those read as errors. A sixth series repeats the first colours dashed.
+// Categorical colours, tuned per theme in globals.css (--series-1…8): the five that stay apart for colour-blind readers
+// too, any pair of them. A sixth series repeats the first colours dashed.
 export const SERIES_COLORS = [1, 3, 5, 6, 8].map((i) => `var(--series-${i})`);
 const ERROR_CHART = /^(err|5xx|rejected)/;
 function colorOf(chart: ObsChart, index: number, id: string) {
@@ -266,7 +264,7 @@ export const MultiChart = memo(function MultiChart({ chart, deploys = EMPTY_DEPL
             ))}
             {deploys.filter((d) => d.at >= t0 && d.at <= t1).map((d) => {
               const rollback = d.kind === "rollback";
-              const c = rollback ? "var(--degraded)" : "var(--accent)";
+              const c = rollback ? "var(--degraded)" : "var(--text-3)";
               return (
                 <g key={`${d.at}-${d.service}`}>
                   <line x1={xOf(d.at, frame)} x2={xOf(d.at, frame)} y1={0} y2={height} stroke={c} strokeOpacity={rollback ? 0.7 : 0.4} strokeDasharray={rollback ? "3 2" : "1 3"} strokeLinecap="round" />
@@ -280,9 +278,7 @@ export const MultiChart = memo(function MultiChart({ chart, deploys = EMPTY_DEPL
               p.line ? (
                 <g key={p.id}>
                   {disp.series.length === 1 && p.area && <path d={p.area} fill={`url(#${gid})`} />}
-                  {/* motion's pathLength draws with its own stroke-dasharray, which would erase a dashed series' dashes:
-                      those fade in instead. */}
-                  <motion.path d={p.line} fill="none" stroke={p.color} strokeWidth="1.5" strokeDasharray={p.dash} strokeLinejoin="round" strokeLinecap="round" initial={p.dash ? { opacity: 0 } : { pathLength: 0 }} animate={p.dash ? { opacity: 1 } : { pathLength: 1 }} transition={{ duration: 0.7, ease: EASE }} />
+                  <path d={p.line} fill="none" stroke={p.color} strokeWidth="1.5" strokeDasharray={p.dash} strokeLinejoin="round" strokeLinecap="round" />
                 </g>
               ) : null,
             )}

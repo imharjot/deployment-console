@@ -1,15 +1,13 @@
 "use client";
-import { motion } from "motion/react";
 import { Gauge, Rocket, RotateCcw } from "lucide-react";
 import { useMemo, useState } from "react";
 import useSWR from "swr";
 import { MultiChart, Sparkline, type Deploy } from "@/components/charts";
 import { FreshnessBanner } from "@/components/freshness-banner";
-import { AnimatedNumber, enter } from "@/components/motion";
-import { hue } from "@/components/hue";
+import { AnimatedNumber } from "@/components/motion";
 import { Chip, Empty, Segmented, Skeleton, TimeAgo, cx } from "@/components/ui";
 import { createHoverStore, fmtNumber, trimPartialBins, type HoverStore } from "@/lib/chart-scale";
-import { loadedAt, trackedJson, useEnv } from "@/lib/client/env";
+import { loadedAt, trackedJson, useEnv, useEnvInUrl } from "@/lib/client/env";
 import { keptFreshness, shortSha, stamp } from "@/lib/client/format";
 import type { Freshness } from "@/lib/freshness";
 import type { EnvName, ObsChart, Observability, Performance } from "@/lib/types";
@@ -29,6 +27,7 @@ type WithFreshness<T> = T & { freshness?: Freshness };
 
 export default function MetricsPage() {
   const { env } = useEnv();
+  useEnvInUrl();
   const [minutes, setMinutes] = useState("360");
   // One crosshair for every chart; moving it re-renders only crosshairs and legends (F50).
   const [hover] = useState<HoverStore>(createHoverStore);
@@ -50,12 +49,8 @@ export default function MetricsPage() {
     <Page width="wide">
       <PageHeader
         title="Metrics"
-        description={
-          <>
-            CloudWatch · {env} · <span className="pointer-coarse:hidden">hover</span><span className="hidden pointer-coarse:inline">touch</span> any chart to line them all up · dashed lines are deploys
-            {data?.deploysNote && <span className="text-fg-3"> ({data.deploysNote})</span>}
-          </>
-        }
+        description="From CloudWatch. Point at any chart to line them all up at the same moment; dashed lines are deploys."
+        status={data?.deploysNote}
         actions={<Segmented id="obs-range" value={minutes} onChange={setMinutes} options={RANGES} />}
       />
 
@@ -77,15 +72,15 @@ export default function MetricsPage() {
 
       {error && !data && <Empty title="Could not load metrics" hint={(error as Error).message} />}
       {isLoading && !data && <SectionsSkeleton />}
-      {data?.sections.map((s, si) => (
-        <motion.section key={s.title} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ ...enter, delay: Math.min(si, 6) * 0.04 }} className="space-y-3">
+      {data?.sections.map((s) => (
+        <section key={s.title} className="space-y-3">
           <SectionTitle>{s.title}</SectionTitle>
           <div className={s.charts.length > 3 ? "grid gap-4 md:grid-cols-2 xl:grid-cols-3" : "grid gap-4 lg:grid-cols-2"}>
             {s.charts.map((c) => (
               <MultiChart key={c.id} chart={c} deploys={deploys} hover={hover} range={range} />
             ))}
           </div>
-        </motion.section>
+        </section>
       ))}
     </Page>
   );
@@ -171,16 +166,14 @@ function PerformanceSection({ env, minutes, hover, range, deploys }: { env: EnvN
   const errSeries = data?.errors.series.find((s) => (scope === "all" ? s.id === "err-all" : s.id === `err-${scope}`));
   const pts = (id?: string) => (id ? lat?.series.find((s) => s.label === id)?.points.map((p) => p[1]) : undefined);
   const perMinute = t?.rps !== null && t?.rps !== undefined && t.rps > 0 && t.rps < 1;
-  // Each tile in its own hue (a dot by the label, a hairline on top, its sparkline) so a row of numbers reads apart.
-  const tile = (label: string, value: number | null | undefined, unit: string, o: { spark?: number[]; tone?: "bad" | "warn"; sub?: string; className?: string; hue?: string } = {}) => (
-    <div className={cx("relative min-w-0 overflow-hidden rounded-xl border border-line bg-panel p-3 shadow-card", o.className)} style={hue(o.hue ?? "hue-slate")}>
-      <span aria-hidden className="pointer-events-none absolute inset-x-0 top-0 h-0.5 bg-[var(--hue)] opacity-60" />
-      <div className="flex items-center gap-1.5 text-[12px] text-fg-3"><span className="size-1.5 flex-none rounded-full bg-[var(--hue)]" />{label}</div>
+  const tile = (label: string, value: number | null | undefined, unit: string, o: { spark?: number[]; tone?: "bad" | "warn"; sub?: string; className?: string } = {}) => (
+    <div className={cx("relative min-w-0 overflow-hidden rounded-xl border border-line bg-panel p-3 shadow-card", o.className)}>
+      <div className="text-[12px] text-fg-3">{label}</div>
       <div className={cx("mt-1 font-display text-[28px] leading-none tabular-nums transition-colors duration-300", o.tone === "bad" ? "text-down" : o.tone === "warn" ? "text-degraded" : "text-fg")}>
         {value === null || value === undefined ? "—" : <AnimatedNumber value={num(value)} />}
         <span className="ml-1 font-sans text-xs text-fg-3">{unit}</span>
       </div>
-      {o.sub ? <div className="mt-1.5 truncate text-[12px] text-fg-3" title={o.sub}>{o.sub}</div> : <div className="mt-1.5"><Sparkline values={o.spark} height={22} color="var(--hue)" /></div>}
+      {o.sub ? <div className="mt-1.5 truncate text-[12px] text-fg-3" title={o.sub}>{o.sub}</div> : <div className="mt-1.5"><Sparkline values={o.spark} height={22} color="var(--text-3)" /></div>}
     </div>
   );
   const counts = [
@@ -212,23 +205,22 @@ function PerformanceSection({ env, minutes, hover, range, deploys }: { env: EnvN
       {data?.source === "none" && <div className="rounded-xl border border-degraded/30 bg-degraded/8 px-4 py-2.5 text-[14px] text-fg-2">{data.note}</div>}
       {data && data.source !== "none" && (
         <>
-          <div className="stagger grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-7">
-            {perMinute ? tile("Requests / min", (t?.rps ?? 0) * 60, "req/min", { spark: rpsSeries?.points.map((p) => p[1]), hue: "hue-blue" }) : tile("Requests / sec", t?.rps, "rps", { spark: rpsSeries?.points.map((p) => p[1]), hue: "hue-blue" })}
-            {tile("Average", t?.avg, "ms", { spark: pts("avg"), hue: "hue-cyan" })}
-            {tile("p50", t?.p50, "ms", { spark: pts("p50"), hue: "hue-teal" })}
-            {tile("p90", t?.p90, "ms", { spark: pts("p90"), hue: "hue-violet" })}
-            {tile("p99", t?.p99, "ms", { spark: pts("p99"), tone: t?.p99 && t.p99 > 1000 ? "warn" : undefined, hue: "hue-pink" })}
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-7">
+            {perMinute ? tile("Requests / min", (t?.rps ?? 0) * 60, "req/min", { spark: rpsSeries?.points.map((p) => p[1]) }) : tile("Requests / sec", t?.rps, "rps", { spark: rpsSeries?.points.map((p) => p[1]) })}
+            {tile("Average", t?.avg, "ms", { spark: pts("avg") })}
+            {tile("p50", t?.p50, "ms", { spark: pts("p50") })}
+            {tile("p90", t?.p90, "ms", { spark: pts("p90") })}
+            {tile("p99", t?.p99, "ms", { spark: pts("p99"), tone: t?.p99 && t.p99 > 1000 ? "warn" : undefined })}
             {tile("5xx rate", t?.errPct, "%", {
-              hue: "hue-rose",
               spark: counts ? undefined : errSeries?.points.map((p) => p[1]),
               sub: counts || undefined,
               tone: t?.errPct && t.errPct >= 1 ? "bad" : t?.errPct && t.errPct > 0.1 ? "warn" : undefined,
             })}
             {/* The odd seventh tile spans the row in the two-column phone grid. */}
-            {tile("Requests in window", t?.requests, "", { className: "max-sm:col-span-2", hue: "hue-indigo" })}
+            {tile("Requests in window", t?.requests, "", { className: "max-sm:col-span-2" })}
           </div>
           <div className="text-[12px] text-fg-3">Tiles: last ~5 minutes (percentiles from the newest bucket). {data.note}</div>
-          <div className="stagger grid gap-4 xl:grid-cols-3">
+          <div className="grid gap-4 xl:grid-cols-3">
             <MultiChart chart={data.rps} deploys={deploys} hover={hover} range={span} />
             {lat && <MultiChart chart={lat} deploys={deploys} hover={hover} range={span} />}
             <MultiChart chart={data.errors} deploys={deploys} hover={hover} range={span} />

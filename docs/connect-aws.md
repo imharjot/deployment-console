@@ -350,8 +350,8 @@ from the rest of the console:
   and `aws:ecs:serviceName` (Billing and Cost Management → Cost allocation tags). New data starts within 24 hours and
   is not back-filled.
 - **Every Cost Explorer request costs $0.01.** The console takes one snapshot of 4 requests at most every 6 hours, and
-  only when someone opens the page: at most about $5 a month. See [Costs](costs.md#what-it-costs). Cost Explorer is
-  answered from `us-east-1` whatever `AWS_REGION` says, and its actions can't be scoped to resources
+  only while the page or a Costs widget is open: at most about $5 a month. See [Costs](costs.md#what-it-costs). Cost
+  Explorer is answered from `us-east-1` whatever `AWS_REGION` says, and its actions can't be scoped to resources
   (`Resource: "*"`).
 
 ## If something is missing

@@ -51,22 +51,12 @@ export function IncidentView({ home }: { home?: boolean }) {
     <Page width="wide">
       <PageHeader
         title={
-          <span className="inline-flex items-center gap-3">
-            <Siren className="size-7 flex-none text-down" strokeWidth={1.5} aria-hidden /> Incident view
+          <span className="inline-flex items-center gap-2">
+            <Siren className="size-5 flex-none text-fg-3" strokeWidth={1.75} aria-hidden /> Incident view
           </span>
         }
-        description={
-          <>
-            Everything you need while something is wrong, on one screen: open issues, firing alarms, failing CI, deploys and rollbacks in the last 6 hours, a
-            chart for each unhealthy service and pending approvals. Read-only — every panel links to where you can act.
-            {home && (
-              <>
-                {" "}
-                <Link href="/?view=overview" className="text-accent hover:underline">Overview</Link>
-              </>
-            )}
-          </>
-        }
+        description="Everything you need while something is wrong, on one screen: open issues, firing alarms, failing CI, deploys and rollbacks in the last 6 hours, a chart for each unhealthy service and pending approvals. Read-only: every panel links to where you can act."
+        status={home && <Link href="/?view=overview" className="text-accent hover:underline">Overview</Link>}
         actions={
           <>
             {issues.data && (

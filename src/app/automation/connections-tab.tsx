@@ -19,7 +19,6 @@ import { secretBody, secretFields, type ProviderOptionLike, type SecretFieldKey 
 import { CHATGPT_START_PATH, CHATGPT_USAGE_URL, planAccountLabel } from "@/lib/agents/chatgpt/info";
 import type { ConnectionPolicy, ConnectionView, EndpointEntry } from "@/lib/agents/connection-rules";
 import { ApiError, postJson } from "@/lib/client/api";
-import { stamp } from "@/lib/client/format";
 import { DataTable, type Column } from "../_components/data-table";
 import { SectionTitle } from "../_components/page-frame";
 
@@ -170,7 +169,7 @@ export function ConnectionsTab({ me }: { me: Me }) {
       label: "used",
       slot: "meta",
       className: "whitespace-nowrap text-fg-2",
-      cell: (c) => (c.lastUsedAt ? <span title={stamp(c.lastUsedAt)}><TimeAgo at={c.lastUsedAt} /></span> : <span className="text-fg-3">never</span>),
+      cell: (c) => (c.lastUsedAt ? <TimeAgo at={c.lastUsedAt} /> : <span className="text-fg-3">never</span>),
     },
     {
       key: "payer",

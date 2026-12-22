@@ -1,9 +1,10 @@
 "use client";
 import { clsx } from "clsx";
-import { Check, Copy, Eye, EyeOff } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, Info } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from "react";
-import { ago, agoChangesAt } from "@/lib/client/format";
+import { useZone } from "@/lib/client/clock-zone";
+import { stamp, stampBoth, timeChangesAt, timeText } from "@/lib/client/format";
 import { regionLabel } from "@/lib/client/region";
 import { Portal, popover, spring } from "./motion";
 
@@ -121,6 +122,15 @@ export function Tip({ text, children, id, className }: { text?: ReactNode; child
   );
 }
 
+// What a page or a section is, one tap or hover away instead of a paragraph above the data.
+export function InfoTip({ text, label = "About this page" }: { text: ReactNode; label?: string }) {
+  return (
+    <Tip text={text} className="flex-none rounded-full p-1 text-fg-3 hover:text-fg-2 pointer-coarse:-m-1.5 pointer-coarse:p-3">
+      <Info role="img" aria-label={label} className="size-4" strokeWidth={1.75} />
+    </Tip>
+  );
+}
+
 // An on/off setting that applies at once. Without a visible label, give it an aria-label.
 export function Switch({ checked, onChange, label, disabled, className, ...aria }: { checked: boolean; onChange(next: boolean): void; label?: ReactNode; disabled?: boolean; className?: string; "aria-label"?: string }) {
   return (
@@ -155,7 +165,7 @@ export function Chip({ children, tone, className, mono }: { children: ReactNode;
     <span
       className={cx(
         "inline-flex items-center gap-1 rounded-md border px-1.5 py-px text-[12px] leading-4",
-        mono && "font-mono",
+        mono && "max-w-full font-mono [overflow-wrap:anywhere]", // ids and IAM actions can be wider than a phone
         !tone && "border-line bg-panel-2 text-fg-2",
         tone === "ok" && "border-up/25 bg-up/8 text-up",
         tone === "warn" && "border-degraded/25 bg-degraded/8 text-degraded",
@@ -213,10 +223,12 @@ export function useEdgeFade<T extends HTMLElement>(current?: unknown) {
   return ref;
 }
 
-// Segmented control with a sliding indicator.
+// Segmented control with a sliding indicator. Wider than its place (a phone), it scrolls sideways and fades at the edge
+// with more to show, so no caller has to wrap it.
 export function Segmented<T extends string>({ value, options, onChange, id, size = "md" }: { value: T; options: { value: T; label: ReactNode }[]; onChange: (v: T) => void; id: string; size?: "sm" | "md" }) {
+  const ref = useEdgeFade<HTMLDivElement>(value);
   return (
-    <div role="tablist" className="relative isolate inline-flex rounded-lg border border-line bg-panel-2 p-0.5">
+    <div ref={ref} role="tablist" className="edge-fade no-scrollbar relative isolate inline-flex max-w-full overflow-x-auto overscroll-x-contain rounded-lg border border-line bg-panel-2 p-0.5">
       {options.map((o) => {
         const active = o.value === value;
         return (
@@ -227,8 +239,8 @@ export function Segmented<T extends string>({ value, options, onChange, id, size
             aria-selected={active}
             onClick={() => onChange(o.value)}
             className={cx(
-              "group relative rounded-md font-medium transition-colors duration-200",
-              size === "sm" ? "px-2.5 py-1 text-xs pointer-coarse:py-2.5" : "px-3 py-1.5 text-[14px] pointer-coarse:py-2.5",
+              "group relative flex-none rounded-md font-medium transition-colors duration-200 focus-visible:outline-offset-[-2px]",
+              size === "sm" ? "px-2.5 py-1 text-xs pointer-coarse:py-[11px]" : "px-3 py-1.5 text-[14px] pointer-coarse:py-2.5",
               active ? "text-fg" : "text-fg-3 hover:text-fg-2",
             )}
           >
@@ -279,7 +291,7 @@ export function Skeleton({ className }: { className?: string }) {
 
 export function Empty({ icon, title, hint }: { icon?: ReactNode; title: string; hint?: ReactNode }) {
   return (
-    <div className="fade-in grid place-items-center gap-2 py-14 text-center">
+    <div className="grid place-items-center gap-2 py-14 text-center">
       {icon && <div className="mb-1 grid size-10 place-items-center rounded-full border border-line text-fg-3">{icon}</div>}
       <div className="text-sm font-medium text-fg-2">{title}</div>
       {hint && <div className="max-w-sm text-xs leading-relaxed text-fg-3">{hint}</div>}
@@ -331,15 +343,22 @@ export function RegionBadge({ region, className }: { region?: string; className?
   );
 }
 
-// Re-renders only when its label changes (once a minute at most); digits keep their width, so nothing around it moves.
-export function TimeAgo({ at, className }: { at: number | string | undefined; className?: string }) {
-  const n = useClockAt((now) => (now ? agoChangesAt(at, now) : undefined));
+// Every time in the console: relative for a day ("3h ago"), then the moment ("21 Dec 14:02"), or always the full moment
+// with `exact`. In the viewer's chosen zone; the tooltip gives local time and UTC together. Re-renders only when its
+// label changes (once a minute at most); digits keep their width, so nothing around it moves.
+export function Time({ at, exact, className }: { at: number | string | undefined; exact?: boolean; className?: string }) {
+  const zone = useZone();
+  const n = useClockAt((now) => (now && !exact ? timeChangesAt(at, now) : undefined));
+  const t = typeof at === "string" ? Date.parse(at) : at;
+  const known = !!t && Number.isFinite(t);
   return (
-    <time suppressHydrationWarning className={cx("tabular-nums", className)} title={at ? new Date(at).toISOString() : undefined}>
-      {n ? ago(at, n) : "—"}
+    <time suppressHydrationWarning className={cx("tabular-nums", className)} dateTime={known ? new Date(t).toISOString() : undefined} title={n && known ? stampBoth(t) : undefined}>
+      {!n ? "—" : exact ? stamp(t, zone) : timeText(t, n, zone)}
     </time>
   );
 }
+// The name most call sites still use for the same component.
+export const TimeAgo = Time;
 
 export function copy(text: string) {
   return navigator.clipboard?.writeText(text);

@@ -36,7 +36,7 @@ function DashboardCard({ d, home, last }: { d: DashboardSummary; home: boolean; 
     <Link href={`/dashboards/${d.id}`} className={CARD}>
       <span className="flex min-w-0 items-start gap-2">
         <span className="min-w-0 flex-1 truncate text-[16px] font-medium tracking-[-0.01em]">{d.name}</span>
-        {home && <House className="mt-0.5 size-4 flex-none text-up" aria-label="Your home page" />}
+        {home && <House className="mt-0.5 size-4 flex-none text-accent" aria-label="Your home page" />}
       </span>
       {d.description && <span className="line-clamp-2 text-[13.5px] leading-snug text-fg-3">{d.description}</span>}
       <span className="mt-auto flex flex-wrap items-center gap-1.5 pt-1 text-[12.5px] text-fg-3">
@@ -53,12 +53,12 @@ function DashboardCard({ d, home, last }: { d: DashboardSummary; home: boolean; 
 }
 
 function Grid({ children }: { children: ReactNode }) {
-  return <div className="stagger grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{children}</div>;
+  return <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{children}</div>;
 }
 
 const TEMPLATE_ICON: Record<TemplateId, ReactNode> = {
   "team-overview": <Users className="size-4" aria-hidden />,
-  incident: <Siren className="size-4 text-down" aria-hidden />,
+  incident: <Siren className="size-4" aria-hidden />,
 };
 
 function NewDialog({ templates, initial, onClose }: { templates: TemplateInfo[]; initial: TemplateId | "blank"; onClose: () => void }) {

@@ -108,7 +108,7 @@ const columns: Column<RunListItem>[] = [
     cell: (r) => (r.connection ? <span className="block @min-2xl:truncate" title={r.connection.payer}>{r.connection.label ?? r.connection.id}{r.connection.payer ? ` · ${r.connection.payer}` : ""}</span> : r.kind === "external" ? "the client's own" : "none"),
   },
   { key: "by", header: "Started by", label: "by", slot: "meta", className: "text-fg-2 @max-2xl:[overflow-wrap:anywhere]", cell: (r) => initiatorOf(r) ?? (r.kind === "workflow" ? "trigger" : "—") },
-  { key: "updated", header: "Updated", slot: "meta", className: "whitespace-nowrap text-fg-2", cell: (r) => <span title={stamp(r.updatedAt)}><TimeAgo at={r.updatedAt} /></span> },
+  { key: "updated", header: "Updated", slot: "meta", className: "whitespace-nowrap text-fg-2", cell: (r) => <TimeAgo at={r.updatedAt} /> },
 ];
 
 function RunList({ admin, scope, setScope }: { admin: boolean; scope: "mine" | "all"; setScope(s: "mine" | "all"): void }) {

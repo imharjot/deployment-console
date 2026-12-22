@@ -122,6 +122,9 @@ for (; cur && pages < 3; pages++) {
   cur = older.json.older;
 }
 check("logs older: 3 pages, each strictly older and time-ordered", gapFree && pages === 3, `back to ${new Date(oldest).toISOString()}`);
+const logged = (await get("/api/logs/services?env=production")).json;
+check("the Logs page's services come with a name and a state, and the console's own is marked", logged.some((s) => s.id === "api" && s.name && s.state) && logged.filter((s) => s.self).length === 1, JSON.stringify(logged).slice(0, 200));
+check("log services of an unknown env is 404", (await get("/api/logs/services?env=dev")).status === 404);
 check("logs for an unknown service is 400", (await get("/api/logs/tail?env=staging&services=../../etc")).status === 400);
 const now = Date.now();
 const search = await get(`/api/logs/search?env=staging&services=worker&q=${encodeURIComponent("batch committed")}&mode=text&start=${now - 3600e3}&end=${now}`);

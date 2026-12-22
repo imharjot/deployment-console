@@ -1,7 +1,7 @@
 "use client";
 import { AnimatePresence, motion } from "motion/react";
 import { CheckCircle2, Info, Loader2, X, XCircle } from "lucide-react";
-import { createContext, useCallback, useContext, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { enter, exit, spring } from "./motion";
 
 type Tone = "ok" | "error" | "info" | "busy";
@@ -45,8 +45,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     [schedule],
   );
 
+  // One object for good: an effect that depends on the toaster and shows a toast must not run again because of it.
+  const toaster = useMemo(() => ({ push, update }), [push, update]);
   return (
-    <Ctx.Provider value={{ push, update }}>
+    <Ctx.Provider value={toaster}>
       {children}
       <div className="pointer-events-none fixed inset-x-3 bottom-[max(0.75rem,env(safe-area-inset-bottom))] z-[100] flex flex-col gap-2 sm:inset-x-auto sm:bottom-5 sm:right-5 sm:w-[360px]" aria-live="polite">
         {/* Toasts rise 8px and settle; leaving ones shrink away in place while the stack closes up. */}

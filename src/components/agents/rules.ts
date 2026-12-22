@@ -12,6 +12,9 @@ export type Tone = "ok" | "warn" | "bad" | "muted" | "accent";
 
 export const AUTOMATION_TABS = ["approvals", "runs", "workflows", "agents", "connections", "connect", "tokens", "operations"] as const;
 export type AutomationTab = (typeof AUTOMATION_TABS)[number];
+export const AUTOMATION_TAB_LABEL: Record<AutomationTab, string> = {
+  approvals: "Approvals", runs: "Runs", workflows: "Workflows", agents: "Agents", connections: "Connections", connect: "Connect your agent", tokens: "API tokens", operations: "Operations",
+};
 
 // The hash is "#<tab>", "#runs/<run id>" or "#workflows/<workflow id>". No hash: Approvals when something waits for a
 // decision, else Runs.

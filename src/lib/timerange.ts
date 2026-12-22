@@ -41,6 +41,30 @@ export function rangeProblem(start: number, end: number, now = Date.now(), maxMs
   return undefined;
 }
 
+// The window just before or after this one, of the same length. Forward stops at now, where it follows the clock again.
+// Time passes between a step back and the step forward, so ending within a minute of now, or a twentieth of the
+// window, counts as now: otherwise that step would leave a window that stopped seconds ago and never refreshes.
+export function shiftRange(r: TimeRange, by: -1 | 1, now = Date.now()): TimeRange {
+  const { start, end } = resolveRange(r, now);
+  const span = end - start;
+  if (by < 0 || now - (end + span) > Math.max(60_000, span / 20)) return { kind: "between", from: start + by * span, to: end + by * span };
+  return span % 60_000 === 0 && span <= MAX_RANGE_MS ? last(span / 60_000) : { kind: "between", from: now - span, to: now };
+}
+
+// One step wider: the next preset for "the last N", twice the length around the same middle for fixed moments (never
+// past now). undefined at the longest range.
+export function widenRange(r: TimeRange, now = Date.now()): TimeRange | undefined {
+  if (r.kind === "last") {
+    const next = RANGE_PRESETS.find((p) => p.minutes > r.minutes);
+    return next && last(next.minutes);
+  }
+  const span = r.to - r.from;
+  if (span >= MAX_RANGE_MS) return undefined;
+  const wide = Math.min(span * 2, MAX_RANGE_MS);
+  const to = Math.min(Math.max(now, r.to), Math.round(r.to + (wide - span) / 2));
+  return { kind: "between", from: to - wide, to };
+}
+
 // "90" (minutes), "15m", "6h", "7d" → minutes. Anything else: undefined.
 export function parseSpan(v: string | null | undefined): number | undefined {
   const m = /^(\d{1,5})(m|h|d)?$/.exec(v?.trim() ?? "");
@@ -67,6 +91,19 @@ export function rangeFromParams(p: { get(k: string): string | null }): TimeRange
   return minutes ? last(minutes) : undefined;
 }
 
+// The range a page should show for its URL: the link's, when it can be used, else the page's own with the reason, for
+// the time-range control to say. Every page that reads its range this way can pass it on to an API unchecked.
+export function readRange(p: { get(k: string): string | null }, fallback: TimeRange, now = Date.now()): { range: TimeRange; problem?: string } {
+  const range = rangeFromParams(p);
+  if (range?.kind === "last") return { range };
+  if (p.get("from") || p.get("to")) {
+    const problem = rangeProblem(moment(p.get("from")), moment(p.get("to")), now);
+    return problem || !range ? { range: fallback, problem } : { range };
+  }
+  const asked = p.get("range") ?? p.get("minutes");
+  return asked ? { range: fallback, problem: `"${asked.slice(0, 20)}" isn't a range from 1 minute to ${MAX_RANGE_DAYS} days.` } : { range: fallback };
+}
+
 // Writes the range into the params, replacing whatever range was there. undefined clears it.
 export function rangeToParams(p: URLSearchParams, r: TimeRange | undefined) {
   for (const k of ["range", "from", "to", "minutes"]) p.delete(k);
@@ -78,14 +115,17 @@ export function rangeToParams(p: URLSearchParams, r: TimeRange | undefined) {
   }
 }
 
-const dayFmt = (utc: boolean) => new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false, ...(utc ? { timeZone: "UTC" } : {}) });
+const dayFmt = (utc: boolean, year: boolean) => new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", ...(year ? { year: "numeric" } : {}), hour: "2-digit", minute: "2-digit", hour12: false, ...(utc ? { timeZone: "UTC" } : {}) });
 const timeOnly = (utc: boolean) => new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, ...(utc ? { timeZone: "UTC" } : {}) });
 const dateKey = (ms: number, utc: boolean) => (utc ? new Date(ms).toISOString().slice(0, 10) : new Date(ms).toDateString());
 
-// "Last 6 hours" · "21 Dec, 14:00 – 15:00" · "21 Dec, 22:00 – 22 Dec, 02:00"
-export function rangeLabel(r: TimeRange, utc = false): string {
+const yearOf = (ms: number, utc: boolean) => (utc ? new Date(ms).getUTCFullYear() : new Date(ms).getFullYear());
+
+// "Last 6 hours" · "21 Dec, 14:00 – 15:00" · "21 Dec, 22:00 – 22 Dec, 02:00" · "21 Dec 2025, 14:00 – 15:00": the year
+// is named on both ends unless both are in this one.
+export function rangeLabel(r: TimeRange, utc = false, now = Date.now()): string {
   if (r.kind === "last") return RANGE_PRESETS.find((x) => x.minutes === r.minutes)?.label ?? `Last ${spanText(r.minutes)}`;
-  const f = dayFmt(utc);
+  const f = dayFmt(utc, [r.from, r.to].some((t) => yearOf(t, utc) !== yearOf(now, utc)));
   return `${f.format(r.from)} – ${dateKey(r.from, utc) === dateKey(r.to, utc) ? timeOnly(utc).format(r.to) : f.format(r.to)}`;
 }
 

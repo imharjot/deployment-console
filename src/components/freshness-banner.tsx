@@ -1,8 +1,10 @@
 "use client";
 // R21: a stale, partial or failed-refresh view must say so. Renders nothing when the data is fresh and complete;
-// otherwise an amber status line with what is wrong and how old the data is ("as of 14:02 UTC (3 min ago) · …").
+// otherwise an amber status line with what is wrong and how old the data is ("as of 14:02 UTC (3m ago) · …").
 import { RefreshCw, TriangleAlert } from "lucide-react";
 import { describeFreshness, freshnessHeadline, isStale, type Freshness } from "@/lib/freshness";
+import { asOf } from "@/lib/client/format";
+import { useZone } from "@/lib/client/clock-zone";
 import { cx, useNow } from "./ui";
 
 export function FreshnessBanner({ f, onRetry, compact, now: at, className }: {
@@ -13,12 +15,13 @@ export function FreshnessBanner({ f, onRetry, compact, now: at, className }: {
   className?: string;
 }) {
   const clock = useNow();
+  const zone = useZone();
   const now = at ?? clock;
   // The shared clock reads 0 during server rendering: decide after hydration, never from the server's time.
   if (!f || !now) return null;
   const headline = freshnessHeadline(f, now);
   if (!headline) return null;
-  const detail = describeFreshness(f, now);
+  const detail = describeFreshness(f, now, (t, n) => asOf(t, n, zone));
   if (compact) {
     return (
       <span role="status" title={detail} className={cx("inline-flex min-w-0 items-center gap-1 text-[12.5px] text-degraded", className)}>
@@ -51,10 +54,11 @@ export function FreshnessBanner({ f, onRetry, compact, now: at, className }: {
 // A small chip for a tile or row whose own data is stale, of unknown age or partial. Nothing when fresh.
 export function StaleBadge({ f, now: at, className }: { f: Freshness | undefined; now?: number; className?: string }) {
   const clock = useNow();
+  const zone = useZone();
   const now = at ?? clock;
   if (!f || !now || !freshnessHeadline(f, now)) return null;
   const label = !f.observedAt || f.observedAt <= 0 ? "age unknown" : isStale(f, now) ? "stale" : f.error ? "refresh failed" : f.completeness === "partial" ? "partial" : "may be incomplete";
-  const detail = describeFreshness(f, now);
+  const detail = describeFreshness(f, now, (t, n) => asOf(t, n, zone));
   return (
     <span title={detail} className={cx("inline-flex items-center gap-1 rounded-md border border-degraded/25 bg-degraded/8 px-1.5 py-px text-[12px] leading-4 text-degraded", className)}>
       {label}

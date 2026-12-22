@@ -66,8 +66,8 @@ export function ApprovalsTab() {
           ) : waiting.length ? (
             <ul className="space-y-3">
               <AnimatePresence initial={false}>
-                {waiting.map((a, i) => (
-                  <Row key={a.id} index={i}>
+                {waiting.map((a) => (
+                  <Row key={a.id}>
                     <PendingCard a={a} />
                   </Row>
                 ))}
@@ -231,7 +231,7 @@ function TokenPendingCard({ a }: { a: ApprovalView }) {
 }
 
 const historyColumns: Column<ApprovalView>[] = [
-  { key: "when", header: "Requested", slot: "meta", className: "whitespace-nowrap text-fg-2", cell: (a) => <span title={stamp(a.createdAt)}><TimeAgo at={a.createdAt} /></span> },
+  { key: "when", header: "Requested", slot: "meta", className: "whitespace-nowrap text-fg-2", cell: (a) => <TimeAgo at={a.createdAt} /> },
   {
     key: "what",
     header: "Request",

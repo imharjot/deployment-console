@@ -39,6 +39,8 @@ function summary(v: SpendView | SpendUnavailable) {
     notes: [
       "Month-to-date includes today's partial numbers; AWS updates cost data a few times a day.",
       "Unblended cost, credits and refunds excluded, tax included.",
+      "vsSamePointLastMonth and spikes leave tax out: AWS books it on the 1st, for the whole month.",
+      ...(v.anomalies.status === "ok" && v.anomalies.smaller.length ? [`${v.anomalies.smaller.length} anomalies under $1 each are left out.`] : []),
       `Spikes: last 7 full days vs the 21 before, more than ${v.spikePercent}% and $1/day higher.`,
     ],
   };
@@ -50,7 +52,7 @@ export const ops = defineOps([
     title: "Summarise AWS spend",
     description:
       "Actual AWS spend from Cost Explorer: month to date, the forecast for month end, last month's total and the change against the same point last month, the top AWS services, spend per environment and per ECS service (from cost allocation tags), cost anomalies from AWS Cost Anomaly Detection and services whose daily spend recently spiked. " +
-      "Use it for questions like 'what are we spending', 'why did the bill go up', 'which environment costs most'. Serves a cached snapshot (refreshed at most every few hours); `asOf` says when it was taken. " +
+      "Use it for questions like 'what are we spending', 'why did the bill go up', 'which environment costs most'. Serves a cached snapshot; `asOf` says when it was taken. One older than costs.cacheHours (6 h) is replaced first, which AWS bills about $0.04. " +
       "If Cost Explorer is not enabled or not permitted it returns available:false with the fix — use costs.estimate instead.",
     risk: "read",
     perm: "costs",
@@ -62,7 +64,7 @@ export const ops = defineOps([
     title: "Estimate the monthly run rate",
     description:
       "A free, instant list-price estimate of what runs now, per environment and resource: Fargate tasks (task size × running count, ARM priced lower), EC2 hosts, RDS instances and ElastiCache nodes, as USD per month (730 hours). " +
-      "On-demand prices, excluding data transfer, storage, load balancers, NAT gateways, Spot and Savings Plans. Services on EC2 hosts show null with a note — their cost is the host's. " +
+      "On-demand prices, excluding data transfer, storage, load balancers, NAT gateways, public IPv4 addresses, Spot and Savings Plans. Services on EC2 hosts show null with a note — their cost is the host's. " +
       "Use it when Cost Explorer is unavailable, to compare environments by what they run, or to see what a resource costs. Optional `env` limits it to one environment id.",
     risk: "read",
     perm: "costs",
@@ -78,7 +80,7 @@ export const ops = defineOps([
       return {
         currency: "USD",
         monthlyTotal: usd(envs.reduce((a, e) => a + e.monthly, 0)),
-        note: `List-price estimate at each region's on-demand prices${r.customRates ? ", adjusted by pricing in console.config.json" : ""}; excludes data transfer, storage, load balancers, NAT, Spot and Savings Plans.`,
+        note: `List-price estimate at each region's on-demand prices${r.customRates ? ", adjusted by pricing in console.config.json" : ""}; excludes data transfer, storage, load balancers, NAT, public IPv4, Spot and Savings Plans.`,
         environments: envs.map((e) => ({
           env: e.env || "(not in an environment)",
           label: e.label,

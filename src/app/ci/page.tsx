@@ -13,7 +13,7 @@ import { useToast } from "@/components/toast";
 import { useMe } from "@/components/user-menu";
 import { Button, Chip, Empty, IconButton, Segmented, Skeleton, TimeAgo, cx, useNow } from "@/components/ui";
 import { ApiError, postJson } from "@/lib/client/api";
-import { loadedAt, trackedJson, useEnv, useEnvList } from "@/lib/client/env";
+import { loadedAt, trackedJson, useEnv, useEnvInUrl, useEnvList } from "@/lib/client/env";
 import { duration, keptFreshness, repoName, shortSha } from "@/lib/client/format";
 import { roleFor } from "@/lib/rbac";
 import type { CiJob, CiRun, TestReport } from "@/lib/types";
@@ -70,6 +70,7 @@ function StatusIcon({ status, conclusion, className }: { status: string; conclus
 
 export default function CiPage() {
   const { env } = useEnv();
+  useEnvInUrl();
   const envs = useEnvList().data;
   const repos = useSWR<string[]>("/api/ci/repos", { refreshInterval: 60_000 });
   const REPOS = repos.data ?? [];
@@ -131,8 +132,8 @@ export default function CiPage() {
         ) : (
           <ul className="divide-y divide-line">
             <AnimatePresence>
-              {data.map((r, i) => (
-                <Row key={r.id} index={i} fresh={fresh.has(String(r.id))} still={data.length > 100}>
+              {data.map((r) => (
+                <Row key={r.id} fresh={fresh.has(String(r.id))} still={data.length > 100}>
                   {/* Phones: time and duration join the meta line; from sm they get their own columns. */}
                   <button onClick={() => setOpen(r)} className="grid w-full grid-cols-[20px_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 text-left transition-colors duration-150 hover:bg-panel-2 focus-visible:outline-offset-[-2px] active:bg-panel-3/70 sm:grid-cols-[20px_minmax(0,1fr)_140px_120px_90px]">
                     <StatusIcon status={r.status} conclusion={r.conclusion} />

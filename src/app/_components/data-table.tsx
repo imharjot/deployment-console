@@ -50,7 +50,7 @@ export function DataTable<T>({ rows, rowKey, columns, label, fresh, still, rowCl
   columns: Column<T>[];
   /** Accessible name of the table. */
   label: string;
-  /** Keys of rows that just arrived (from useFresh): they tint in instead of fading up. */
+  /** Keys of rows that just arrived (from useFresh): only these animate in, with a tint. */
   fresh?: ReadonlySet<string>;
   /** Render rows without motion (large tables). */
   still?: boolean;
@@ -74,7 +74,7 @@ export function DataTable<T>({ rows, rowKey, columns, label, fresh, still, rowCl
             {rows.map((r, i) => {
               const key = rowKey(r, i);
               return (
-                <Row as="tr" key={key} index={i} fresh={fresh?.has(key)} still={still} className={clsx("transition-colors duration-150 hover:bg-panel-2/60", CARD, rowClassName?.(r))}>
+                <Row as="tr" key={key} fresh={fresh?.has(key)} still={still} className={clsx("transition-colors duration-150 hover:bg-panel-2/60", CARD, rowClassName?.(r))}>
                   {columns.map((c) => {
                     const slot = c.slot ?? "field";
                     const value = c.cell(r, i);

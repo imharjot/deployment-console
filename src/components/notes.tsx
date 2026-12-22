@@ -223,9 +223,7 @@ function NoteItem({ n, me, canEdit, tagsInUse, onUpdate, onDelete }: { n: Note; 
               <Loader2 className="size-3 animate-spin" aria-hidden /> saving…
             </span>
           ) : (
-            <span title={stamp(n.createdAt)}>
-              <TimeAgo at={n.createdAt} />
-            </span>
+            <TimeAgo at={n.createdAt} />
           )}
           {isEdited(n) && <span title={`edited ${stamp(n.updatedAt)}`}>· edited</span>}
         </div>

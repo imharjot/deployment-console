@@ -18,6 +18,7 @@ import {
   currentFailures, filterActivity, logsHref, neighbourhood, pinHref, regionMatches, safeHref, sampledFreshness, textSegments, widgetFreshness,
   type LogQueryPayload, type Pin, type SavedItem, type WidgetType,
 } from "@/lib/dashboards";
+import { clock, stampBoth, stampShort } from "@/lib/client/format";
 import { effectiveState, type Freshness } from "@/lib/freshness";
 import { coverageFreshness } from "@/lib/inventory/vanish";
 import { kindLabelOf, type InventoryView, type Resource } from "@/lib/inventory/types";
@@ -162,7 +163,7 @@ function MiniChart({ series }: { series: MetricSeries }) {
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col">
       <div className="flex min-w-0 items-baseline justify-between gap-2">
-        <span className="truncate text-[12.5px] text-fg-3">{hover !== null && shown ? new Date(shown[0]).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : series.label}</span>
+        <span className="truncate text-[12.5px] text-fg-3">{hover !== null && shown ? stampShort(shown[0]) : series.label}</span>
         <span className="font-display text-[24px] leading-none tabular-nums">{shown ? fmt(shown[1]) : "—"}</span>
       </div>
       <div
@@ -458,7 +459,7 @@ function LogQuery() {
         <ol className="space-y-1 font-mono text-[12px] leading-snug">
           {lines.map(([ts, , msg], i) => (
             <li key={`${ts}-${i}`} className="flex min-w-0 gap-2">
-              <time className="flex-none text-fg-3" dateTime={new Date(ts).toISOString()}>{new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time>
+              <time className="flex-none text-fg-3" dateTime={new Date(ts).toISOString()} title={stampBoth(ts)}>{clock(ts).slice(0, 8)}</time>
               <span className="min-w-0 truncate text-fg-2" title={msg}>{msg}</span>
             </li>
           ))}

@@ -19,7 +19,6 @@ import { Swap } from "@/components/motion";
 import { Button, Empty, Skeleton, TimeAgo, cx } from "@/components/ui";
 import { useMe } from "@/components/user-menu";
 import { ApiError, getJson } from "@/lib/client/api";
-import { stamp } from "@/lib/client/format";
 import { Page, PageHeader, SectionTitle } from "../_components/page-frame";
 
 // Only assistant runs, so workflow runs never crowd them out of the newest 50.
@@ -134,9 +133,7 @@ function RunRow({ r, active }: { r: RunListItem; active: boolean }) {
         <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-fg-3">
           <RunStateChip state={r.state} />
           {r.createdAt && (
-            <span title={stamp(r.createdAt)}>
-              <TimeAgo at={r.createdAt} />
-            </span>
+            <TimeAgo at={r.createdAt} />
           )}
           {r.connection?.label && <span className="min-w-0 truncate">· {r.connection.label}</span>}
         </div>

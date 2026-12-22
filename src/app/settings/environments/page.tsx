@@ -95,7 +95,6 @@ export default function EnvironmentsSettings() {
   const clean = !warnings.length && !data.errors.length && !data.config.errors.length;
   const regions = data.regionsInfo ?? [{ region: data.region, home: true, envs: data.envs.length }];
   const byRegion = regions.length > 1;
-  let n = 0;
 
   return (
     <div className="space-y-5">
@@ -156,7 +155,7 @@ export default function EnvironmentsSettings() {
                 </span>
               </h2>
             )}
-            {envs.map((e) => <EnvCard key={e.id} e={e} i={n++} clean={clean} />)}
+            {envs.map((e) => <EnvCard key={e.id} e={e} clean={clean} />)}
           </div>
         );
       })}
@@ -294,7 +293,7 @@ const serviceColumns = (e: Env): Column<Svc>[] => [
   { key: "health", header: "Health check", label: "Health", className: "whitespace-nowrap font-mono text-[12px] text-fg-2", cell: (s) => s.healthcheck && <span title={s.healthcheck} className="@max-2xl:whitespace-normal @max-2xl:[overflow-wrap:anywhere] @min-2xl:block @min-2xl:max-w-[260px] @min-2xl:truncate">{s.healthcheck}</span> },
 ];
 
-function EnvCard({ e, i, clean }: { e: Env; i: number; clean: boolean }) {
+function EnvCard({ e, clean }: { e: Env; clean: boolean }) {
   const [showEdges, setShowEdges] = useState(false);
   const bySource = e.edges.reduce<Record<string, number>>((m, x) => {
     const k = x.source.startsWith("inferred") ? (x.source.includes("security group") ? "security groups" : "connection strings") : x.source === "console.config.json workloads" ? "workloads" : x.source === "console.config.json" ? "config" : "load balancer";
@@ -302,7 +301,7 @@ function EnvCard({ e, i, clean }: { e: Env; i: number; clean: boolean }) {
     return m;
   }, {});
   return (
-    <motion.section initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ ...enter, delay: Math.min(i, 6) * 0.04 }} className="overflow-hidden rounded-2xl border border-line bg-panel shadow-card">
+    <section className="overflow-hidden rounded-2xl border border-line bg-panel shadow-card">
       <header className="flex flex-wrap items-center gap-2.5 border-b border-line px-4 py-3">
         <h2 className="text-[16px] font-semibold">{e.label}</h2>
         <Chip mono>{e.id}</Chip>
@@ -365,6 +364,6 @@ function EnvCard({ e, i, clean }: { e: Env; i: number; clean: boolean }) {
           </motion.div>
         )}
       </AnimatePresence>
-    </motion.section>
+    </section>
   );
 }

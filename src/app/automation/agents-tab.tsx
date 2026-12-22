@@ -354,9 +354,7 @@ function VersionsDialog({ def, onClose }: { def: DefinitionItem; onClose(): void
                 <div className="flex flex-wrap items-center gap-1.5 text-[14px]">
                   <Chip mono>v{v.version}</Chip>
                   <Chip tone={MODE_LABEL[v.mode]?.tone}>{MODE_LABEL[v.mode]?.label ?? v.mode}</Chip>
-                  <span className="text-[12.5px] text-fg-3" title={stamp(v.createdAt)}>
-                    <TimeAgo at={v.createdAt} />
-                  </span>
+                  <TimeAgo at={v.createdAt} className="text-[12.5px] text-fg-3" />
                 </div>
                 <details className="group mt-1">
                   <summary className="inline-flex cursor-pointer list-none items-center gap-1 text-[12.5px] text-fg-3 hover:text-fg-2 [&::-webkit-details-marker]:hidden">

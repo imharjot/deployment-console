@@ -43,9 +43,29 @@ the AWS account.
 
 Press **g** then a letter to jump: **o** Overview, **h** Dashboards, **g** Cloud map, **e** Resources, **m** Metrics,
 **l** Logs, **c** CI, **a** Activity, **r** Releases, **n** Notes, **b** Costs, **u** Audit, **t** Automation, **s**
-Settings, **d** Docs. ⌘K (Ctrl+K) opens the palette; **Save this view** (the bookmark in the header, or the palette)
-keeps the page with its filters under a name you can find again with ⌘K. The home page can be a dashboard or the
-Incident view ([Dashboards](dashboards.md)); the sidebar's Overview always opens the environments overview.
+Settings, **d** Docs. The home page can be a dashboard or the Incident view ([Dashboards](dashboards.md)); the
+sidebar's Overview always opens the environments overview.
+
+**⌘K (Ctrl+K)** opens the palette: pages, settings sections, automation tabs, environments, services, everything on the
+cloud map, saved views and dashboards. Type words in any order (`production billing`); an environment's name lists its services. It also finds what you can do to
+a service (`restart billing`): those rows name the environment, come after every place to go, and only open the usual
+confirmation. **Save this view** (the bookmark in the header, or the palette) keeps the page with its filters under a
+name you can find again with ⌘K.
+
+**The address bar is the view.** `?env=` chooses the environment on every link you follow, not only when the page first
+loads, and becomes the one the console opens with next time. A link without it keeps the environment this tab shows,
+whatever another tab does, also after a reload, and the pages that show one environment (Overview, Metrics, Logs, CI,
+Activity) put it in the address, so a saved view or a copied link names it. `?r=` is the open resource panel, so Back
+closes it, and `?tab=` its tab. On the cloud map, the resources table and Notes, `?env=` is that page's own filter. An
+environment that doesn't exist, or that disappears while you look at it, is named in a banner: the console shows another
+one, closes the open panel, and offers the first one again when it is back.
+
+**Logs** opens on the services you read last in that environment, else on one that is down or degraded, else on the
+first; a link that names services (`/logs?env=staging&service=api,worker`) opens on those.
+
+**Issues** in the header lists what is down, degraded or unreadable in every environment. It says **All clear** only
+after a recent check of every environment that found nothing, **Checking…** until there is one, and **Issues unknown**,
+with the error and a Retry button, when the console couldn't look.
 
 ## What you need
 

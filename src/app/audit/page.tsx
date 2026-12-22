@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import useSWR from "swr";
 import { Swap, useFresh } from "@/components/motion";
 import { Chip, Empty, Segmented, Skeleton, TimeAgo, copy } from "@/components/ui";
-import { auditRegion, stamp } from "@/lib/client/format";
+import { auditRegion } from "@/lib/client/format";
 import { useEnvList } from "@/lib/client/env";
 import { regionLabel, useRegions } from "@/lib/client/region";
 import type { AuditEntry, EnvInfo } from "@/lib/types";
@@ -33,7 +33,7 @@ function Verification({ e }: { e: Entry }) {
 const columns = (envs: EnvInfo[] | undefined, multi: boolean, home?: string): Column<Entry>[] => {
   const env = (id: string) => envs?.find((x) => x.id === id);
   return [
-    { key: "when", header: "When", slot: "meta", className: "whitespace-nowrap text-fg-2", cell: (e) => <span title={stamp(e.at)}><TimeAgo at={e.at} /></span> },
+    { key: "when", header: "When", slot: "meta", className: "whitespace-nowrap text-fg-2", cell: (e) => <TimeAgo at={e.at} /> },
     { key: "who", header: "Who", slot: "meta", className: "@max-2xl:[overflow-wrap:anywhere]", cell: (e) => e.user },
     { key: "action", header: "Action", slot: "title", cell: (e) => <span className="inline-flex flex-wrap items-center gap-1.5"><Chip mono>{e.action}</Chip><span className="text-[12px] text-fg-3">{e.phase}</span></span> },
     {
@@ -108,17 +108,18 @@ export default function AuditPage() {
       ),
     [data, env, region, envList, home, q],
   );
-  // Stable row keys (no index: a new entry at the top would otherwise remount every row).
+  // Stable row keys (no index: a new entry at the top would otherwise remount every row). Of the whole log, not of the
+  // rows shown: an entry has arrived when it is new to the log, not when a filter lets it back in.
   const keys = useMemo(() => {
     const seen = new Map<string, number>();
-    return rows.map((e) => {
+    return data && new Map(data.map((e) => {
       const k = `${e.at}-${e.phase}-${e.action}-${e.target}-${e.user}`;
       const n = seen.get(k) ?? 0;
       seen.set(k, n + 1);
-      return n ? `${k}#${n}` : k;
-    });
-  }, [rows]);
-  const { fresh, gen } = useFresh(keys);
+      return [e, n ? `${k}#${n}` : k];
+    }));
+  }, [data]);
+  const { fresh, gen } = useFresh(keys && [...keys.values()]);
   const cols = useMemo(() => columns(envList, regions.multi, home), [envList, regions.multi, home]);
   return (
     <Page width="wide">
@@ -146,7 +147,7 @@ export default function AuditPage() {
           <Empty title={q || env !== "all" || region !== "all" ? "Nothing matches" : "No actions yet"} hint={q || env !== "all" || region !== "all" ? "Clear the filter to see every entry." : "Restarts, stops, rollbacks, box power and CI re-runs appear here."} />
         ) : (
           // Tables over 100 rows render without motion.
-          <DataTable label="Audit log" rows={rows} rowKey={(_, i) => keys[i]} columns={cols} fresh={fresh} still={rows.length > 100} />
+          <DataTable label="Audit log" rows={rows} rowKey={(e) => keys!.get(e)!} columns={cols} fresh={fresh} still={rows.length > 100} />
         )}
       </Swap>
     </Page>

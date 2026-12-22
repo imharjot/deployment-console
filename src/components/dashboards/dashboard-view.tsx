@@ -14,7 +14,7 @@ import { Button, Chip, Empty, Segmented, Skeleton, TimeAgo, cx } from "@/compone
 import { ROLE_INFO } from "@/components/user-menu";
 import { WORKSPACE_LIMITS, moveWidget, snapSize, type Dashboard, type Visibility, type Widget } from "@/lib/dashboards";
 import { ROLES, type Role } from "@/lib/rbac";
-import { Page } from "@/app/_components/page-frame";
+import { PAGE_TITLE, Page } from "@/app/_components/page-frame";
 import { WidgetDialog } from "./config-form";
 import { SendError, send, useApi, usePrefs, useRefresh } from "./data";
 import { DashboardGrid } from "./grid";
@@ -185,7 +185,7 @@ export function DashboardView({ id, home, startEditing }: { id: string; home?: b
 
   return (
     <Page width="wide">
-      <header className="flex flex-wrap items-end justify-between gap-x-8 gap-y-4">
+      <header className="flex flex-wrap items-start justify-between gap-x-8 gap-y-3">
         {draft ? (
           <div className="grid w-full min-w-0 max-w-2xl gap-2">
             <input
@@ -193,7 +193,7 @@ export function DashboardView({ id, home, startEditing }: { id: string; home?: b
               value={draft.name}
               maxLength={WORKSPACE_LIMITS.nameChars}
               onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-              className="w-full min-w-0 rounded-lg border border-line bg-panel-2 px-3 py-1 font-display text-[30px] leading-tight outline-none focus:border-accent sm:text-[34px]"
+              className={cx("w-full min-w-0 rounded-lg border border-line bg-panel-2 px-3 py-1 font-display outline-none focus:border-accent", PAGE_TITLE)}
             />
             <input
               aria-label="Description"
@@ -206,11 +206,11 @@ export function DashboardView({ id, home, startEditing }: { id: string; home?: b
           </div>
         ) : (
           <div className="min-w-0 max-w-2xl">
-            <h1 className="text-[34px] leading-none [overflow-wrap:anywhere] sm:text-[40px]">{d.name}</h1>
-            {d.description && <p className="mt-2 text-[14px] leading-relaxed text-fg-3">{d.description}</p>}
-            <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[12.5px] text-fg-3">
+            <h1 className={cx("[overflow-wrap:anywhere]", PAGE_TITLE)}>{d.name}</h1>
+            {d.description && <p className="mt-0.5 text-[14px] leading-relaxed text-fg-3">{d.description}</p>}
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12.5px] text-fg-3">
               <ShareChip d={d} />
-              {isHome && <Chip tone="ok"><House className="size-3" aria-hidden /> Your home page</Chip>}
+              {isHome && <Chip tone="accent"><House className="size-3" aria-hidden /> Your home page</Chip>}
               {!d.mine && <span>by {d.owner.email ?? "a teammate"}</span>}
               <span>· updated <TimeAgo at={d.updatedAt} /></span>
               {home && (

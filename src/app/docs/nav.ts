@@ -18,6 +18,7 @@ export const DOCS: { section: string; pages: { slug: string; title: string }[] }
     { slug: "notes", title: "Notes" },
   ] },
   { section: "Operate", pages: [
+    { slug: "log-queries", title: "Log filters" },
     { slug: "dashboards", title: "Dashboards" },
     { slug: "auth", title: "Sign-in & roles" },
     { slug: "integrations", title: "Integrations" },
