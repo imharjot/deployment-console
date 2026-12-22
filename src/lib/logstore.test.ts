@@ -1,18 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { LogStore, MAX_LINE_CHARS, defaultMaxBytes, lineBytes, sniffLevel } from "./logstore.ts";
+import { LogStore, MAX_LINE_CHARS, defaultMaxBytes, lineBytes, levelOf } from "./logstore.ts";
 import type { LogLine } from "./types.ts";
 
 const lines = (from: number, n: number, text = "req"): LogLine[] =>
   Array.from({ length: n }, (_, i) => [from + i, 0, `${text} ${from + i}`]);
 
 test("level sniffing: pino numbers, Go text, plain", () => {
-  assert.equal(sniffLevel('{"level":50,"msg":"boom"}'), 5);
-  assert.equal(sniffLevel('{"level":30,"msg":"ok"}'), 3);
-  assert.equal(sniffLevel("time=2026 level=WARN msg=slow"), 4);
-  assert.equal(sniffLevel('{"level":"error","msg":"x"}'), 5);
-  assert.equal(sniffLevel("panic: runtime error"), 6);
-  assert.equal(sniffLevel("GET /health 200"), 0);
+  assert.equal(levelOf('{"level":50,"msg":"boom"}'), 5);
+  assert.equal(levelOf('{"level":30,"msg":"ok"}'), 3);
+  assert.equal(levelOf("time=2026 level=WARN msg=slow"), 4);
+  assert.equal(levelOf('{"level":"error","msg":"x"}'), 5);
+  assert.equal(levelOf("panic: runtime error"), 6);
+  assert.equal(levelOf("GET /health 200"), 0);
 });
 
 test("bounded: trims in batches and tracks dropped lines", () => {

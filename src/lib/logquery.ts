@@ -5,15 +5,19 @@
 //   level:error          level:>=warn         status:>=500        status:500..599     duration:>1000
 //   path:/api/v2/orders*  method:POST          service:worker      "slow query"        /timeout|ECONNRESET/i
 //   -health  NOT redis    (Prisma OR Kafka) level:error
-import type { Level } from "./logstore.ts";
+//
+// A query also runs in CloudWatch Logs Insights over days of logs: logplan.ts turns the same tree and the same field
+// patterns (fieldPatterns) into an Insights filter, so both show the same lines.
+import { levelFromValue, type Level } from "./loglevel.ts";
 
 export interface LineCtx {
   msg: string;
   level: Level;
   stream: string;
+  service?: string; // which service wrote it; without one, service: falls back to the stream name
 }
 
-type Node =
+export type Node =
   | { t: "and" | "or"; a: Node; b: Node }
   | { t: "not"; a: Node }
   | { t: "text"; v: string; phrase: boolean }
@@ -24,6 +28,7 @@ export interface Compiled {
   test(l: LineCtx): boolean;
   highlight: RegExp | null; // positive text/regex terms, for marking matches
   fields: string[];
+  node?: Node; // the parsed query, for logplan.ts
 }
 
 export type ParseResult = { ok: true; q: Compiled | null } | { ok: false; error: string; at: number };
@@ -131,7 +136,7 @@ function parseTokens(toks: Tok[]): Node | null {
       if (m && m[3] !== "") {
         let raw = m[3];
         if (raw.startsWith('"')) raw = JSON.parse(raw);
-        const range = /^(-?\d+(?:\.\d+)?)\.\.(-?\d+(?:\.\d+)?)$/.exec(raw);
+        const range = /^(-?\d+(?:\.\d+)?(?:ms|s|m)?)\.\.(-?\d+(?:\.\d+)?(?:ms|s|m)?)$/i.exec(raw) ?? (/^level$/i.test(m[1]) ? /^([a-z]+)\.\.([a-z]+)$/i.exec(raw) : null);
         if (range) return { t: "field", key: m[1].toLowerCase(), op: ">=", v: range[1], hi: range[2] };
         return { t: "field", key: m[1].toLowerCase(), op: (m[2] as "=" | undefined) ?? "=", v: raw };
       }
@@ -171,7 +176,12 @@ function parseTokens(toks: Tok[]): Node | null {
 }
 
 // ---------- field extraction ----------
-const LEVELS: Record<string, number> = { trace: 1, debug: 2, info: 3, warn: 4, warning: 4, error: 5, err: 5, fatal: 6, panic: 6 };
+// "error", "warning", "50" → the level a level: term asks for (1–6 also work as plain numbers).
+export function wantedLevel(v: string): number {
+  const n = /^[1-6]$/.test(v) ? Number(v) : levelFromValue(v);
+  if (!n) throw Object.assign(new Error(`unknown level "${v}"`), { at: -1 });
+  return n;
+}
 const ALIASES: Record<string, string[]> = {
   status: ["statusCode", "status", "httpStatus", "code"],
   httpstatus: ["statusCode", "status", "httpStatus"],
@@ -185,19 +195,21 @@ const ALIASES: Record<string, string[]> = {
   host: ["host", "hostname"],
   requestid: ["reqId", "requestId", "request_id"],
 };
+const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Where a field's value is read from, best name first: JSON `"key": value` (string, number, true/false/null), then
+// logfmt `key=value`. Case-insensitive; the value is the first group that matched. No look-around: Insights runs these too.
+export function fieldPatterns(key: string): string[] {
+  const last = key.split(".").pop()!;
+  return [...new Set([...(ALIASES[last.toLowerCase()] ?? []), last])].flatMap((n) => [
+    String.raw`"${escRe(n)}"\s*:\s*(?:"((?:[^"\\]|\\.)*)"|(-?\d+(?:\.\d+)?)|(true|false|null))`,
+    String.raw`(?:^|\s)${escRe(n)}=(?:"((?:[^"\\]|\\.)*)"|([^\s"]\S*))`,
+  ]);
+}
 const extractors = new Map<string, RegExp[]>();
 function extractorsFor(key: string): RegExp[] {
   let r = extractors.get(key);
-  if (!r) {
-    const last = key.split(".").pop()!;
-    const names = [...new Set([...(ALIASES[last] ?? []), last])];
-    const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    r = names.flatMap((n) => [
-      new RegExp(`"${esc(n)}"\\s*:\\s*(?:"((?:[^"\\\\]|\\\\.)*)"|(-?\\d+(?:\\.\\d+)?)|(true|false|null))`, "i"),
-      new RegExp(`(?:^|\\s)${esc(n)}=(?:"((?:[^"\\\\]|\\\\.)*)"|(\\S+))`, "i"),
-    ]);
-    extractors.set(key, r);
-  }
+  if (!r) extractors.set(key, (r = fieldPatterns(key).map((p) => new RegExp(p, "i"))));
   return r;
 }
 function extract(msg: string, key: string): string | undefined {
@@ -207,12 +219,18 @@ function extract(msg: string, key: string): string | undefined {
   }
   return undefined;
 }
-function toNumber(v: string): number {
+export function toNumber(v: string): number {
   const m = /^(-?\d+(?:\.\d+)?)(ms|s|m)?$/i.exec(v.trim());
   if (!m) return NaN;
   const n = Number(m[1]);
   const u = m[2]?.toLowerCase();
   return u === "s" ? n * 1000 : u === "m" ? n * 60_000 : n;
+}
+// The number a comparison asks for; durations take a unit (duration:>2s). Anything else would silently match nothing.
+export function wantedNumber(key: string, v: string): number {
+  const n = toNumber(v);
+  if (!Number.isFinite(n)) throw Object.assign(new Error(`${key}: needs a number to compare with, not "${v}"`), { at: -1 });
+  return n;
 }
 const wildcard = (v: string) => new RegExp(`^${v.split("*").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`, "i");
 const compare = (a: number, op: string, b: number) => (op === ">" ? a > b : op === ">=" ? a >= b : op === "<" ? a < b : op === "<=" ? a <= b : a === b);
@@ -220,17 +238,20 @@ const compare = (a: number, op: string, b: number) => (op === ">" ? a > b : op =
 function fieldTest(n: Extract<Node, { t: "field" }>): (l: LineCtx) => boolean {
   const { key, op, v, hi } = n;
   if (key === "level") {
-    const want = LEVELS[v.toLowerCase()] ?? Number(v);
-    if (!Number.isFinite(want)) throw Object.assign(new Error(`unknown level "${v}"`), { at: -1 });
-    return (l) => l.level !== 0 && compare(l.level, op, want);
+    const want = wantedLevel(v), most = hi === undefined ? 0 : wantedLevel(hi);
+    return (l) => l.level !== 0 && compare(l.level, op, want) && (!most || l.level <= most);
   }
   if (key === "service" || key === "stream" || key === "task") {
     const re = v.includes("*") ? wildcard(v) : null;
     const lv = v.toLowerCase();
-    return (l) => (re ? re.test(l.stream) : l.stream.toLowerCase().includes(lv));
+    // A service is named exactly; a stream or task by any part of its name.
+    return (l) => {
+      if (key === "service" && l.service !== undefined) return re ? re.test(l.service) : l.service.toLowerCase() === lv;
+      return re ? re.test(l.stream) : l.stream.toLowerCase().includes(lv);
+    };
   }
   const numeric = op !== "=" || hi !== undefined;
-  const target = Number(v);
+  const target = numeric ? wantedNumber(key, v) : Number(v), most = hi === undefined ? Infinity : wantedNumber(key, hi);
   const re = v.includes("*") ? wildcard(v) : null;
   return (l) => {
     const got = extract(l.msg, key);
@@ -238,7 +259,7 @@ function fieldTest(n: Extract<Node, { t: "field" }>): (l: LineCtx) => boolean {
     if (numeric) {
       const x = toNumber(got);
       if (!Number.isFinite(x)) return false;
-      return hi !== undefined ? x >= target && x <= Number(hi) : compare(x, op, target);
+      return compare(x, op, target) && x <= most;
     }
     if (re) return re.test(got);
     if (Number.isFinite(target) && v.trim() !== "" && Number.isFinite(toNumber(got))) return toNumber(got) === target;
@@ -313,7 +334,7 @@ export function parseQuery(src: string): ParseResult {
     } catch {
       highlight = null;
     }
-    return { ok: true, q: { test: build(node), highlight, fields } };
+    return { ok: true, q: { test: build(node), highlight, fields, node } };
   } catch (e) {
     return { ok: false, error: (e as Error).message, at: (e as { at?: number }).at ?? -1 };
   }

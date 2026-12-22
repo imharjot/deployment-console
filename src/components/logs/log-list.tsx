@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { Check, Copy, Crosshair, Loader2, X } from "lucide-react";
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import { clock } from "@/lib/client/format";
-import { LEVELS, prettyLine, sniffLevel, type LogStore } from "@/lib/logstore";
+import { LEVELS, prettyLine, levelOf, type LogStore } from "@/lib/logstore";
 import type { LogLine } from "@/lib/types";
 import { CreateTicketButton, logTicket } from "../ticket-button";
 import { sheet } from "../motion";
@@ -266,7 +266,7 @@ function LineDrawer({ store, i, onClose, loadContext, env }: { store: LogStore; 
       ) : (
         <div className="min-h-0 flex-1 overflow-auto py-2 font-mono text-[12.5px]">
           {ctx.lines.map(([ts, , m], k) => {
-            const lvl = sniffLevel(m);
+            const lvl = levelOf(m);
             return (
               <div key={k} ref={k === ctx.anchor ? anchorRef : undefined} className={cx("flex gap-2 whitespace-pre-wrap break-all px-3 py-0.5", k === ctx.anchor ? "bg-[var(--log-mark)]" : "hover:bg-[var(--log-row-hover)]", lvl >= 5 ? "text-down" : lvl === 4 ? "text-degraded" : "text-fg-2")}>
                 <span className="flex-none text-fg-3">{clock(ts)}</span>

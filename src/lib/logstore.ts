@@ -2,25 +2,11 @@
 // Bounded twice (F49): by lines (default 200k) and by bytes (64 MB, 16 MB on devices reporting ≤ 4 GB of memory), and
 // one line keeps at most 32k characters. Old lines drop in batches so a busy service can stream for hours without
 // growing — 200k lines of 2 KB JSON would otherwise be 800 MB.
+import { LEVELS, levelOf, type Level } from "./loglevel.ts";
 import type { Compiled } from "./logquery.ts";
 import type { LogLine } from "./types.ts";
 
-export const LEVELS = ["", "trace", "debug", "info", "warn", "error", "fatal"] as const;
-export type Level = 0 | 1 | 2 | 3 | 4 | 5 | 6;
-
-// Cheap level sniff on the first 300 chars: pino numeric levels, Go slog/zap text, plain prefixes.
-export function sniffLevel(msg: string): Level {
-  const head = msg.length > 300 ? msg.slice(0, 300) : msg;
-  const n = /"level"\s*:\s*(\d{2})/.exec(head);
-  if (n) {
-    const v = Number(n[1]);
-    return v >= 60 ? 6 : v >= 50 ? 5 : v >= 40 ? 4 : v >= 30 ? 3 : v >= 20 ? 2 : 1;
-  }
-  const t = /(?:"level"\s*:\s*"|level=|\b)(fatal|panic|error|err|warn(?:ing)?|info|debug|trace)\b/i.exec(head);
-  if (!t) return 0;
-  const w = t[1].toLowerCase();
-  return w === "fatal" || w === "panic" ? 6 : w.startsWith("err") ? 5 : w.startsWith("warn") ? 4 : w === "info" ? 3 : w === "debug" ? 2 : 1;
-}
+export { LEVELS, levelOf, type Level };
 
 // Readable one-line summary of a structured (JSON) log line; plain text passes through.
 // Only called for the ~70 rows on screen, so parsing cost is irrelevant even on 200k-line buffers.
@@ -146,7 +132,7 @@ export class LogStore {
       this.ts.push(t);
       this.stream.push(ids[s] ?? 0);
       this.msg.push(m);
-      this.level.push(sniffLevel(m));
+      this.level.push(levelOf(m));
       this.bytes += lineBytes(m);
     }
     keepOld(Infinity);
@@ -178,7 +164,7 @@ export class LogStore {
     this.ts.unshift(...take.map((l) => l.t));
     this.stream.unshift(...take.map((l) => l.s));
     this.msg.unshift(...take.map((l) => l.m));
-    this.level.unshift(...take.map((l) => sniffLevel(l.m)));
+    this.level.unshift(...take.map((l) => levelOf(l.m)));
     this.bytes += take.reduce((a, l) => a + lineBytes(l.m), 0);
     this.rebuild();
     return take.length;
