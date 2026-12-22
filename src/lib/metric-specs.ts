@@ -5,7 +5,6 @@
 // Units: RDS reports bytes for memory and storage; they are shown in binary units (MiB, GiB) so 20 GiB of storage
 // reads as 20, not 21.5. Sum statistics are per bucket: multiply by perMinuteScale(period) to show "/min".
 
-import { metricPeriod } from "./metric-window.ts";
 
 export type MetricStat = "Average" | "Maximum" | "Minimum" | "Sum" | "p50" | "p90" | "p95" | "p99";
 
@@ -23,11 +22,33 @@ export interface ChartMetricSpec {
 const MIB = 1 / 1024 ** 2;
 const GIB = 1 / 1024 ** 3;
 
-// The bucket size of a window ending now (metric-window.ts decides; a past window's is in its MetricWindow).
-export const periodFor = (minutes: number) => metricPeriod(minutes * 60_000, minutes * 60_000);
-
 // A Sum over a `periodSec` bucket → per minute.
 export const perMinuteScale = (periodSec: number) => 60 / periodSec;
+
+// A bucket in words: "1 min", "5 min", "hour". Counts are shown per bucket ("3 /5 min"), never as a bare number whose
+// size depends on the window.
+export const bucketText = (periodSec: number) =>
+  (periodSec % 3600 ? `${Math.round(periodSec / 60)} min` : periodSec === 3600 ? "hour" : `${periodSec / 3600} h`);
+
+// One ECS service's CPU and memory, as a share of what its tasks reserve.
+export function ecsSpecs(cluster: string, service: string, label?: string): ChartMetricSpec[] {
+  const s = (chart: string, x: string, metric: string): ChartMetricSpec => ({
+    chart, label: label ?? x, namespace: "AWS/ECS", metric, dims: { ClusterName: cluster, ServiceName: service }, stat: "Average", unit: "%",
+  });
+  return [s("cpu", "CPU", "CPUUtilization"), s("mem", "Memory", "MemoryUtilization")];
+}
+
+// One EC2 instance: CPU, the burst credits left (t3, t4g) and network. Network sums are per bucket, in MB.
+export function ec2Specs(id: string, label?: string): ChartMetricSpec[] {
+  const l = (x: string) => (label ? `${label} ${x}` : x);
+  const s = (chart: string, x: string, metric: string, stat: MetricStat, unit: string, scale?: number): ChartMetricSpec => ({
+    chart, label: l(x), namespace: "AWS/EC2", metric, dims: { InstanceId: id }, stat, unit, ...(scale !== undefined ? { scale } : {}),
+  });
+  return [
+    s("boxcpu", "CPU", "CPUUtilization", "Average", "%"), s("boxcred", "Credit balance", "CPUCreditBalance", "Minimum", ""),
+    s("boxnet", "In", "NetworkIn", "Sum", "MB/min", 1 / 1e6), s("boxnet", "Out", "NetworkOut", "Sum", "MB/min", 1 / 1e6),
+  ];
+}
 
 export function rdsSpecs(id: string, label?: string): ChartMetricSpec[] {
   const dims = { DBInstanceIdentifier: id };
@@ -59,7 +80,7 @@ export function elasticacheSpecs(cacheClusterId: string, label?: string): ChartM
     s("cacheengine", "Engine CPU", "EngineCPUUtilization", "Average", "%"),
     s("cachemem", "Memory used", "DatabaseMemoryUsagePercentage", "Average", "%"),
     s("cacheconn", "Connections", "CurrConnections", "Average", ""),
-    s("cacheevict", "Evictions", "Evictions", "Sum", ""),
+    s("cacheevict", "Evictions", "Evictions", "Sum", "/min"),
   ];
 }
 
@@ -76,7 +97,6 @@ export function albSpecs(tgDim: string | undefined, lbDim?: string, label?: stri
   return [
     { chart: "req", label: l("Requests"), namespace: ns, metric: "RequestCount", dims, stat: "Sum", unit: "/min" },
     { chart: "5xx", label: l("Target 5xx"), namespace: ns, metric: "HTTPCode_Target_5XX_Count", dims, stat: "Sum", unit: "/min" },
-    { chart: "rejected", label: l("Load balancer 503"), namespace: ns, metric: "HTTPCode_ELB_503_Count", dims: { LoadBalancer: lbDim }, stat: "Sum", unit: "/min" },
     { chart: "p95", label: l("Latency p95"), namespace: ns, metric: "TargetResponseTime", dims, stat: "p95", scale: 1000, unit: "ms" },
   ];
 }

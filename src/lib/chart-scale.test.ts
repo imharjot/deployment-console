@@ -1,12 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  asOf, createHoverStore, fmtAxis, fmtNumber, medianStep, nearestIndex, niceScale, niceStep, rateDisplay, segments, timePath, trimPartialBins, withUnit, xOf, yFloor,
+  asOf, bucketAt, createHoverStore, fmtAxis, fmtNumber, medianStep, nearestIndex, niceScale, niceStep, pointAt, rateDisplay, segments, timePath, withUnit, xOf, yFloor, zoomWindow,
   type Point,
 } from "./chart-scale.ts";
 import {
-  auditRegion, capacityText, clientFreshness, effectiveOverview, filterTokens, groupByRegion, hopOf, keptFreshness, needsPromotion, opsOf, releasesHeadline, revisionGuard, savedViewHref,
-  summarizeResult, tokenCounts, uptimeLabel, verificationText,
+  auditRegion, capacityText, clientFreshness, effectiveOverview, filterTokens, groupByRegion, hopOf, keptFreshness, needsPromotion, opsOf, releasesHeadline, revisionGuard, savedViewHref, stampSpan,
+  summarizeResult, tokenCounts, uptimeExplained, uptimeLabel, verificationText,
 } from "./client/format.ts";
 import type { EnvOverview, ReleaseView, ResourceView, RevisionView } from "./types.ts";
 
@@ -64,7 +64,7 @@ test("axis labels use k and M; counts stay whole; units are appended", () => {
   assert.equal(withUnit(340, "ms"), "340 ms");
   assert.equal(withUnit(1204.4, ""), "1,204");
   assert.equal(withUnit(0.5, ""), "0.5");
-  assert.equal(withUnit(2500, "ms", true), "2.5k ms");
+  assert.equal(withUnit(2500, "ms", true), "2.5 s");
 });
 
 test("rps below 1 reads per minute; at or above 1 it stays per second", () => {
@@ -119,6 +119,39 @@ test("nearestIndex: binary search by time, ties go to the earlier point", () => 
   assert.equal(nearestIndex([], T0), -1);
 });
 
+test("pointAt: a line has no value at a moment further than one step from its points", () => {
+  const H = 60 * MIN;
+  const pts: Point[] = [[0, 3.2], [5 * MIN, 4], [10 * H, 7], [10 * H + 5 * MIN, 8]];
+  assert.deepEqual(pointAt(pts, 6 * MIN, 5 * MIN), [5 * MIN, 4]);
+  assert.deepEqual(pointAt(pts, 10 * MIN, 5 * MIN), [5 * MIN, 4], "the end of its bucket still counts");
+  assert.equal(pointAt(pts, 4 * H, 5 * MIN), undefined, "hours without data");
+  assert.equal(pointAt(pts, 10 * H - 6 * MIN, 5 * MIN), undefined, "nor before the first point after them");
+  assert.deepEqual(pointAt([[0, 1], [5 * MIN, 2]], 3 * MIN, MIN), [5 * MIN, 2], "published less often than the bucket");
+  assert.equal(pointAt(pts, 4 * H), undefined, "the usual step stands in for an unknown bucket");
+  assert.equal(pointAt([], 0, MIN), undefined);
+});
+
+test("pointAt: any moment inside a bucket reads that bucket, never the next one", () => {
+  const H = 60 * MIN;
+  const pts: Point[] = [[0, 8], [H, 32], [2 * H, 0]];
+  assert.deepEqual([H, H + 10 * MIN, H + 50 * MIN, 2 * H - 1].map((t) => pointAt(pts, t, H)?.[1]), [32, 32, 32, 32]);
+  assert.deepEqual(pointAt(pts, H - 21 * MIN, H), [0, 8], "not 21 minutes before its bucket begins");
+  assert.deepEqual(pointAt(pts, 2 * H, H), [2 * H, 0]);
+  assert.equal(pointAt([[0, 1], [2 * MIN, 5]], 1.5 * MIN, MIN)?.[1], 5, "a wider rhythm than the bucket: the nearest");
+});
+
+test("bucketAt: the bucket a moment is read as, from its line or from the clock", () => {
+  const H = 60 * MIN;
+  assert.deepEqual(bucketAt([[[H, 32]]], H + 50 * MIN, H), [H, 2 * H]);
+  assert.deepEqual(bucketAt([[], [[H, 1]]], 5.5 * H, H), [5 * H, 6 * H], "no data there: the clock's");
+  assert.deepEqual(bucketAt([[[0, 1], [5 * MIN, 2]]], 4 * MIN, MIN), [5 * MIN, 6 * MIN], "the time of the value that is shown");
+});
+
+test("stampSpan: a bucket's day, start, end and zone", () => {
+  const t = Date.UTC(2020, 11, 22, 11);
+  assert.equal(stampSpan([t, t + 60 * MIN], "utc"), "22 Dec 2020 11:00 – 12:00 UTC");
+});
+
 test("asOf: a last point hours before the end is 'as of', a current one is 'now'", () => {
   const pts = series(30, MIN);
   assert.equal(asOf(pts, T0 + 30 * MIN), undefined);
@@ -126,12 +159,26 @@ test("asOf: a last point hours before the end is 'as of', a current one is 'now'
   assert.equal(asOf([], T0), undefined);
 });
 
-test("trimPartialBins drops a first bin that starts before the window and a last bin still open", () => {
-  const pts = series(6, 5 * MIN, T0 - 2 * MIN);
-  const out = trimPartialBins(pts, 5 * MIN, T0, T0 + 26 * MIN);
-  assert.equal(out[0][0], T0 + 3 * MIN);
-  assert.equal(out[out.length - 1][0], T0 + 18 * MIN);
-  assert.equal(trimPartialBins(pts, 5 * MIN, T0 - 2 * MIN, T0 + 99 * MIN).length, 6, "whole bins are kept");
+test("with the bucket size known, two errors hours apart are two points, not a line; a slower steady rhythm stays one", () => {
+  const H = 60 * MIN;
+  assert.equal(segments([[0, 1], [5 * H, 1]], 2, 5 * MIN).length, 2);
+  assert.equal(segments([[0, 1], [5 * H, 1]]).length, 1, "without it the gap itself looks like the step");
+  assert.equal(segments([[0, 1], [5 * MIN, 1], [10 * MIN, 2]], 2, MIN).length, 1, "published every five minutes in one-minute buckets");
+  assert.equal(asOf([[0, 1], [5 * H, 1]], 6 * H, 5 * MIN), 5 * H, "an hour-old last value isn't current");
+});
+
+test("a count's axis has no fractions", () => {
+  assert.deepEqual(niceScale(1, { whole: true }).ticks, [0, 1]);
+  assert.deepEqual(niceScale(3, { whole: true }).ticks, [0, 1, 2, 3]);
+  assert.deepEqual(niceScale(0, { whole: true }).ticks, [0, 1]);
+});
+
+test("a drag asks for whole minutes inside the chart, at least five of them; a click asks for nothing", () => {
+  const shown: [number, number] = [0, 360 * MIN];
+  assert.deepEqual(zoomWindow(100.4 * MIN, 60.2 * MIN, shown), [60 * MIN, 101 * MIN], "either direction");
+  assert.equal(zoomWindow(60 * MIN, 60.5 * MIN, shown), undefined);
+  assert.deepEqual(zoomWindow(100 * MIN, 102 * MIN, shown), [99 * MIN, 104 * MIN]);
+  assert.deepEqual(zoomWindow(358 * MIN, 400 * MIN, shown), [355 * MIN, 360 * MIN], "never past the end");
 });
 
 test("hover store notifies only on change", () => {
@@ -221,9 +268,13 @@ test("capacityText (R11) and uptimeLabel (F39)", () => {
   assert.equal(capacityText({ desired: 2, running: 2, pending: 0 }), undefined);
   assert.equal(capacityText({ desired: 0, running: 0, pending: 0 }), undefined);
   assert.equal(capacityText(undefined), undefined);
-  assert.equal(uptimeLabel({ pct: 100, coveredMs: 23 * MIN }), "healthy 100% · last 23m");
-  assert.equal(uptimeLabel({ pct: 91.7, coveredMs: 7200_000 }), "healthy 91.7% · last 2h");
-  assert.equal(uptimeLabel({ pct: null, coveredMs: 0 }), "collecting…");
+  const windowMs = 7200_000;
+  assert.equal(uptimeLabel({ pct: 100, coveredMs: 23 * MIN, windowMs }), "healthy 100% of 23 min watched in the last 2 h");
+  assert.equal(uptimeLabel({ pct: 91.7, coveredMs: 7200_000, windowMs }), "healthy 91.7% of the last 2 h");
+  assert.equal(uptimeLabel({ pct: 99, coveredMs: 60 * 60 * MIN, windowMs: 168 * 3600_000 }), "healthy 99% of 60 h watched in the last 168 h");
+  assert.equal(uptimeLabel({ pct: null, coveredMs: 0, windowMs }), "watched for less than a minute");
+  assert.match(uptimeExplained({ coveredMs: 23 * MIN, gapMs: 5 * MIN, windowMs }), /watched 23 min of the last 2 h, .* 5 min nobody watched/);
+  assert.match(uptimeExplained({ coveredMs: 174 * MIN, gapMs: 0, windowMs: 168 * 3600_000 }), /watched 3 h of the last 168 h, .* intentionally stopped\.$/);
 });
 
 test("verification: accepted is not done", () => {
@@ -277,6 +328,8 @@ test("releases: waiting includes behind; 'in sync' needs 2+ stages and known ste
   assert.equal(needsPromotion(release(2, [{ aheadBy: 0, behindBy: 0 }])), false);
   assert.equal(releasesHeadline([release(1, [])])?.tone, "muted");
   assert.equal(releasesHeadline([]), undefined);
+  assert.match(releasesHeadline([release(1, [])], ["Production"])!.text, /^Production couldn't be read/, "not: runs in one environment only");
+  assert.match(releasesHeadline([release(2, [{ aheadBy: 0, behindBy: 0 }])], ["Production"])!.text, /^Production couldn't be read/, "not: everything in sync");
   assert.equal(releasesHeadline([release(2, [{ aheadBy: 0, behindBy: 0 }])])?.text, "Every environment is in sync.");
   assert.equal(releasesHeadline([release(2, [{}])])?.text, "Some steps couldn't be compared.");
   assert.match(releasesHeadline([release(2, [{ aheadBy: 1, behindBy: 0 }]), release(2, [{ aheadBy: 0, behindBy: 1 }])])!.text, /^2 services/);
