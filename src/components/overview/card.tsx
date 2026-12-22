@@ -5,9 +5,8 @@ import { memo } from "react";
 import { capacityText, opsOf, shortSha, verificationText } from "@/lib/client/format";
 import type { ResourceView } from "@/lib/types";
 import { Sparkline } from "../charts";
-import { AnimatedNumber, enter, spring } from "../motion";
+import { AnimatedNumber, spring } from "../motion";
 import { STATE, StateBadge, UptimeBars, stateStyle } from "../state";
-import { resourceHue } from "../hue";
 import { Chip, cx } from "../ui";
 
 export const KIND_ICON = { service: Container, box: Server, database: Database, cache: Box, loadbalancer: Network, external: Globe } as const;
@@ -38,21 +37,19 @@ export const ResourceCard = memo(function ResourceCard({ r, onOpen, compact }: {
       onClick={() => onOpen(r.key)}
       onPointerEnter={preloadPanel}
       onFocus={preloadPanel}
-      initial={{ opacity: 0, y: 6 }}
-      animate={{ opacity: 1, y: 0, transition: enter }}
       transition={spring}
-      style={{ ...stateStyle(r.state), ...resourceHue(r.kind, r.id) }}
+      style={stateStyle(r.state)}
       className={cx(
         "press lift group relative flex w-full flex-col gap-3 overflow-hidden rounded-2xl border border-line bg-panel p-4 text-left shadow-card [--press-scale:0.985]",
         "hover:border-line-strong",
         alert && "border-[color-mix(in_srgb,var(--dot)_35%,var(--border))]",
       )}
     >
-      {/* What it is along the top edge (its kind's hue); what's wrong takes it over when it isn't up. */}
-      <span aria-hidden className={cx("pointer-events-none absolute inset-x-0 top-0 h-0.5", alert ? "bg-[var(--dot)] opacity-80" : "bg-[var(--hue)] opacity-60")} />
+      {/* Colour along the top edge only when something is wrong. */}
+      {alert && <span aria-hidden className="pointer-events-none absolute inset-x-0 top-0 h-0.5 bg-[var(--dot)] opacity-80" />}
       <div className="flex items-start justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2.5">
-          <span className="hue-chip grid size-8 flex-none place-items-center rounded-lg">
+          <span className="grid size-8 flex-none place-items-center rounded-lg border border-line bg-panel-2 text-fg-2">
             <Icon className="size-4" strokeWidth={1.7} />
           </span>
           <div className="min-w-0">
@@ -75,8 +72,8 @@ export const ResourceCard = memo(function ResourceCard({ r, onOpen, compact }: {
               <span className={cx("line-clamp-2", alert && "text-[var(--dot)]")}>{r.reasons[0]}</span>
             )}
           </div>
-          {/* Healthy traffic in the kind's hue; the state's colour when something is off. */}
-          <Sparkline values={r.spark} color={alert ? STATE[r.state].color : "var(--hue)"} />
+          {/* Neutral while healthy; the state's colour when something is off. */}
+          <Sparkline values={r.spark} color={alert ? STATE[r.state].color : "var(--text-3)"} />
         </>
       )}
       {r.uptime && <UptimeBars u={r.uptime} />}

@@ -177,6 +177,12 @@ test("where a note opens: ECS panel keys and links", () => {
   assert.equal(resourceHref({ key: "ecs:service/acme-staging/api", env: "staging" }), "/?env=staging&r=service%3Aapi");
   assert.equal(resourceHref({ key: "rds:acme-pg", env: "production" }), "/?env=production&r=database%3Aacme-pg");
   assert.equal(resourceHref({ key: "elb:acme-production", env: "production" }), "/?env=production&r=loadbalancer%3Aalb");
+  // Outside the home region the inventory key ends in "@<region>"; the overview's own keys never do.
+  for (const [key, r] of [
+    ["ecs:service/acme-eu/api@eu-west-1", "service:api"], ["rds:acme-eu-pg@eu-west-1", "database:acme-eu-pg"], ["elasticache:acme-eu@eu-west-1", "cache:acme-eu"],
+    ["ec2:i-0acme1@eu-west-1", "box:i-0acme1"], ["elb:acme-eu@eu-west-1", "loadbalancer:alb"],
+  ])
+    assert.equal(resourceHref({ key, env: "production-eu" }), `/?env=production-eu&r=${encodeURIComponent(r)}`, key);
   assert.equal(resourceHref({ key: "ecs:service/acme-staging/api" }), "/map?r=ecs%3Aservice%2Facme-staging%2Fapi");
   assert.equal(resourceHref({ key: "arn:aws:lambda:us-east-1:1:function:x", env: "production" }), "/map?r=arn%3Aaws%3Alambda%3Aus-east-1%3A1%3Afunction%3Ax");
   assert.equal(isNoteId("7c9e6679-7425-40de-944b-e07fc1f90ae7"), true);

@@ -79,6 +79,8 @@ function Dialog({ ask, close }: { ask: Ask; close: () => void }) {
     <Modal z="z-[90]" onClose={busy ? undefined : close} aria-labelledby="confirm-title" className="sm:max-w-md">
       <form
         className="space-y-5 px-5 pb-5 pt-3 sm:p-6"
+        // The confirm button has the focus: an Enter still held down from choosing the action must not press it.
+        onKeyDown={(e) => e.repeat && e.key === "Enter" && e.preventDefault()}
         onSubmit={(e) => {
           e.preventDefault();
           submit();
@@ -275,7 +277,7 @@ export function useServiceAction() {
         env,
         protectedEnv: prot,
         envLabel: info?.label,
-        title: action === "switch" && target ? `${c.verb} to rev ${target.revision} (${shortSha(target.sha)})?` : `${c.verb} ${display}?`,
+        title: action === "switch" && target ? `${c.verb} to rev ${target.revision} (${shortSha(target.sha)})?` : `${c.verb} ${display}${info ? ` in ${info.label}` : ""}?`, // no page around the palette says where
         description: c.text(display),
         danger: c.danger,
         expected,

@@ -7,7 +7,9 @@ import { useDeferredValue, useEffect, useState } from "react";
 import useSWR from "swr";
 import { capacityText, opsOf, repoName, revisionGuard, shortSha, stamp, verificationText } from "@/lib/client/format";
 import { loadedAt, trackedJson, useEnvList } from "@/lib/client/env";
+import { useOpenResource } from "@/lib/client/open-resource";
 import { useRegions } from "@/lib/client/region";
+import { useUrlState } from "@/lib/client/url-state";
 import { ecsNoteTarget } from "@/lib/notes";
 import type { EnvOverview, MetricSeries, PropertyItem, RawEvent, ResourceView, RevisionView } from "@/lib/types";
 import { MetricChart } from "../charts";
@@ -36,12 +38,13 @@ type Action = ResourceView["actions"][number];
 const ACTION_ICON: Record<Action["name"], LucideIcon> = { restart: RotateCcw, start: Play, stop: Square, switch: ArrowUpRight, boxStart: Power, boxStop: Power };
 
 export function ResourcePanel({ r, overview, onClose, onOpen }: { r: ResourceView; overview: EnvOverview; onClose(): void; onOpen(key: string): void }) {
-  // A link may name the tab (?tab=variables — e.g. a configuration-drift task). The panel opens on the client, once
-  // the environment's data is in, so the URL is read when it mounts.
-  const [tab, setTab] = useState<Tab>(() => {
-    const want = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("tab");
-    return want && ((r.tabs as string[]).includes(want) || want === "notes") ? (want as Tab) : "overview";
-  });
+  // The tab is ?tab= (none = overview), so a link can name it, also one followed while the panel is open. Closing takes
+  // ?tab= away with ?r=: the panel keeps the tab it showed while it slides out.
+  const [tabInUrl, setTab] = useUrlState("tab", "overview");
+  const want: Tab = (r.tabs as string[]).includes(tabInUrl) || tabInUrl === "notes" ? (tabInUrl as Tab) : "overview";
+  const isOpen = useOpenResource() === r.key;
+  const [tab, setShown] = useState<Tab>(want);
+  if (isOpen && tab !== want) setShown(want);
   // The sheet and header commit first so the slide-in starts at once; the tab body follows as an
   // interruptible background render (time-sliced, so opening never blocks the main thread).
   const bodyReady = useDeferredValue(true, false);
@@ -146,7 +149,7 @@ export function ResourcePanel({ r, overview, onClose, onOpen }: { r: ResourceVie
         <Tabs
           id={`panel-${r.key}`}
           value={tab}
-          onChange={setTab}
+          onChange={(t) => setTab(t)}
           tabs={[...r.tabs, ...(noted ? (["notes"] as const) : [])].map((t) => ({
             value: t,
             label: TAB_LABEL[t],
@@ -359,7 +362,7 @@ function Revisions({ r }: { r: ResourceView }) {
               const g = revisionGuard(r, v);
               const label = v.live ? "Live" : liveIdx >= 0 && i > liveIdx ? "Roll back" : "Roll forward";
               return (
-                <Row key={v.arn} index={i} fresh={fresh.has(v.arn)} className={cx("relative flex flex-wrap items-center gap-x-4 gap-y-2 rounded-2xl border px-3 py-2.5 transition-colors duration-200 sm:flex-nowrap", v.live ? "border-line bg-panel-2" : "border-transparent hover:border-line hover:bg-panel-2/60")}>
+                <Row key={v.arn} fresh={fresh.has(v.arn)} className={cx("relative flex flex-wrap items-center gap-x-4 gap-y-2 rounded-2xl border px-3 py-2.5 transition-colors duration-200 sm:flex-nowrap", v.live ? "border-line bg-panel-2" : "border-transparent hover:border-line hover:bg-panel-2/60")}>
                   <span className={cx("relative z-10 grid size-[22px] flex-none place-items-center rounded-full border bg-panel", v.live ? "border-up/60" : "border-line-strong")}>{v.live && <span className="size-2 rounded-full bg-up" />}</span>
                   <div className="w-14 flex-none font-mono text-[14px] text-fg-2">rev {v.revision}</div>
                   <div className="min-w-0 flex-1">
@@ -429,11 +432,11 @@ function Events({ r }: { r: ResourceView }) {
       ) : (
         <ul className="divide-y divide-line overflow-hidden rounded-2xl border border-line">
           <AnimatePresence>
-            {data.map((e, i) => {
+            {data.map((e) => {
               const bad = /fail|unable|error|unhealthy|rolling back/i.test(e.message);
               const good = /steady state|completed/i.test(e.message);
               return (
-                <Row key={e.id} index={i} fresh={fresh.has(e.id)} still={data.length > 100} className="flex flex-col gap-0.5 px-4 py-2.5 text-[14px] sm:flex-row sm:gap-4">
+                <Row key={e.id} fresh={fresh.has(e.id)} still={data.length > 100} className="flex flex-col gap-0.5 px-4 py-2.5 text-[14px] sm:flex-row sm:gap-4">
                   <span className="flex-none font-mono text-[12px] leading-5 text-fg-3 sm:w-36">{stamp(e.at)}</span>
                   <span className={cx("min-w-0", bad ? "text-down" : good ? "text-fg-2" : "text-fg")}>{e.message}</span>
                 </Row>

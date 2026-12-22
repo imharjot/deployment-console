@@ -1,21 +1,21 @@
 "use client";
 import { AnimatePresence, motion } from "motion/react";
-import { Activity, AlertTriangle, BarChart3, BookOpen, Bookmark, Bot, CircleDollarSign, Network, CheckCircle2, ChevronDown, Command, GitBranch, GitCompareArrows, Globe, Keyboard, LayoutDashboard, LayoutGrid, Lock, Menu, Moon, PanelLeftClose, PanelLeftOpen, ScrollText, Search, Settings, ShieldOff, Siren, Sparkles, StickyNote, Sun, Table2, TerminalSquare, X } from "lucide-react";
+import { Activity, AlertTriangle, BarChart3, BookOpen, Bookmark, Bot, CircleDollarSign, Network, CheckCircle2, ChevronDown, CircleDashed, Command, GitBranch, GitCompareArrows, Globe, Keyboard, LayoutDashboard, LayoutGrid, Lock, Menu, Moon, PanelLeftClose, PanelLeftOpen, ScrollText, Search, Settings, ShieldOff, Siren, Sparkles, StickyNote, Sun, Table2, TerminalSquare, X } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import useSWR from "swr";
 import { installConnectionHeader, pinPageConnection } from "@/lib/client/connection";
 import { loadedAt, overviewKey, trackedJson, useCachedOverview, useCapability, useEnv, useEnvList, useSavedViews, type EnvListItem } from "@/lib/client/env";
 import { effectiveOverview, groupByRegion } from "@/lib/client/format";
 import { REGION_EVENT, readRegionFilter, regionLabel, useRegionFilter, useRegions, type RegionFilter } from "@/lib/client/region";
+import { ISSUES_STALE_MS, issuesStatus, type IssuesStatus } from "@/lib/issues-status";
 import { STATE_RANK } from "@/lib/status";
 import type { EnvName, EnvOverview, State } from "@/lib/types";
 import { Modal, Row, Sheet, enter, spring, useFresh } from "./motion";
 import { STATE, StateBadge, StateDot } from "./state";
-import { IconButton, Kbd, LogoMark, RegionBadge, TimeAgo, cx, useClockAt, useEdgeFade } from "./ui";
+import { Button, IconButton, Kbd, LogoMark, RegionBadge, TimeAgo, cx, useClockAt, useEdgeFade } from "./ui";
 import { ApprovalsBadge } from "./approvals-badge";
-import { hue } from "./hue";
 import { AssistantRoot } from "./assistant/root";
 import { AskButton, EmergencyStopBanner } from "./assistant/status";
 import { openAssistant } from "./assistant/store";
@@ -26,27 +26,27 @@ import { Select } from "@/components/select";
 // "/" opens the person's home page (a dashboard or the Incident view when they chose one); ?view=overview always opens
 // the Overview, so the Overview entry links there.
 export const NAV = [
-  { href: "/?view=overview", label: "Overview", hue: "hue-blue", icon: LayoutGrid, key: "o" },
-  { href: "/dashboards", label: "Dashboards", hue: "hue-indigo", icon: LayoutDashboard, key: "h" },
-  { href: "/map", label: "Cloud map", hue: "hue-cyan", icon: Network, key: "g" },
-  { href: "/resources", label: "Resources", hue: "hue-violet", icon: Table2, key: "e" },
-  { href: "/metrics", label: "Metrics", hue: "hue-teal", icon: BarChart3, key: "m" },
-  { href: "/logs", label: "Logs", hue: "hue-slate", icon: TerminalSquare, key: "l" },
-  { href: "/ci", label: "CI", hue: "hue-orange", icon: GitBranch, key: "c" },
-  { href: "/activity", label: "Activity", hue: "hue-rose", icon: Activity, key: "a" },
-  { href: "/releases", label: "Releases", hue: "hue-indigo", icon: GitCompareArrows, key: "r" },
-  { href: "/notes", label: "Notes", hue: "hue-pink", icon: StickyNote, key: "n" },
-  { href: "/costs", label: "Costs", hue: "hue-lime", icon: CircleDollarSign, key: "b" },
-  { href: "/audit", label: "Audit", hue: "hue-slate", icon: ScrollText, key: "u" },
-  { href: "/assistant", label: "Assistant", hue: "hue-pink", icon: Sparkles, key: "i" }, // "g i" opens the assistant drawer; the page is its history
+  { href: "/?view=overview", label: "Overview", icon: LayoutGrid, key: "o" },
+  { href: "/dashboards", label: "Dashboards", icon: LayoutDashboard, key: "h" },
+  { href: "/map", label: "Cloud map", icon: Network, key: "g" },
+  { href: "/resources", label: "Resources", icon: Table2, key: "e" },
+  { href: "/metrics", label: "Metrics", icon: BarChart3, key: "m" },
+  { href: "/logs", label: "Logs", icon: TerminalSquare, key: "l" },
+  { href: "/ci", label: "CI", icon: GitBranch, key: "c" },
+  { href: "/activity", label: "Activity", icon: Activity, key: "a" },
+  { href: "/releases", label: "Releases", icon: GitCompareArrows, key: "r" },
+  { href: "/notes", label: "Notes", icon: StickyNote, key: "n" },
+  { href: "/costs", label: "Costs", icon: CircleDollarSign, key: "b" },
+  { href: "/audit", label: "Audit", icon: ScrollText, key: "u" },
+  { href: "/assistant", label: "Assistant", icon: Sparkles, key: "i" }, // "g i" opens the assistant drawer; the page is its history
 ];
 // A nav entry's page, without its query ("/?view=overview" → "/").
 const pathOf = (href: string) => href.split("?")[0];
 
 export const NAV_FOOT = [
-  { href: "/automation", label: "Automation", hue: "hue-violet", icon: Bot, key: "t" },
-  { href: "/settings", label: "Settings", hue: "hue-slate", icon: Settings, key: "s" },
-  { href: "/docs", label: "Docs", hue: "hue-cyan", icon: BookOpen, key: "d" },
+  { href: "/automation", label: "Automation", icon: Bot, key: "t" },
+  { href: "/settings", label: "Settings", icon: Settings, key: "s" },
+  { href: "/docs", label: "Docs", icon: BookOpen, key: "d" },
 ];
 
 interface Issue {
@@ -60,18 +60,47 @@ interface Issue {
   since?: number;
   kind?: string; // "env": the whole environment (not sampled lately), "box": a host that never joined
 }
-// Problems in every discovered environment, from the server's background sampler (one request, any number of envs).
+// Problems in every discovered environment, from the server's background sampler (one request, any number of envs), and
+// how much that answer is worth: an empty list from a failed, old or missing answer is not "All clear" (issuesStatus).
 function useIssues() {
-  const data = useSWR<Issue[]>("/api/issues", trackedJson, { refreshInterval: 10_000, keepPreviousData: true }).data;
-  const list = Array.isArray(data) ? data : []; // the header renders on every page: never crash it on a bad body
-  return [...list].sort((a, b) => Number(b.protected) - Number(a.protected)).map((x) => ({ env: x.env, label: x.envLabel, prot: x.protected, whole: x.kind === "env" || x.key === "env", r: { key: x.key, name: x.name, state: x.state, reasons: x.reasons, uptime: x.since ? { since: x.since } : undefined } }));
+  const { data, error, mutate } = useSWR<Issue[]>("/api/issues", trackedJson, { refreshInterval: 10_000, keepPreviousData: true });
+  const envs = useEnvList().data;
+  const list = Array.isArray(data) ? data : undefined; // the header renders on every page: never crash it on a bad body
+  const at = loadedAt("/api/issues");
+  const now = useClockAt(() => (at ? at + ISSUES_STALE_MS : undefined)); // re-renders once, when the answer turns old
+  const problem = error ? (error as Error).message : data && !list ? "Unexpected response from the server." : undefined;
+  return {
+    issues: [...(list ?? [])].sort((a, b) => Number(b.protected) - Number(a.protected)).map((x) => ({ env: x.env, label: x.envLabel, prot: x.protected, whole: x.kind === "env" || x.key === "env", r: { key: x.key, name: x.name, state: x.state, reasons: x.reasons, uptime: x.since ? { since: x.since } : undefined } })),
+    status: issuesStatus({ count: list?.length, at, failed: !!problem, envs }, now),
+    loaded: !!list,
+    at,
+    problem,
+    checked: { envs: (envs ?? []).map((e) => e.label), resources: (envs ?? []).reduce((n, e) => n + Object.values(e.summary ?? {}).reduce((a, b) => a + b, 0), 0) },
+    retry: () => mutate(),
+  };
+}
+
+// The issues button and the drawer's empty state, per status. "issues" shows the count instead.
+const ISSUES_LABEL: Record<Exclude<IssuesStatus, "issues">, string> = { checking: "Checking…", unknown: "Issues unknown", nothing: "Nothing to check", clear: "All clear" };
+function IssuesIcon({ status, className }: { status: IssuesStatus; className: string }) {
+  if (status === "clear") return <CheckCircle2 className={cx(className, "text-up")} strokeWidth={1.75} />;
+  if (status === "issues" || status === "unknown") return <AlertTriangle className={className} strokeWidth={1.75} />;
+  return <CircleDashed className={className} strokeWidth={1.75} />;
+}
+
+function RetryIssues({ retry }: { retry(): Promise<unknown> }) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <Button size="sm" disabled={busy} onClick={() => { setBusy(true); void retry().catch(() => {}).finally(() => setBusy(false)); }}>
+      {busy ? "Retrying…" : "Retry"}
+    </Button>
+  );
 }
 
 function IssuesDrawer({ onClose }: { onClose(): void }) {
-  const issues = useIssues();
-  const { fresh } = useFresh(issues.map(({ env, r }) => `${env}:${r.key}`));
+  const { issues, loaded, status, at, problem, checked, retry } = useIssues();
+  const { fresh } = useFresh(loaded ? issues.map(({ env, r }) => `${env}:${r.key}`) : undefined);
   const router = useRouter();
-  const { setEnv } = useEnv();
   useEffect(() => {
     const k = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", k);
@@ -87,24 +116,41 @@ function IssuesDrawer({ onClose }: { onClose(): void }) {
         <IconButton label="Close (Esc)" onClick={onClose}><X className="size-4" /></IconButton>
       </div>
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain p-3 sm:p-4">
-        {!issues.length && (
-          <div className="fade-in grid place-items-center gap-2 py-20 text-center">
-            <CheckCircle2 className="size-6 text-up" strokeWidth={1.5} />
-            <div className="font-display text-2xl">All clear</div>
-            <div className="text-xs text-fg-3">Nothing is down, degraded or unknown.</div>
+        {status !== "issues" ? (
+          <div role="status" className="fade-in grid place-items-center gap-2 px-4 py-20 text-center">
+            <IssuesIcon status={status} className={cx("size-6", status === "unknown" ? "text-degraded" : status !== "clear" && "text-fg-3")} />
+            <div className="font-display text-2xl">{ISSUES_LABEL[status]}</div>
+            <div className="text-xs leading-relaxed text-fg-3">
+              {status === "clear" ? (
+                <>
+                  Nothing is down, degraded or unreadable. Checked {checked.resources} resource{checked.resources === 1 ? "" : "s"} in {checked.envs.join(", ")} · <TimeAgo at={at} />
+                </>
+              ) : status === "unknown" ? (
+                <>The console couldn&apos;t read the issues: {problem}</>
+              ) : status === "nothing" ? (
+                "No environment has been found yet."
+              ) : (
+                "Waiting for the first full check of every environment."
+              )}
+            </div>
+            {status === "unknown" && <RetryIssues retry={retry} />}
           </div>
+        ) : (
+          problem && (
+            <div role="status" className="flex items-center justify-between gap-3 rounded-2xl border border-degraded/25 bg-degraded/8 px-3.5 py-2.5 text-xs text-degraded">
+              <span className="min-w-0 [overflow-wrap:anywhere]">As of <TimeAgo at={at} />; the last refresh failed: {problem}</span>
+              <RetryIssues retry={retry} />
+            </div>
+          )
         )}
         <AnimatePresence>
-          {issues.map(({ env, label, prot, whole, r }, i) => (
-            <Row as="div" key={`${env}:${r.key}`} index={i} fresh={fresh.has(`${env}:${r.key}`)} className="rounded-2xl">
+          {issues.map(({ env, label, prot, whole, r }) => (
+            <Row as="div" key={`${env}:${r.key}`} fresh={fresh.has(`${env}:${r.key}`)} className="rounded-2xl">
               <button
                 onClick={() => {
-                  setEnv(env);
                   onClose();
                   // A whole-environment row (not sampled lately) opens the environment, not a resource panel.
-                  if (whole) return router.push(`/?env=${env}`);
-                  router.push(`/?env=${env}&r=${encodeURIComponent(r.key)}`);
-                  setTimeout(() => window.dispatchEvent(new Event("console:open")), 60);
+                  router.push(whole ? `/?env=${env}` : `/?env=${env}&r=${encodeURIComponent(r.key)}`);
                 }}
                 className="press block w-full rounded-2xl border border-line bg-panel p-3.5 text-left hover:border-line-strong hover:bg-panel-2 [--press-scale:0.985]"
               >
@@ -267,7 +313,7 @@ function EnvTabs({ groups, env, setEnv }: { groups: Group[]; env: EnvName; setEn
             const active = env === o.value;
             return (
               <button key={o.value} role="tab" aria-selected={active} onClick={() => setEnv(o.value)} className={cx("group relative flex-none rounded-lg px-3 py-1.5 text-[14px] font-medium transition-colors duration-200", active ? "text-fg" : "text-fg-3 hover:text-fg-2")}>
-                {/* The selected environment carries the champagne hairline. */}
+                {/* The selected environment carries the accent hairline. */}
                 {active && <motion.span layoutId="env-pill" className="absolute inset-0 -z-10 rounded-lg border border-accent/45 bg-panel shadow-card dark:bg-panel-3" transition={spring} />}
                 <span className="press-content flex items-center gap-2 whitespace-nowrap">
                   <EnvDot o={o} />
@@ -451,10 +497,10 @@ function MobileNav({ onClose, subtitle, canSave, rf }: { onClose(): void; subtit
               href={n.href}
               onClick={onClose}
               aria-current={active ? "page" : undefined}
-              style={{ ...(i === NAV.length ? { marginTop: 16 } : {}), ...hue(n.hue) }}
+              style={i === NAV.length ? { marginTop: 16 } : undefined}
               className={cx("press flex h-11 items-center gap-3 rounded-xl px-3 text-[16px] font-medium", active ? "bg-panel-3 text-fg" : "text-fg-2 hover:bg-panel-2")}
             >
-              <n.icon className={cx("size-[18px]", active ? "hue-text" : "text-fg-3")} strokeWidth={1.75} /> {n.label}
+              <n.icon className={cx("size-[18px]", active ? "text-fg" : "text-fg-3")} strokeWidth={1.75} /> {n.label}
               {n.href === "/automation" && <ApprovalsBadge />}
             </Link>
           );
@@ -525,7 +571,7 @@ function useDocumentTitle(path: string) {
 
 export function Shell({ children }: { children: ReactNode }) {
   const path = usePathname();
-  const { env, missing, dismissMissing } = useEnv();
+  const { env, setEnv, missing, dismissMissing } = useEnv();
   const envList = useEnvList().data;
   const envs = envList ?? [];
   const envsLoaded = Array.isArray(envList);
@@ -536,7 +582,8 @@ export function Shell({ children }: { children: ReactNode }) {
   useEffect(() => pinPageConnection(me?.connection), [me?.connection]);
   const { opts, current } = useEnvStates(env, envs);
   const w = current?.w;
-  const issues = useIssues();
+  const { issues, status: issuesState, problem: issuesProblem } = useIssues();
+  const issuesLabel = issuesState === "issues" ? `${issues.length} issue${issues.length === 1 ? "" : "s"}` : ISSUES_LABEL[issuesState];
   const canSave = Array.isArray(useSavedViews().data);
   const [showIssues, setShowIssues] = useState(false);
   const [showKeys, setShowKeys] = useState(false);
@@ -544,6 +591,7 @@ export function Shell({ children }: { children: ReactNode }) {
   const [mobileNav, setMobileNav] = useState(false);
   const router = useRouter();
   const info = envs.find((e) => e.id === env);
+  const back = envs.find((e) => e.id === missing); // the missing environment, once it is there again
   const subtitle = info?.region ? `AWS · ${info.region}` : "AWS";
   const rf = useShellRegion(path);
   useDocumentTitle(path);
@@ -592,15 +640,14 @@ export function Shell({ children }: { children: ReactNode }) {
                 key={n.href}
                 href={n.href}
                 aria-current={active ? "page" : undefined}
-                style={{ ...(i === NAV.length ? { marginTop: 16 } : {}), ...hue(n.hue) }}
+                style={i === NAV.length ? { marginTop: 16 } : undefined}
                 title={collapsed ? `${n.label} (g ${n.key})` : undefined}
                 className={cx("group relative flex h-8 items-center rounded-lg text-[14px] font-medium transition-colors duration-200", collapsed ? "px-0" : "px-2.5", active ? "text-fg" : "text-fg-3 hover:bg-panel-2 hover:text-fg-2")}
               >
                 {active && <motion.span layoutId="nav-active" className="absolute inset-0 -z-10 rounded-lg bg-panel-3" transition={spring} />}
                 {/* Content dips on press; the indicator stays full size so its slide lands cleanly. */}
                 <span className={cx("press-content relative flex min-w-0 flex-1 items-center gap-2.5 [--press-scale:0.97]", collapsed && "justify-center")}>
-                  {/* Each page's hue shows on its icon when it's open or pointed at; the rest stay quiet. */}
-                  <n.icon className={cx("size-4 flex-none transition-colors duration-200", active ? "hue-text" : "group-hover:hue-text")} strokeWidth={1.75} />
+                  <n.icon className="size-4 flex-none" strokeWidth={1.75} />
                   {!collapsed && <span className="fade-in overflow-hidden whitespace-nowrap">{n.label}</span>}
                   {pathOf(n.href) === "/" && w && w !== "UP" && <StateDot state={w} className={cx("!size-1.5", collapsed ? "absolute -top-0.5 right-2" : "ml-auto")} />}
                   {n.href === "/automation" && <ApprovalsBadge collapsed={collapsed} />}
@@ -640,15 +687,16 @@ export function Shell({ children }: { children: ReactNode }) {
             <ReadOnlyBadge />
             <button
               onClick={() => setShowIssues(true)}
-              aria-label={issues.length ? `${issues.length} issue${issues.length === 1 ? "" : "s"}` : "All clear"}
+              aria-label={issuesLabel}
+              title={issuesProblem && `The last refresh failed: ${issuesProblem}`}
               className={cx(
-                "press relative flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium pointer-coarse:h-10 pointer-coarse:px-3",
-                issues.length ? "border-down/30 text-down hover:bg-down/8" : "border-line text-fg-3 hover:text-fg-2",
+                "press relative flex h-8 flex-none items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium pointer-coarse:h-10 pointer-coarse:px-3",
+                issuesState === "issues" ? "border-down/30 text-down hover:bg-down/8" : issuesState === "unknown" ? "border-degraded/30 text-degraded hover:bg-degraded/8" : "border-line text-fg-3 hover:text-fg-2",
               )}
             >
-              {issues.length ? <AlertTriangle className="size-3.5" strokeWidth={1.75} /> : <CheckCircle2 className="size-3.5 text-up" strokeWidth={1.75} />}
-              <span className="tabular-nums">{issues.length || ""}</span>
-              <span className="hidden sm:inline">{issues.length ? `issue${issues.length === 1 ? "" : "s"}` : "All clear"}</span>
+              <IssuesIcon status={issuesState} className="size-3.5" />
+              {issuesState === "issues" && <span className="tabular-nums sm:hidden">{issues.length}</span>}
+              <span className="hidden tabular-nums sm:inline">{issuesLabel}</span>
             </button>
             <AskButton />
             {canSave && <IconButton label="Save this view" onClick={saveView} className="hidden sm:grid"><Bookmark className="size-4" strokeWidth={1.75} /></IconButton>}
@@ -670,15 +718,22 @@ export function Shell({ children }: { children: ReactNode }) {
           <div role="status" className="flex items-start gap-2 border-b border-degraded/25 bg-degraded/8 px-4 py-2 text-[13.5px] text-fg-2 sm:px-6">
             <AlertTriangle className="mt-0.5 size-3.5 flex-none text-degraded" strokeWidth={1.75} />
             <p className="min-w-0 flex-1 leading-5 [overflow-wrap:anywhere]">
-              Environment <b className="font-medium text-fg">‘{missing}’</b> isn&apos;t available (see{" "}
-              <Link href="/settings/environments" className="text-accent hover:underline">Settings → Environments</Link>). Showing {info?.label ?? env}.
+              Environment <b className="font-medium text-fg">‘{missing}’</b>{" "}
+              {back ? (
+                <>is available again. Showing {info?.label ?? env}. <button onClick={() => setEnv(back.id)} className="text-accent hover:underline">Show {back.label}</button></>
+              ) : (
+                <>isn&apos;t available (see <Link href="/settings/environments" className="text-accent hover:underline">Settings → Environments</Link>). Showing {info?.label ?? env}.</>
+              )}
             </p>
             <IconButton label="Dismiss" onClick={dismissMissing} className="-my-1 size-7"><X className="size-3.5" /></IconButton>
           </div>
         )}
         {/* Read-only, for everyone, while the agents' emergency stop is on (the Automation page has its own, with the switch). */}
         {!path.startsWith("/automation") && <EmergencyStopBanner />}
-        <main id="main" tabIndex={-1} className="min-w-0 flex-1 outline-none">{children}</main>
+        {/* Pages read their state from the query, which a prerendered page doesn't have: it waits here, inside the shell. */}
+        <main id="main" tabIndex={-1} className="min-w-0 flex-1 outline-none">
+          <Suspense>{children}</Suspense>
+        </main>
       </div>
       <AnimatePresence>{showIssues && <IssuesDrawer onClose={() => setShowIssues(false)} />}</AnimatePresence>
       <AnimatePresence>{showKeys && <Shortcuts onClose={() => setShowKeys(false)} />}</AnimatePresence>

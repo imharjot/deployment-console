@@ -13,6 +13,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Reac
 import useSWR, { useSWRConfig } from "swr";
 import { postJson } from "@/lib/client/api";
 import { useEnvInfo, useEnvList } from "@/lib/client/env";
+import { openResource } from "@/lib/client/open-resource";
 import { useRegions } from "@/lib/client/region";
 import { usd } from "@/lib/costs";
 import {
@@ -62,14 +63,6 @@ export function useProvisionInfo(env: string, sources = false, poll = true, grou
 }
 
 const factsOf = (s: ProvisionInfo["services"][number]): ServiceFacts => ({ desired: s.desired, inProgress: s.inProgress, isSelf: s.self, created: s.created, hasTaskDef: s.hasTaskDef });
-
-// Opens a resource's panel on the overview (it listens for this event and reads ?r=).
-function openResource(key: string) {
-  const u = new URL(window.location.href);
-  u.searchParams.set("r", key);
-  window.history.replaceState(null, "", u);
-  window.dispatchEvent(new Event("console:open"));
-}
 
 interface Item {
   kind: Kind;

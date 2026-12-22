@@ -2,19 +2,23 @@
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
+import { useSearchParams } from "next/navigation";
 import { AlertTriangle, ChevronRight, Cloud, Database, FlaskConical, LayoutDashboard, LayoutGrid, Network, Plus, RefreshCw, Server, Table2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import useSWR from "swr";
 import { loadedAt, overviewKey, useEnv, useEnvInfo, useEnvList, useOverview } from "@/lib/client/env";
 import { clientFreshness, effectiveOverview, keptFreshness } from "@/lib/client/format";
+import { openResource, useOpenResource } from "@/lib/client/open-resource";
 import { useRegions } from "@/lib/client/region";
 import { useSyncNow } from "@/lib/client/sync";
 import { serviceOf, type InventoryView } from "@/lib/inventory/types";
 import type { EnvOverview, ResourceView, State } from "@/lib/types";
+import { PAGE_TITLE } from "@/app/_components/page-frame";
 import { FreshnessBanner } from "../freshness-banner";
 import { AnimatedNumber, spring, swap } from "../motion";
 import { ResourcePanel } from "../panel/resource-panel";
 import { STATE, StateBadge, StateDot, stateStyle } from "../state";
+import { useToast } from "../toast";
 import { Button, Chip, RegionBadge, Segmented, Skeleton, TimeAgo, cx, useClockAt } from "../ui";
 import { ResourceCard } from "./card";
 import { Topology } from "./topology";
@@ -30,28 +34,6 @@ const NewResourceMenu = dynamic(() => import("../panel/provision").then((m) => m
 });
 
 const ORDER: State[] = ["DOWN", "DEGRADED", "UNKNOWN", "DEPLOYING", "BOX_STOPPED", "STOPPED", "UP"];
-
-function useOpenParam() {
-  const [open, setOpen] = useState<string | null>(null);
-  useEffect(() => {
-    const read = () => setOpen(new URLSearchParams(window.location.search).get("r"));
-    read();
-    window.addEventListener("popstate", read);
-    window.addEventListener("console:open", read);
-    return () => {
-      window.removeEventListener("popstate", read);
-      window.removeEventListener("console:open", read);
-    };
-  }, []);
-  const set = useCallback((key: string | null) => {
-    const u = new URL(window.location.href);
-    if (key) u.searchParams.set("r", key);
-    else u.searchParams.delete("r");
-    window.history.replaceState(null, "", u);
-    setOpen(key);
-  }, []);
-  return [open, set] as const;
-}
 
 function useViewPref() {
   const [v, setV] = useState<"map" | "grid">("map");
@@ -85,7 +67,7 @@ function NoEnvironments({ error }: { error?: string }) {
     <div className="mx-auto grid min-h-[70vh] w-full max-w-[640px] place-items-center px-6">
       <div className="w-full rounded-3xl border border-line bg-panel p-6 shadow-card sm:p-8">
         <Server className="mb-5 size-5 text-fg-3" strokeWidth={1.5} />
-        <h1 className="text-[32px] leading-tight">{error ? "Can't reach AWS" : "No environments found yet"}</h1>
+        <h1 className={PAGE_TITLE}>{error ? "Can't reach AWS" : "No environments found yet"}</h1>
         <p className="mt-1.5 text-[14px] text-fg-3">
           {error ?? "The console turns every ECS cluster in the configured account and region into an environment — none were found."}
         </p>
@@ -111,7 +93,7 @@ function MapOnly({ count, services }: { count: number; services: string[] }) {
     <div className="mx-auto grid min-h-[70vh] w-full max-w-[640px] place-items-center px-6">
       <div className="w-full rounded-3xl border border-line bg-panel p-6 shadow-card sm:p-8">
         <Cloud className="mb-5 size-5 text-fg-3" strokeWidth={1.5} />
-        <h1 className="text-[32px] leading-tight">No ECS environments here</h1>
+        <h1 className={PAGE_TITLE}>No ECS environments here</h1>
         <p className="mt-1.5 text-[14px] leading-relaxed text-fg-2">
           The console found {count.toLocaleString("en-US")} resource{count === 1 ? "" : "s"} in this account{services.length ? ` (${services.slice(0, 4).join(", ")}${services.length > 4 ? ", …" : ""})` : ""}, but no ECS cluster to turn into an environment. Everything is on the cloud map and in the resources table.
         </p>
@@ -160,21 +142,33 @@ function EnvOverviewPage({ env, label, region }: { env: string; label?: string; 
   const data = useMemo(() => (raw ? effectiveOverview(raw, now, received).o : undefined), [raw, now, received]);
   const fresh = keptFreshness({ data: raw, error, base: clientFreshness(raw?.freshness, received), loadedAt: received, source: "overview", staleAfterMs: 30_000 });
   const multi = useRegions().multi;
-  const [open, setOpen] = useOpenParam();
+  const inUrl = useSearchParams().get("env");
+  const asked = useOpenResource();
+  // ?r= belongs to the environment beside it. While the two differ (that one is gone, or the header just switched), the
+  // resource of the same name here isn't the one that was opened.
+  const open = inUrl && inUrl !== env ? null : asked;
   const [view, setView] = useViewPref();
   const all = data ? [...data.services, ...data.infra] : [];
-  const selected = open ? all.find((r) => r.key === open) : undefined;
+  // While another environment loads, the previous one's data stays on screen: never open its resource of the same name,
+  // with its Restart and Stop, for a link to this environment.
+  const selected = open && data?.env === env ? all.find((r) => r.key === open) : undefined;
+  // A link to a resource this environment doesn't list says so. ?r= stays: a service created a moment ago opens once listed.
+  const toast = useToast();
+  const missing = open && data?.env === env && !selected ? open : null;
+  useEffect(() => {
+    if (missing) toast.push({ tone: "info", title: `That resource isn't in ${label ?? env}`, body: "It may have been deleted or renamed. If it was just created, it opens here once AWS lists it." }, 6000);
+  }, [missing, env, label, toast]);
 
   return (
     <LayoutGroup>
-      <div className="mx-auto w-full max-w-[1400px] space-y-5 px-4 pb-10 pt-5 sm:space-y-6 sm:px-6 sm:pt-8">
-        <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
-          <div className="min-w-0">
-            <h1 className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[36px] leading-none sm:text-[44px]">
+      <div className="mx-auto w-full max-w-[1400px] space-y-5 px-4 pb-10 pt-5 sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-3">
+            <h1 className={cx("flex flex-wrap items-center gap-x-3 gap-y-1", PAGE_TITLE)}>
               {label ?? env}
               {multi && region && <RegionBadge region={region} className="font-sans" />}
             </h1>
-            <p className="mt-2 truncate font-mono text-[12.5px] text-fg-3">{[data ? data.frame.subtitle : "ECS", region].filter(Boolean).join(" · ")}</p>
+            <p className="min-w-0 truncate font-mono text-[12.5px] text-fg-3">{[data ? data.frame.subtitle : "ECS", region].filter(Boolean).join(" · ")}</p>
           </div>
           <div className="flex flex-wrap items-center gap-2 sm:gap-3">
             <NewResourceMenu env={env} />
@@ -235,12 +229,12 @@ function EnvOverviewPage({ env, label, region }: { env: string; label?: string; 
             card instances would glide them into the new layout. */}
         <AnimatePresence mode="popLayout" initial={false}>
           <motion.div key={`${data?.env ?? env}:${view}:${data ? "ready" : "loading"}`} {...swap} className="space-y-6">
-            {isLoading && !data ? <CanvasSkeleton /> : data ? view === "map" && data.topology ? <Topology o={data} onOpen={setOpen} /> : <Canvas o={data} onOpen={setOpen} /> : null}
+            {isLoading && !data ? <CanvasSkeleton /> : data ? view === "map" && data.topology ? <Topology o={data} onOpen={openResource} /> : <Canvas o={data} onOpen={openResource} /> : null}
           </motion.div>
         </AnimatePresence>
       </div>
 
-      <AnimatePresence>{selected && data && <ResourcePanel key={selected.key} r={selected} overview={data} onClose={() => setOpen(null)} onOpen={setOpen} />}</AnimatePresence>
+      <AnimatePresence>{selected && data && <ResourcePanel key={`${selected.env}/${selected.key}`} r={selected} overview={data} onClose={() => openResource(null)} onOpen={openResource} />}</AnimatePresence>
     </LayoutGroup>
   );
 }
@@ -307,7 +301,7 @@ function Canvas({ o, onOpen }: { o: EnvOverview; onOpen: (k: string) => void }) 
   const box = o.infra.find((r) => r.kind === "box");
   const lb = o.infra.find((r) => r.kind === "loadbalancer");
   const data = o.infra.filter((r) => r.kind !== "box" && r.kind !== "loadbalancer");
-  const grid = "stagger grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-3";
+  const grid = "grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-3";
 
   const compute = (
     <div className="space-y-5">

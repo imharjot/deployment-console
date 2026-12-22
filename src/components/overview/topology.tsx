@@ -527,8 +527,8 @@ const Node = memo(function Node({ n, r, x, y, dim, onDown, onOpen, onHover }: { 
       onBlur={() => onHover(null)}
       onPointerEnter={(e) => e.pointerType === "mouse" && onHover(n.id)}
       onPointerLeave={(e) => e.pointerType === "mouse" && onHover(null)}
-      initial={{ opacity: 0, scale: 0.97 }}
-      animate={{ opacity: dim ? 0.34 : 1, scale: 1 }}
+      initial={false}
+      animate={{ opacity: dim ? 0.34 : 1 }}
       transition={{ duration: 0.32, ease: EASE }}
       style={{ left: x - W / 2, top: y - H / 2, width: W, height: H, ...(n.state ? stateStyle(n.state) : {}), ...resourceHue(n.kind, n.sub) }}
       className={cx(
