@@ -1,38 +1,46 @@
 "use client";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowDown, ArrowRight, CheckCircle2, ChevronDown, Database, ExternalLink, GitCommitHorizontal, HelpCircle, ShieldAlert, TriangleAlert } from "lucide-react";
+import Link from "next/link";
 import { Fragment, useState } from "react";
 import useSWR from "swr";
 import { FreshnessBanner } from "@/components/freshness-banner";
 import { enter, exit } from "@/components/motion";
 import { StateBadge } from "@/components/state";
-import { Chip, Empty, Skeleton, TimeAgo, cx, useClockAt } from "@/components/ui";
+import { Button, Chip, Empty, Skeleton, TimeAgo, cx, useClockAt } from "@/components/ui";
 import { loadedAt, trackedJson } from "@/lib/client/env";
 import { hopOf, keptFreshness, needsPromotion, releasesHeadline, repoName, shortSha } from "@/lib/client/format";
 import { isStale } from "@/lib/freshness";
-import type { ReleaseStage, ReleaseStep, ReleaseView, State } from "@/lib/types";
-import { Page, PageHeader, TAP } from "../_components/page-frame";
+import type { ReleaseStage, ReleaseStep, ReleaseView, ReleasesView, State } from "@/lib/types";
+import { Page, PageHeader, SectionTitle, TAP } from "../_components/page-frame";
 
 const RELEASES = "/api/releases";
 
 export default function ReleasesPage() {
-  const { data, error, isLoading, mutate } = useSWR<ReleaseView[]>(RELEASES, trackedJson, { refreshInterval: 60_000, keepPreviousData: true });
+  const { data: answer, error, isLoading, mutate } = useSWR<ReleasesView>(RELEASES, trackedJson, { refreshInterval: 60_000, keepPreviousData: true });
+  const data = answer?.items;
   // R21: kept data after a failed refresh says how old it is; once stale, stage states show UNKNOWN.
-  const fresh = keptFreshness({ data, error, loadedAt: loadedAt(RELEASES), source: "ECS and GitHub", staleAfterMs: 3 * 60_000 });
+  const fresh = keptFreshness({ data, error, base: answer?.freshness, loadedAt: loadedAt(RELEASES), source: "ECS and GitHub", staleAfterMs: 3 * 60_000 });
   const now = useClockAt((n) => (fresh?.observedAt && n && !isStale(fresh, n) ? fresh.observedAt + fresh.staleAfterMs + 1 : undefined));
   const stale = !!fresh && !!now && isStale(fresh, now);
-  const head = data ? releasesHeadline(data) : undefined;
+  const head = data ? releasesHeadline(data, answer?.unread) : undefined;
   return (
     <Page>
       <PageHeader
         title="Releases"
-        description="What runs where, in promotion order, and what each next environment would get."
+        description="What runs where, in promotion order, and what each next environment would get. A service that runs in one environment shows its recent deployments."
         status={head && <b className={cx("font-medium", head.tone === "ok" ? "text-up" : head.tone === "warn" ? "text-degraded" : "text-fg-2")}>{head.text}</b>}
       />
       <FreshnessBanner f={fresh} onRetry={() => void mutate()} />
-      {error && !data && <Empty title="Could not load releases" hint={(error as Error).message} />}
+      {error && !data && <Empty title="Couldn't load releases" hint={<span className="grid justify-items-center gap-3">{(error as Error).message}<Button size="sm" onClick={() => void mutate()}>Try again</Button></span>} />}
       {isLoading && !data && <div className="space-y-3">{Array.from({ length: 3 }, (_, i) => <Skeleton key={i} className="h-40 rounded-2xl" />)}</div>}
-      {data && !data.length && <Empty title="No services with a repository yet" hint="Map a service to GitHub with the tag console:repo=owner/name (or services.<name>.repo in console.config.json)." />}
+      {data && !data.length && !answer?.unread.length && <Empty title="No services yet" hint="Every app service ECS runs in an environment is listed here with the version it runs." />}
+      {data?.some((r) => !r.repo) && (
+        <p className="text-[13px] text-fg-3">
+          {data.every((r) => !r.repo) ? "No service has a repository connected" : `No repository connected: ${data.filter((r) => !r.repo).map((r) => r.name).join(", ")}`}, so commit titles and what is waiting can&apos;t be shown.{" "}
+          <Link href="/docs/github" className="text-accent hover:underline">How to connect one</Link>
+        </p>
+      )}
       {data?.map((r, i) => <Release key={r.service} r={r} i={i} stale={stale} />)}
     </Page>
   );
@@ -47,12 +55,17 @@ function Stage({ s, repo, state }: { s: ReleaseStage; repo?: string; state: Stat
         <StateBadge state={state} />
       </div>
       <div className="flex flex-wrap items-baseline gap-x-3 @2xl:block">
-        {s.sha ? (
+        {s.sha && repo ? (
           <a href={`https://github.com/${repo}/commit/${s.sha}`} target="_blank" rel="noreferrer" className={cx("font-mono text-[16px] text-accent hover:underline", TAP)}>{shortSha(s.sha)}</a>
+        ) : s.sha ? (
+          <span className="font-mono text-[16px]">{shortSha(s.sha)}</span>
         ) : (
-          <span className="font-mono text-[14px] text-degraded">no sha (moving tag)</span>
+          <span className="font-mono text-[14px] [overflow-wrap:anywhere]" title="The image's tag carries no commit">{s.tag ?? "no tag"}</span>
         )}
-        <div className="text-[12px] text-fg-3">revision {s.revision ?? "—"}</div>
+        <div className="text-[12px] text-fg-3">
+          revision {s.revision ?? "—"}
+          {s.deployedAt && <> · deployed <TimeAgo at={s.deployedAt} /></>}
+        </div>
       </div>
     </div>
   );
@@ -117,6 +130,24 @@ function Release({ r, i, stale }: { r: ReleaseView; i: number; stale: boolean })
           </Fragment>
         ))}
       </div>
+      {r.recent && (
+        <div className="mt-3">
+          <SectionTitle className="mb-1.5">Recent deployments</SectionTitle>
+          <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line text-[13.5px]">
+            {r.recent.map((d) => (
+              <li key={d.id} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 px-3 py-2">
+                <span className={cx("font-medium", d.tone === "bad" && "text-down", d.tone === "warn" && "text-degraded")}>{d.title}</span>
+                {d.detail && <span className="min-w-0 text-fg-3 [overflow-wrap:anywhere]">{d.detail}</span>}
+                <span className="ml-auto flex items-baseline gap-3 text-[12px] text-fg-3">
+                  {d.url && <a href={d.url} target="_blank" rel="noreferrer" className={cx("text-accent hover:underline", TAP)}>GitHub run</a>}
+                  <TimeAgo at={d.at} />
+                </span>
+              </li>
+            ))}
+          </ul>
+          <Link href={`/activity?env=${encodeURIComponent(r.stages[0].env)}&kind=deploy&service=${encodeURIComponent(r.name)}&range=30d`} className={cx("mt-2 inline-block text-[12.5px] text-accent hover:underline", TAP)}>All deployments</Link>
+        </div>
+      )}
       <AnimatePresence initial={false}>
         {step && step.commits.length > 0 && (
           <motion.div key={open} initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto", transition: enter }} exit={{ opacity: 0, height: 0, transition: exit }} className="overflow-hidden">

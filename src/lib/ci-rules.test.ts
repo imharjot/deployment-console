@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { INPUTS_NOTE, classify, compareComplete, decideMigrations, migrationsFromListings, rerunRules, tagBindings, workflowFile, type DeployBinding } from "./ci-rules.ts";
+import { execFileSync } from "node:child_process";
+import { INPUTS_NOTE, classify, compareComplete, decideMigrations, migrationsFromListings, rerunRules, runEnd, tagBindings, workflowFile, type DeployBinding } from "./ci-rules.ts";
 import { can } from "./rbac.ts";
 import { mockCi } from "./server/mock.ts";
 import type { CiRun, EnvInfo } from "./types.ts";
@@ -187,6 +188,8 @@ test("github: a run carries its workflow file and id (R03)", async () => {
   assert.equal(r.workflowId, 99);
   assert.equal(workflowFile(r.workflowPath), ".github/workflows/ci.yml");
   assert.equal("workflowPath" in toRun("acme/api", ghRun), false);
+  // A re-run a day later: created_at stays with the first attempt, so a duration has to start at run_started_at.
+  assert.equal(toRun("acme/api", { ...ghRun, run_attempt: 2, run_started_at: "2026-10-06T10:00:00Z" }).startedAt, "2026-10-06T10:00:00Z");
 });
 
 test("github: compare pages its commits and is incomplete at 300 files or unread commits (R25)", async () => {
@@ -229,6 +232,42 @@ test("github: listDir is null for a missing path, a file, or a possibly cut list
     withFetch(() => jsonRes([]), () => ci.runs("acme/api", "main", 5), null),
     (e: unknown) => (e as { code?: string; status?: number; setup?: string }).code === "not_configured" && (e as { status?: number }).status === 503 && (e as { setup?: string }).setup === "/docs/github",
   );
+});
+
+test("a run ended when its last job did; without jobs, when GitHub last touched it", () => {
+  const r = { updatedAt: "2026-10-05T12:00:00Z" };
+  assert.equal(runEnd(r, [{ completedAt: "2026-10-05T10:04:00Z" }, { completedAt: "2026-10-05T10:06:00Z" }]), Date.parse("2026-10-05T10:06:00Z"));
+  for (const jobs of [undefined, [], [{ completedAt: "2026-10-05T10:04:00Z" }, {}]]) assert.equal(runEnd(r, jobs), Date.parse(r.updatedAt));
+});
+
+test("github: the run list passes its filters on, with run times in whole seconds", async () => {
+  const { githubCi } = await import("./server/github.ts");
+  const asked: string[] = [];
+  const list = (filter?: { status?: string; from?: number; to?: number }) =>
+    withFetch((u) => (asked.push(new URL(u).search), jsonRes({ workflow_runs: [ghRun] })), () => githubCi().runs("acme/api", "main", 25, filter));
+  const T = Date.parse("2026-10-05T10:00:00.250Z");
+  assert.equal((await list({ status: "failure", to: T })).length, 1);
+  await list({ from: T - 3_600_000, to: T });
+  await list();
+  assert.deepEqual(asked.map((q) => [...new URLSearchParams(q)].map((kv) => kv.join("="))), [
+    ["per_page=25", "branch=main", "status=failure", "created=<=2026-10-05T10:00:00Z"],
+    ["per_page=25", "branch=main", "created=2026-10-05T09:00:00Z..2026-10-05T10:00:00Z"],
+    ["per_page=25", "branch=main"],
+  ]);
+});
+
+test("two readers of a branch never get each other's shorter list", () => {
+  const at = (m: string) => JSON.stringify(new URL(`./server/${m}`, import.meta.url).href);
+  const scenario = `
+    const asked = [];
+    globalThis.__consoleCi = Promise.resolve({ runs: async (repo, branch, count, f) => (asked.push(count), Array.from({ length: Math.min(count, 60) }, (_, id) => ({ id }))) });
+    const { BRANCH_RUNS, recentRuns, runs } = await import(${at("ci.ts")});
+    const sizes = [(await runs("acme/api", "main")).length, (await recentRuns("acme/api", "main", BRANCH_RUNS)).length, (await recentRuns("acme/api", "main", BRANCH_RUNS)).length, (await runs("acme/api", "main", { status: "failure" })).length];
+    console.log(JSON.stringify({ sizes, asked }));
+    process.exit(0);`;
+  const env = { ...process.env, CONSOLE_SOURCE: "mock", CONSOLE_SQLITE_PATH: ":memory:", DATABASE_URL: "" };
+  const o = JSON.parse(execFileSync(process.execPath, ["--conditions=react-server", "--no-warnings", "--input-type=module", "-e", scenario], { encoding: "utf8", env, timeout: 60_000 }).trim().split("\n").pop()!);
+  assert.deepEqual(o, { sizes: [25, 50, 50, 25], asked: [25, 50, 25] }, "and the 50 are read once");
 });
 
 test("github: the ETag store is an LRU of 500 that never keeps immutable compares or commits (F28)", async () => {

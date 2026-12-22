@@ -4,10 +4,11 @@ import { CheckCircle2, CircleDashed, ExternalLink, GitBranch, Loader2, Lock, Min
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import useSWR, { useSWRConfig } from "swr";
+import useSWRInfinite from "swr/infinite";
 import { useConfirm } from "@/components/confirm";
 import { FreshnessBanner } from "@/components/freshness-banner";
-import { Row, Sheet, Swap, spring, useFresh } from "@/components/motion";
-import { StaticLog } from "@/components/logs/log-viewer";
+import { Row, Sheet, spring, useFresh } from "@/components/motion";
+import { StaticLog } from "@/components/logs/static-log";
 import { CreateTicketButton, ciTicket } from "@/components/ticket-button";
 import { useToast } from "@/components/toast";
 import { useMe } from "@/components/user-menu";
@@ -15,10 +16,12 @@ import { Button, Chip, Empty, IconButton, Segmented, Skeleton, TimeAgo, cx, useN
 import { ApiError, postJson } from "@/lib/client/api";
 import { loadedAt, trackedJson, useEnv, useEnvInUrl, useEnvList } from "@/lib/client/env";
 import { duration, keptFreshness, repoName, shortSha } from "@/lib/client/format";
+import { useUrlState } from "@/lib/client/url-state";
+import { runEnd } from "@/lib/ci-rules";
 import { roleFor } from "@/lib/rbac";
 import type { CiJob, CiRun, TestReport } from "@/lib/types";
+import { SelectField } from "../_components/fields";
 import { Page, PageHeader, SectionTitle, TAP } from "../_components/page-frame";
-import { ScrollX } from "../_components/scroll-x";
 
 // What the run detail says about deploying (R03, server/ci.ts DeployView): the resolved environment, how sure that
 // is, and what each re-run mode needs. The server checks all of it again on the re-run itself.
@@ -68,28 +71,39 @@ function StatusIcon({ status, conclusion, className }: { status: string; conclus
   return <MinusCircle className={cx(c, "text-fg-3")} />;
 }
 
+const STATUS: { value: string; label: string }[] = [
+  { value: "all", label: "Any status" }, { value: "failure", label: "Failed" }, { value: "in_progress", label: "Running" }, { value: "queued", label: "Queued" },
+  { value: "success", label: "Passed" }, { value: "cancelled", label: "Cancelled" },
+];
+const PAGE = 25; // what /api/ci/runs answers at most: fewer means there are no older ones
+
 export default function CiPage() {
   const { env } = useEnv();
   useEnvInUrl();
   const envs = useEnvList().data;
   const repos = useSWR<string[]>("/api/ci/repos", { refreshInterval: 60_000 });
   const REPOS = repos.data ?? [];
-  const [picked, setRepo] = useState<string>();
-  const repo = picked && REPOS.includes(picked) ? picked : REPOS[0];
-  // Branch filter defaults to the branch that deploys to the selected env (tag console:branch / config).
+  const [picked, setRepo] = useUrlState("repo", "");
+  const repo = REPOS.includes(picked) ? picked : REPOS[0];
+  // Without a branch in the URL: the one that deploys to the selected environment (tag console:branch / config).
   const branches = [...new Set((envs ?? []).map((e) => e.branch).filter(Boolean) as string[])];
-  const [branchByEnv, setBranchByEnv] = useState<Record<string, string>>({});
-  const branch = branchByEnv[env] ?? envs?.find((e) => e.id === env)?.branch ?? "all";
-  const setBranch = (b: string) => setBranchByEnv((m) => ({ ...m, [env]: b }));
-  const [open, setOpen] = useState<CiRun | null>(null);
+  const [branch, setBranch] = useUrlState("branch", envs?.find((e) => e.id === env)?.branch ?? "all");
+  const [status, setStatus] = useUrlState("status", "all");
+  const [open, setOpen] = useUrlState("run", "");
 
-  const url = repo ? `/api/ci/runs?repo=${encodeURIComponent(repo)}${branch !== "all" ? `&branch=${branch}` : ""}` : null;
-  const { data, error, isLoading, mutate } = useSWR<CiRun[]>(url, trackedJson, { refreshInterval: 10_000, keepPreviousData: true });
-  const { fresh, gen } = useFresh(data?.map((r) => String(r.id)));
+  const url = repo ? `/api/ci/runs?repo=${encodeURIComponent(repo)}${branch !== "all" ? `&branch=${encodeURIComponent(branch)}` : ""}${status !== "all" ? `&status=${encodeURIComponent(status)}` : ""}` : null;
+  // Older pages end where the one before began. Runs of that same second come twice: one row each.
+  const swr = useSWRInfinite<CiRun[]>((i, before: CiRun[] | null) => (!url ? null : i === 0 ? url : before && before.length >= PAGE ? `${url}&to=${encodeURIComponent(before[before.length - 1].createdAt)}` : null), trackedJson, { refreshInterval: 10_000 });
+  const { error, isLoading, size, setSize } = swr;
+  const data = useMemo(() => swr.data && [...new Map(swr.data.flat().map((r) => [r.id, r])).values()], [swr.data]);
+  const older = (swr.data?.at(-1)?.length ?? 0) >= PAGE;
+  const loadingOlder = !!swr.data && swr.data.length < size;
+  const { fresh } = useFresh(data?.map((r) => String(r.id)));
   const kept = keptFreshness({ data, error, loadedAt: loadedAt(url), source: "GitHub", staleAfterMs: 60_000 });
   const disconnected = notConnected(error) || notConnected(repos.error);
   // Discovery mapped no service to a repository: there is nothing to ask GitHub about yet (not "no runs").
   const noRepos = !disconnected && repos.data !== undefined && repos.data.length === 0;
+  const failed = (error ?? repos.error) as Error | undefined;
 
   return (
     <Page width="wide">
@@ -97,9 +111,12 @@ export default function CiPage() {
         title="CI"
         description="GitHub Actions runs, steps and test results"
         actions={
-          <ScrollX>
-            <Segmented id="branch" value={branch} onChange={setBranch} options={[...branches.map((b) => ({ value: b, label: b })), { value: "all", label: "all branches" }]} />
-          </ScrollX>
+          !disconnected && !noRepos && (
+            <>
+              <SelectField value={status} onChange={setStatus} label="Status" options={STATUS} />
+              <Segmented id="branch" value={branch} onChange={setBranch} options={[...[...new Set([...branches, ...(branch !== "all" ? [branch] : [])])].map((b) => ({ value: b, label: b })), { value: "all", label: "all branches" }]} />
+            </>
+          )
         }
       />
 
@@ -112,30 +129,29 @@ export default function CiPage() {
         ))}
       </div>
 
-      {/* A different dataset (repo/branch switch) crossfades as a whole; new runs expand in individually. */}
-      {!disconnected && <FreshnessBanner f={kept} onRetry={() => void mutate()} />}
+      {!disconnected && <FreshnessBanner f={kept} onRetry={() => void swr.mutate()} />}
 
-      <Swap id={disconnected ? "github" : noRepos ? "no-repos" : (isLoading || repos.isLoading) && !data ? "loading" : error && !data ? "error" : !data?.length ? "empty" : `list-${gen}`} className="overflow-hidden rounded-2xl border border-line bg-panel shadow-card">
+      <div className="overflow-hidden rounded-2xl border border-line bg-panel shadow-card">
         {disconnected ? (
-          <ConnectGitHub message={((error ?? repos.error) as Error | undefined)?.message} setup={((error ?? repos.error) as ApiError | undefined)?.setup} />
+          <ConnectGitHub message={failed?.message} setup={(failed as ApiError | undefined)?.setup} />
         ) : noRepos ? (
           <Empty
             title="No repositories mapped yet"
             hint="CI shows GitHub Actions runs for the repositories your services map to. Tag a service console:repo=owner/name (or set services.<name>.repo in console.config.json), and set GITHUB_TOKEN so the console can read the runs."
           />
-        ) : (isLoading || repos.isLoading) && !data ? (
+        ) : failed && !data ? (
+          <Empty title="Couldn't load runs" hint={<span className="grid justify-items-center gap-3">{failed.message}<Button size="sm" onClick={() => void (error ? swr.mutate() : repos.mutate())}>Try again</Button></span>} />
+        ) : isLoading || !data ? (
           <div className="space-y-px p-2">{Array.from({ length: 8 }, (_, i) => <Skeleton key={i} className="h-12" />)}</div>
-        ) : error && !data ? (
-          <Empty title="Could not load runs" hint={(error as Error).message} />
-        ) : !data?.length ? (
-          <Empty title="No runs on this branch" />
+        ) : !data.length ? (
+          <Empty title={status === "all" ? "No runs on this branch" : `No ${STATUS.find((s) => s.value === status)?.label.toLowerCase() ?? status} runs on this branch`} hint={status === "all" ? undefined : <Button size="sm" onClick={() => setStatus("all")}>Show any status</Button>} />
         ) : (
           <ul className="divide-y divide-line">
-            <AnimatePresence>
+            <AnimatePresence initial={false}>
               {data.map((r) => (
                 <Row key={r.id} fresh={fresh.has(String(r.id))} still={data.length > 100}>
                   {/* Phones: time and duration join the meta line; from sm they get their own columns. */}
-                  <button onClick={() => setOpen(r)} className="grid w-full grid-cols-[20px_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 text-left transition-colors duration-150 hover:bg-panel-2 focus-visible:outline-offset-[-2px] active:bg-panel-3/70 sm:grid-cols-[20px_minmax(0,1fr)_140px_120px_90px]">
+                  <button onClick={() => setOpen(String(r.id), { push: !open })} className="grid w-full grid-cols-[20px_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 text-left transition-colors duration-150 hover:bg-panel-2 focus-visible:outline-offset-[-2px] active:bg-panel-3/70 sm:grid-cols-[20px_minmax(0,1fr)_140px_120px_90px]">
                     <StatusIcon status={r.status} conclusion={r.conclusion} />
                     <div className="min-w-0">
                       <div className="truncate text-[14px] font-medium">{r.title}</div>
@@ -146,12 +162,12 @@ export default function CiPage() {
                         <span>{r.actor}</span>
                         {r.attempt > 1 && <Chip tone="accent">attempt {r.attempt}</Chip>}
                         <span className="sm:hidden">
-                          <TimeAgo at={r.createdAt} /> · <RunDuration run={r} />
+                          <TimeAgo at={r.startedAt ?? r.createdAt} /> · <RunDuration run={r} />
                         </span>
                       </div>
                     </div>
                     <span className="hidden text-xs text-fg-3 sm:block">
-                      <TimeAgo at={r.createdAt} />
+                      <TimeAgo at={r.startedAt ?? r.createdAt} />
                     </span>
                     <span className="hidden font-mono text-xs text-fg-3 tabular-nums sm:block"><RunDuration run={r} /></span>
                     <span className="text-right text-xs capitalize text-fg-2">{r.status === "completed" ? r.conclusion : r.status.replace("_", " ")}</span>
@@ -161,15 +177,20 @@ export default function CiPage() {
             </AnimatePresence>
           </ul>
         )}
-      </Swap>
+      </div>
+      {older && !disconnected && <Button size="sm" disabled={loadingOlder} onClick={() => void setSize(size + 1)}>{loadingOlder ? "Loading…" : "Load older"}</Button>}
 
-      <AnimatePresence>{open && <RunDrawer key={open.id} repo={repo} run={open} onClose={() => setOpen(null)} />}</AnimatePresence>
+      <AnimatePresence>{repo && /^\d+$/.test(open) && <RunDrawer key={open} repo={repo} id={Number(open)} listed={data?.find((r) => String(r.id) === open)} onClose={() => setOpen("")} />}</AnimatePresence>
     </Page>
   );
 }
 
-function RunDuration({ run }: { run: CiRun }) {
-  return run.status === "completed" ? <>{duration(Date.parse(run.updatedAt) - Date.parse(run.createdAt))}</> : <LiveDuration from={run.createdAt} />;
+// How long this attempt took: a re-run keeps the run's first created time, so that is never the start. The jobs' own end
+// is used when they are known, because GitHub also touches updated_at after a run has finished.
+function RunDuration({ run, jobs }: { run: CiRun; jobs?: CiJob[] }) {
+  const from = run.startedAt ?? run.createdAt;
+  if (run.status !== "completed") return <LiveDuration from={from} />;
+  return <>{duration(runEnd(run, jobs) - Date.parse(from))}</>;
 }
 
 function LiveDuration({ from }: { from: string }) {
@@ -177,13 +198,31 @@ function LiveDuration({ from }: { from: string }) {
   return <>{n ? duration(n - Date.parse(from)) : "—"}</>;
 }
 
-function RunDrawer({ repo, run, onClose }: { repo: string; run: CiRun; onClose(): void }) {
-  const url = `/api/ci/runs/${run.id}?repo=${encodeURIComponent(repo)}`;
-  const { data } = useSWR<RunDetail>(url, {
-    refreshInterval: (d) => (d?.run.status === "completed" ? 0 : 4_000),
-  });
+// Opens over the list; `listed` is the row it was opened from, shown until the details arrive. A link can name a run that
+// isn't in the list.
+function RunDrawer({ repo, id, listed, onClose }: { repo: string; id: number; listed?: CiRun; onClose(): void }) {
+  const url = `/api/ci/runs/${id}?repo=${encodeURIComponent(repo)}`;
+  const { data, error, mutate } = useSWR<RunDetail>(url, { refreshInterval: (d) => (d?.run.status === "completed" ? 0 : 4_000) });
+  const run = data?.run ?? listed;
+  const failed = error && !data ? (error as Error).message : undefined;
+  if (run) return <RunView repo={repo} r={run} data={data} failed={failed} retry={() => void mutate()} onClose={onClose} />;
+  return (
+    <Sheet onClose={onClose} aria-label="CI run" className={DRAWER}>
+      <header className="flex justify-end px-4 pt-[max(1rem,env(safe-area-inset-top))] sm:px-6"><IconButton label="Close (Esc)" onClick={onClose}><X className="size-4" /></IconButton></header>
+      <div className="p-4 sm:p-6">{failed ? <LoadFailed message={failed} retry={() => void mutate()} /> : <Skeleton className="h-40" />}</div>
+    </Sheet>
+  );
+}
+
+// Full screen on phones; a wide sheet from sm.
+const DRAWER = "flex h-full w-full flex-col overflow-hidden border-line bg-panel shadow-float sm:w-[min(1100px,96vw)] sm:rounded-l-2xl sm:border-l";
+
+function LoadFailed({ message, retry }: { message: string; retry(): void }) {
+  return <Empty title="Couldn't load this run's details" hint={<span className="grid justify-items-center gap-3">{message}<Button size="sm" onClick={retry}>Try again</Button></span>} />;
+}
+
+function RunView({ repo, r, data, failed, retry, onClose }: { repo: string; r: CiRun; data?: RunDetail; failed?: string; retry(): void; onClose(): void }) {
   const [picked, setJob] = useState<number | null>(null);
-  const r = data?.run ?? run;
   const jobs = data?.jobs;
   const now = useNow();
   // Default to the failed job, else the running one, else the first — until the user picks.
@@ -193,13 +232,15 @@ function RunDrawer({ repo, run, onClose }: { repo: string; run: CiRun; onClose()
   const { mutate } = useSWRConfig();
   const envs = useEnvList().data;
   // Where a re-run deploys comes from the server (R03): the workflow file's binding, else the branch of a protected
-  // environment ("unknown scope"), never the workflow's name. An older server without it: the strictest reading.
-  const fallback = envs?.find((e) => e.protected && e.branch === r.branch);
+  // environment ("unknown scope"), never the workflow's name. Until it is known nothing can be re-run, and nothing is
+  // said about it; when the server couldn't tell either, a re-run is treated as a deploy to a protected environment.
   const deploy: DeployView | undefined = data?.deploy;
-  const prot = deploy ? deploy.protected : !!fallback;
+  const fallback = !deploy && data?.deployError ? (envs?.find((e) => e.protected && e.branch === r.branch) ?? envs?.find((e) => e.protected)) : undefined;
+  const prot = deploy ? deploy.protected : true;
+  const unknown = deploy || data?.deployError ? undefined : failed ? "Where this run deploys isn't known: its details couldn't be loaded" : "Checking where this run deploys";
   const me = useMe().data;
-  const denied = me && !me.perms.includes(prot ? "ci:rerun:protected" : "ci:rerun") ? `needs ${deploy?.needs ?? roleFor("ci:rerun", prot)} role` : undefined;
-  const busy = r.status !== "completed" ? "the run is still going" : undefined;
+  const denied = !unknown && me && !me.perms.includes(prot ? "ci:rerun:protected" : "ci:rerun") ? `needs ${deploy?.needs ?? roleFor("ci:rerun", prot)} role` : undefined;
+  const busy = r.status !== "completed" ? "the run is still going" : unknown;
 
   useEffect(() => {
     const k = (e: KeyboardEvent) => e.key === "Escape" && !document.querySelector("[role=dialog][aria-modal]") && onClose();
@@ -210,7 +251,7 @@ function RunDrawer({ repo, run, onClose }: { repo: string; run: CiRun; onClose()
   const rerun = (mode: "tests" | "redeploy") => {
     const target = deploy?.env ?? fallback?.id;
     const label = deploy?.envLabel ?? fallback?.label ?? target;
-    const where = deploy ? scopeText(deploy) : fallback ? `may deploy to ${fallback.label} (its branch)` : "doesn't deploy";
+    const where = deploy ? scopeText(deploy) : "may deploy: where couldn't be worked out";
     ask({
       env: target ?? r.branch,
       protectedEnv: prot,
@@ -228,7 +269,7 @@ function RunDrawer({ repo, run, onClose }: { repo: string; run: CiRun; onClose()
       warnings: deploy?.scope === "protected-branch-unknown" ? [`Nothing binds ${r.workflow} to an environment, but it ran on ${label}'s branch: it is treated as a deploy there.`] : undefined,
       danger: prot && mode === "redeploy",
       expected: deploy ? deploy.confirm : (fallback?.id ?? "yes"),
-      needReason: deploy ? deploy.needsReason : prot,
+      needReason: deploy ? deploy.needsReason : true,
       confirmLabel: mode === "tests" ? "Re-run failed" : deploy?.scope === "none" ? "Re-run" : "Redeploy",
       run: async (input) => {
         await postJson(`/api/ci/runs/${r.id}/rerun?repo=${encodeURIComponent(repo)}`, { mode, confirm: input.confirm, reason: input.reason });
@@ -238,16 +279,17 @@ function RunDrawer({ repo, run, onClose }: { repo: string; run: CiRun; onClose()
     });
   };
 
+  // A step without an end is still going, unless the run is over (a skipped one).
+  const going = r.status !== "completed";
   const span = useMemo(() => {
     const all = (jobs ?? []).flatMap((j) => j.steps).filter((s) => s.startedAt);
     const t0 = Math.min(...all.map((s) => Date.parse(s.startedAt!)));
-    const t1 = Math.max(...all.map((s) => (s.completedAt ? Date.parse(s.completedAt) : now)));
+    const t1 = Math.max(...all.map((s) => (s.completedAt ? Date.parse(s.completedAt) : going ? now : Date.parse(s.startedAt!))));
     return { t0, len: Math.max(1, t1 - t0) };
-  }, [jobs, now]);
+  }, [jobs, now, going]);
 
   return (
-    // Full screen on phones; a wide sheet from sm.
-    <Sheet onClose={onClose} aria-label={`CI run ${r.title}`} className="flex h-full w-full flex-col overflow-hidden border-line bg-panel shadow-float sm:w-[min(1100px,96vw)] sm:rounded-l-2xl sm:border-l">
+    <Sheet onClose={onClose} aria-label={`CI run ${r.title}`} className={DRAWER}>
       <header className="flex flex-wrap items-start gap-x-3 gap-y-3 border-b border-line px-4 pb-4 pt-[max(1rem,env(safe-area-inset-top))] sm:px-6">
         <StatusIcon status={r.status} conclusion={r.conclusion} className="mt-1 !size-5" />
         <div className="min-w-0 flex-1">
@@ -257,7 +299,8 @@ function RunDrawer({ repo, run, onClose }: { repo: string; run: CiRun; onClose()
             <span className="font-mono">{shortSha(r.sha)}</span>
             <span>{r.branch}</span>
             <span>{r.actor}</span>
-            <TimeAgo at={r.createdAt} />
+            {r.attempt > 1 && <Chip tone="accent">attempt {r.attempt}</Chip>}
+            <span><TimeAgo at={r.startedAt ?? r.createdAt} /> · <RunDuration run={r} jobs={jobs} /></span>
             <a href={r.url} target="_blank" rel="noreferrer" className={cx("inline-flex items-center gap-1 hover:text-fg", TAP)}>
               GitHub <ExternalLink className="size-3" />
             </a>
@@ -293,7 +336,7 @@ function RunDrawer({ repo, run, onClose }: { repo: string; run: CiRun; onClose()
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:p-6">
         <div className="grid gap-4 lg:grid-cols-[1fr_300px]">
           <div className="space-y-3">
-            {!jobs && <Skeleton className="h-32" />}
+            {!jobs && (failed ? <LoadFailed message={failed} retry={retry} /> : <Skeleton className="h-32" />)}
             {jobs?.map((j) => (
               <div key={j.id} className={cx("rounded-xl border p-3 transition-colors duration-200", job === j.id ? "border-accent/50 bg-accent-soft/40" : "border-line hover:border-line-strong")}>
                 <button className="flex w-full items-center gap-2 text-left pointer-coarse:min-h-9" onClick={() => setJob(j.id)} aria-pressed={job === j.id}>
@@ -304,7 +347,7 @@ function RunDrawer({ repo, run, onClose }: { repo: string; run: CiRun; onClose()
                 <div className="mt-2.5 space-y-1">
                   {j.steps.map((s) => {
                     const st = s.startedAt ? Date.parse(s.startedAt) : null;
-                    const en = s.completedAt ? Date.parse(s.completedAt) : st ? now : null;
+                    const en = s.completedAt ? Date.parse(s.completedAt) : going && st ? now : st;
                     const left = st ? ((st - span.t0) / span.len) * 100 : 0;
                     const width = st && en ? Math.max(0.6, ((en - st) / span.len) * 100) : 0;
                     const color = s.conclusion === "failure" ? "bg-down" : s.conclusion === "skipped" ? "bg-line-strong" : s.status === "in_progress" ? "bg-deploying" : s.status === "completed" ? "bg-up/70" : "bg-transparent";
@@ -322,25 +365,30 @@ function RunDrawer({ repo, run, onClose }: { repo: string; run: CiRun; onClose()
               </div>
             ))}
           </div>
-          <Tests data={data} status={r.status} />
+          <Tests data={data} status={r.status} failed={!!failed} />
         </div>
-        <div className="flex h-[60dvh] flex-col overflow-hidden rounded-xl border border-line sm:h-[440px]">
-          <div className="truncate border-b border-line px-3 py-2 text-xs text-fg-3">Job log {job ? `· ${jobs?.find((j) => j.id === job)?.name ?? ""}` : ""} (last 2,000 lines)</div>
-          {job ? <JobLog repo={repo} jobId={job} live={r.status !== "completed"} /> : <Empty title="Select a job" />}
-        </div>
+        {jobs && (
+          <div className="flex h-[60dvh] flex-col overflow-hidden rounded-xl border border-line sm:h-[440px]">
+            <div className="truncate border-b border-line px-3 py-2 text-xs text-fg-3">Job log {job ? `· ${jobs?.find((j) => j.id === job)?.name ?? ""}` : ""} (last 2,000 lines)</div>
+            {job ? <JobLog repo={repo} jobId={job} live={r.status !== "completed"} /> : <Empty title="Select a job" />}
+          </div>
+        )}
       </div>
     </Sheet>
   );
 }
 
-function Tests({ data, status }: { data?: { tests: TestReport | null; testsError?: string }; status: string }) {
+// "No report" is a statement about the run: made only once its details are here.
+function Tests({ data, status, failed }: { data?: { tests: TestReport | null; testsError?: string }; status: string; failed: boolean }) {
   const t = data?.tests;
   return (
     <div className="rounded-xl border border-line p-4">
       <SectionTitle className="mb-3">Tests</SectionTitle>
       {status !== "completed" ? (
         <div className="flex items-center gap-2 text-xs text-fg-3"><Loader2 className="size-3.5 animate-spin" /> results after the run completes</div>
-      ) : data?.testsError ? (
+      ) : !data ? (
+        failed ? <div className="text-xs text-fg-3">Not known: the run&apos;s details couldn&apos;t be loaded.</div> : <Skeleton className="h-16" />
+      ) : data.testsError ? (
         <div className="text-xs text-down">{data.testsError}</div>
       ) : !t ? (
         <div className="text-xs text-fg-3">No JUnit report on this run. Upload a <code className="font-mono">junit-*</code> artifact to see per-test results.</div>

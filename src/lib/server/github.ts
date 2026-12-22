@@ -85,7 +85,7 @@ async function gh<T>(path: string, init: RequestInit = {}, slim?: (raw: unknown)
 
 interface GhRun {
   id: number; name: string; head_branch: string; head_sha: string; display_title: string; actor?: { login: string };
-  event: string; status: string; conclusion: string | null; run_attempt: number; created_at: string; updated_at: string; html_url: string;
+  event: string; status: string; conclusion: string | null; run_attempt: number; created_at: string; run_started_at?: string; updated_at: string; html_url: string;
   path?: string; workflow_id?: number;
 }
 
@@ -93,6 +93,7 @@ interface GhRun {
 export const toRun = (repo: string, r: GhRun): CiRun => ({
   id: r.id, repo, workflow: r.name, branch: r.head_branch, sha: r.head_sha, title: r.display_title, actor: r.actor?.login ?? "",
   event: r.event, status: r.status, conclusion: r.conclusion, attempt: r.run_attempt, createdAt: r.created_at, updatedAt: r.updated_at, url: r.html_url,
+  ...(r.run_started_at ? { startedAt: r.run_started_at } : {}),
   ...(r.path ? { workflowPath: r.path } : {}), ...(typeof r.workflow_id === "number" ? { workflowId: r.workflow_id } : {}),
 });
 
@@ -155,9 +156,13 @@ function github(): Ci {
   return {
     kind: "github",
 
-    async runs(repo, branch, limit) {
+    async runs(repo, branch, limit, { status, from, to } = {}) {
       const q = new URLSearchParams({ per_page: String(limit) });
       if (branch) q.set("branch", branch);
+      if (status) q.set("status", status);
+      const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, "Z"); // GitHub's run times are whole seconds
+      if (from !== undefined && to !== undefined) q.set("created", `${iso(from)}..${iso(to)}`);
+      else if (from !== undefined || to !== undefined) q.set("created", from !== undefined ? `>=${iso(from)}` : `<=${iso(to!)}`);
       const r = await gh<{ workflow_runs: GhRun[] }>(`/repos/${repo}/actions/runs?${q}`);
       return r.workflow_runs.map((x) => toRun(repo, x));
     },
