@@ -13,6 +13,7 @@ import { useState } from "react";
 import { Overview } from "@/components/overview/overview";
 import { Skeleton } from "@/components/ui";
 import { useEnvInUrl } from "@/lib/client/env";
+import { useShowsAtHome } from "@/lib/client/shown-page";
 import { homeTarget, overviewLink } from "@/lib/dashboards";
 import { Page } from "@/app/_components/page-frame";
 import { DashboardSkeleton, DashboardView } from "./dashboard-view";
@@ -34,6 +35,7 @@ export function HomeSkeleton() {
 function HomeDashboard({ id }: { id: string }) {
   const r = useApi<unknown>(`/api/dashboards/${encodeURIComponent(id)}`, 60_000);
   const { set } = usePrefs();
+  useShowsAtHome(r.error && !r.data ? undefined : "dashboard"); // when it fails, the Overview stands in
   if (r.error && !r.data) {
     const status = (r.error as { status?: number }).status;
     return (
@@ -56,6 +58,11 @@ function HomeDashboard({ id }: { id: string }) {
   return <DashboardView id={id} home />;
 }
 
+function HomeIncident() {
+  useShowsAtHome("incident");
+  return <IncidentView home />;
+}
+
 export function Home() {
   const sp = useSearchParams();
   const wantsOverview = overviewLink(sp);
@@ -66,7 +73,7 @@ export function Home() {
   if (stay) return <Overview />;
   if (!prefs) return error ? <Overview /> : <HomeSkeleton />;
   const t = homeTarget(prefs.home);
-  if (t.kind === "incident") return <IncidentView home />;
+  if (t.kind === "incident") return <HomeIncident />;
   if (t.kind === "dashboard") return <HomeDashboard id={t.id} />;
   return <Overview />;
 }

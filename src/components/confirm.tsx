@@ -2,11 +2,13 @@
 import { AnimatePresence, motion } from "motion/react";
 import { Lock, TriangleAlert } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useSWRConfig } from "swr";
 import { overviewKey, trackedJson, useEnvList } from "@/lib/client/env";
 import { expectedConfirm } from "@/lib/actions";
 import { postJson } from "@/lib/client/api";
 import { opsOf, shortSha } from "@/lib/client/format";
+import { guardLeave, samePanel } from "@/lib/client/unsaved";
 import type { ActionName, ActionResult, EnvName, EnvOverview, RevisionView } from "@/lib/types";
 import { Modal, enter, exit } from "./motion";
 import { useToast } from "./toast";
@@ -28,6 +30,7 @@ interface Ask {
   undo?: string; // how to take it back ("Start restores the remembered task count")
   verifies?: string; // what "done" means ("Verified when every task runs the new revision")
   confirmLabel: string;
+  cancelLabel?: string;
   run: (input: { confirm: string; reason?: string; migrationAck?: boolean }) => Promise<void>;
 }
 
@@ -179,7 +182,7 @@ function Dialog({ ask, close }: { ask: Ask; close: () => void }) {
 
         <div className="flex flex-col-reverse gap-2 pt-1 sm:flex-row sm:justify-end">
           <Button type="button" variant="ghost" onClick={close} disabled={busy} className="max-sm:h-11">
-            Cancel
+            {ask.cancelLabel ?? "Cancel"}
           </Button>
           {/* Nothing to type: focus starts on the action, or on Cancel (first in the DOM) when the action is destructive. */}
           <Button type="submit" variant={ask.danger ? "danger" : "primary"} disabled={!valid || busy} data-autofocus={oneClick && !ask.needReason && !ask.migrations && !ask.danger ? true : undefined} className="max-sm:h-11">
@@ -192,6 +195,72 @@ function Dialog({ ask, close }: { ask: Ask; close: () => void }) {
 }
 
 export const useConfirm = () => useContext(Ctx);
+
+// Asks before typed work is lost. Leaving it (useUnsaved) and the buttons that throw it away (useDiscard) ask the same.
+const discardAsk = (what: string, run: () => void): Ask => ({
+  env: "",
+  title: `Discard ${what}?`,
+  description: "What you typed isn't saved anywhere and can't be brought back.",
+  danger: true,
+  expected: "yes",
+  confirmLabel: "Discard",
+  cancelLabel: "Keep editing",
+  run: async () => run(),
+});
+
+// For a Cancel, or Escape in the field itself: runs `go`, asking first when `what` names something typed.
+export function useDiscard(): (what: string | undefined, go: () => void) => void {
+  const ask = useConfirm();
+  return useCallback((what, go) => (what ? ask(discardAsk(what, go)) : go()), [ask]);
+}
+
+// While `what` names unsaved work ("variable changes"), every way out of the panel holding it asks first: closing it
+// (openResource, so Escape and the scrim too), a push from code, a link, Back and Forward, and leaving the site.
+export function useUnsaved(what: string | undefined) {
+  const ask = useConfirm();
+  const router = useRouter();
+  const search = useSearchParams(); // a new address: the entry to come back to is another one
+  useEffect(() => {
+    if (!what) return;
+    const here = new URL(window.location.href);
+    let discarded = false;
+    const confirmDiscard = (go: () => void) => {
+      if (discarded) return go();
+      ask(discardAsk(what, () => {
+        discarded = true;
+        go();
+      }));
+    };
+    const onUnload = (e: BeforeUnloadEvent) => {
+      if (!discarded) e.preventDefault();
+    };
+    const onClick = (e: MouseEvent) => {
+      const a = e.target instanceof Element ? e.target.closest<HTMLAnchorElement>("a[href]") : null;
+      const elsewhere = e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (a?.target && a.target !== "_self"); // a new tab
+      if (!a || discarded || elsewhere || a.origin !== here.origin || samePanel(a, here)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      confirmDiscard(() => router.push(a.pathname + a.search + a.hash));
+    };
+    // Back has already moved when we hear of it: put the panel's entry back before the app follows (it carries Next's own
+    // state, so Next takes it as is), then go back for real once the person agrees.
+    const entry: unknown = window.history.state;
+    const onPop = (e: PopStateEvent) => {
+      if (discarded || samePanel(window.location, here)) return;
+      e.stopImmediatePropagation();
+      window.history.pushState(entry, "", here);
+      confirmDiscard(() => window.history.back());
+    };
+    const unguard = guardLeave({ ask: confirmDiscard, onPop });
+    window.addEventListener("beforeunload", onUnload);
+    window.addEventListener("click", onClick, true);
+    return () => {
+      unguard();
+      window.removeEventListener("beforeunload", onUnload);
+      window.removeEventListener("click", onClick, true);
+    };
+  }, [what, ask, router, search]);
+}
 
 const COPY: Record<ActionName, { verb: string; danger?: boolean; text: (svc: string) => string; verifies: string; undo: (o: { current?: number }) => string }> = {
   restart: {
@@ -227,8 +296,17 @@ type Mutate = ReturnType<typeof useSWRConfig>["mutate"];
 
 // "AWS accepted" is not done (REVIEW): the toast says "verifying" and follows the overview until the sampler marks
 // the change verified, or says it didn't settle. The overview it reads also refreshes the page's own copy.
-async function followVerification(o: { env: EnvName; service: string; operationId: string; verb: string; display: string; toast: Toaster; mutate: Mutate }) {
-  const id = o.toast.push({ tone: "busy", title: `${o.verb}: AWS accepted — verifying`, body: `${o.display} · ${o.env}. Done when the service is steady on the new state.` });
+// `verb` names the change in every title ("Restart", "Variable change"); `note` is said once, while it is verified.
+export interface Followed {
+  env: EnvName;
+  service: string;
+  operationId: string;
+  verb: string;
+  display: string;
+  note?: string;
+}
+async function followVerification(o: Followed & { toast: Toaster; mutate: Mutate }) {
+  const id = o.toast.push({ tone: "busy", title: `${o.verb}: AWS accepted — verifying`, body: `${o.display} · ${o.env}. Done when the service is steady on the new state.${o.note ? ` ${o.note}` : ""}` });
   const key = overviewKey(o.env)!;
   const until = Date.now() + 16 * 60_000;
   let reported = 0; // polls that carried operation notes at all: an older server never does
@@ -258,6 +336,13 @@ async function followVerification(o: { env: EnvName; service: string; operationI
     );
   }
   o.toast.update(id, { tone: "info", title: `${o.verb} still verifying`, body: `${o.display} · ${o.env}. The service panel shows the result.` }, 8000);
+}
+
+// followVerification for a change made outside the service actions (saved variables, a new task count).
+export function useFollowVerification(): (o: Followed) => void {
+  const toast = useToast();
+  const { mutate } = useSWRConfig();
+  return useCallback((o) => void followVerification({ ...o, toast, mutate }), [toast, mutate]);
 }
 
 // One hook for every service action in the UI: builds the dialog, posts, reports progress, refreshes.

@@ -75,7 +75,7 @@ const columns: Column<WorkflowItem>[] = [
 ];
 
 function WorkflowList() {
-  const { data, error, isLoading } = useSWR<{ workflows: WorkflowItem[] }>(BASE, { refreshInterval: 60_000, shouldRetryOnError: false });
+  const { data, error, isLoading } = useSWR<{ workflows: WorkflowItem[] }>(BASE, { refreshInterval: 60_000 });
   const [creating, setCreating] = useState(false);
   const unavailable = error instanceof ApiError && error.status === 404;
   return (

@@ -8,23 +8,27 @@ import { actionSpecs, checkPower, expectedConfirm, type ActionContext } from "..
 import { CONSOLE_WRITES } from "../../capability-rules.ts";
 import { rerunRules, type RerunMode } from "../../ci-rules.ts";
 import { summarize, type VarChanges } from "../../envvars.ts";
-import { uptime } from "../../history.ts";
-import type { Target } from "../../logpaging.ts";
+import { LIMITS } from "../../config.ts";
+import { lineFilter, literalFilter, type LineFilter } from "../../log-range.ts";
+import { lastMinutes } from "../../metric-window.ts";
 import { autoscalingNote, outsideRange } from "../../overview-rules.ts";
+import { diffText, switchWarning } from "../../revision-diff.ts";
 import { STATE_RANK, parseImage } from "../../status.ts";
-import type { ActionName, LogPage, ResourceView, State } from "../../types.ts";
+import { rangeProblem } from "../../timerange.ts";
+import type { ActionName, LogPage, LogWindow, ResourceView, State } from "../../types.ts";
 import { recallDesired } from "../audit.ts";
 import { capability } from "../capability.ts";
 import { assertRepo, deployTarget, rerunCiRun, runs } from "../ci.ts";
 import {
-  act, auditLog, autoscalingOf, events, hostIssues, latestOverview, liveService, metrics, operationsFor, overview, powerAct, revisions, samplerStatus, worstState,
+  act, auditLog, autoscalingOf, currentIssues, events, latestOverview, liveService, operationsFor, overview, powerAct, revisions, samplerStatus, worstState,
 } from "../console.ts";
 import { catalog, envInfo, knownRepos, listEnvs, metaOf, servicesOf } from "../discovery.ts";
 import { listVars, saveVars, varsProtected } from "../envvars.ts";
 import { HttpError } from "../errors.ts";
-import { logSearch, logTail, servicesParam } from "../logs.ts";
+import { readHistory, readRange, servicesScope, type LogScope } from "../logs.ts";
 import type { MutationActor } from "../mutations.ts";
-import { releases } from "../observe.ts";
+import { releases } from "../changes.ts";
+import { resourceMetrics } from "../resource-metrics.ts";
 import { getCi } from "../sources.ts";
 import type { AnyOperation, JsonSchema, OpContext, Operation, Plan } from "./types.ts";
 
@@ -173,7 +177,7 @@ const servicesRevisions = op<{ env: string; service: string; limit?: number }>({
   name: "services.revisions",
   title: "Service revisions",
   description:
-    "Task-definition revisions of a service, newest first: revision number, image tag, git sha and commit title, which one is live, whether every essential container's image still exists (`imageCheck`: present, missing — can't start — or unknown with `imageWhy`), whether the image is referenced by a tag that has moved (`tagWarning`), the CI result for that commit and whether database migrations changed relative to the live revision (true, false, or \"unknown\" with `migrationsWhy` — unknown still needs migrationAck). Use before services.switch to pick a revision to roll back or forward to.",
+    "Task-definition revisions of a service, newest first and at most the 30 newest: revision number, image tag, git sha and commit title, which one is live, whether every essential container's image still exists (`imageCheck`: present, missing — can't start — or unknown with `imageWhy`), whether the image is referenced by a tag that has moved (`tagWarning`), the CI result for that commit and whether database migrations changed relative to the live revision (true, false, or \"unknown\" with `migrationsWhy` — unknown still needs migrationAck), and what else a switch to it would change: variable names (never values), CPU and memory (`comparedWithLive`). Use before services.switch to pick a revision to roll back or forward to.",
   risk: "read",
   perm: "view",
   input: obj({ env: ENV, service: SERVICE, limit: { type: "integer", minimum: 1, maximum: 50, default: 10, description: "How many revisions (default 10)." } }, ["env", "service"]),
@@ -185,7 +189,7 @@ const servicesRevisions = op<{ env: string; service: string; limit?: number }>({
       .map((r) => compact({
         revision: r.revision, live: r.live || undefined, tag: r.tag, sha: sha7(r.sha), title: r.commit?.title, author: r.commit?.author, registeredAt: iso(r.registeredAt),
         imagePresent: r.imagePresent, imageCheck: r.imageCheck, imageWhy: r.imageCheckWhy ? cut(r.imageCheckWhy, 300) : undefined, tagWarning: r.mutableTag ? r.mutableTagWhy : undefined,
-        ci: r.ci, migrations: r.migrations, migrationsWhy: r.migrationsWhy,
+        ci: r.ci, migrations: r.migrations, migrationsWhy: r.migrationsWhy, comparedWithLive: r.diff && diffText(r.diff),
       })),
 });
 
@@ -210,6 +214,8 @@ async function servicePlan(action: ActionName, i: ActionInput): Promise<Plan> {
       if (!target.imagePresent) warnings.push(`that revision's image is no longer in ECR — it cannot start${target.imageCheckWhy ? ` (${target.imageCheckWhy})` : ""}`);
       else if (target.imageCheck === "unknown") warnings.push(`whether its image still exists could not be verified (${target.imageCheckWhy ?? "no check available"}); the switch is allowed but may fail to start`);
       if (target.mutableTag && target.mutableTagWhy) warnings.push(target.mutableTagWhy);
+      const more = target.diff && switchWarning(target.diff);
+      if (more) warnings.push(more);
       if (target.migrations === true) warnings.push("database migrations changed between these commits; rolling back code does not undo them (migrationAck: true is required)");
       // F07/R25: "unknown" is never reported as "no migrations".
       if (target.migrations === "unknown") warnings.push(`database migrations could not be checked (${target.migrationsWhy ?? "comparison unavailable"}); migrationAck: true is required`);
@@ -357,71 +363,96 @@ const databasesPower = op<PowerInput>({
 // ---------- logs ----------
 
 const MAX_LOG_CHARS = 60_000;
+const LOG_LIMIT: JsonSchema = { type: "integer", minimum: 1, maximum: 1000, default: 200, description: "Maximum lines (default 200)." };
+const DAYS_30 = 43_200; // minutes
+const withTies = (limit: number) => limit + 50; // a reader stops before a millisecond it can't show whole; logLines() cuts to the line
 
-function logLines(page: LogPage, targets: Target[], limit: number, contains?: string) {
-  const serviceOf = (stream: string) =>
-    targets.length === 1 ? targets[0].service : (targets.find((t) => t.prefix && stream.startsWith(t.prefix)) ?? targets.find((t) => !t.shared))?.service;
-  const needle = contains?.toLowerCase();
-  let lines = page.lines
-    .map(([ts, i, msg]) => ({ at: iso(ts)!, service: serviceOf(page.streams[i] ?? ""), message: cut(msg.trimEnd(), 2_000) }))
-    .filter((l) => !needle || l.message.toLowerCase().includes(needle));
-  const matched = lines.length;
-  lines = lines.slice(-limit);
-  let size = lines.reduce((n, l) => n + l.message.length + 40, 0);
-  while (size > MAX_LOG_CHARS && lines.length > 1) size -= lines.shift()!.message.length + 40;
-  return { lines, returned: lines.length, matched, truncated: lines.length < matched || undefined };
+// The newest `limit` lines of a page, oldest first, within the size a model can take. `matched` counts every line of the
+// range that matches when CloudWatch counted them; `from` and `to` are what the lines returned cover.
+function logLines(page: LogPage, limit: number) {
+  let lines = page.lines.slice(-limit).map(([ts, i, msg]) => compact({ at: iso(ts)!, service: page.sources[i].service, container: page.sources[i].container, message: cut(msg.trimEnd(), 2_000) }));
+  let size = lines.reduce((n, l) => n + l.message!.length + 40, 0), drop = 0;
+  while (size > MAX_LOG_CHARS && drop < lines.length - 1) size -= lines[drop++].message!.length + 40;
+  lines = lines.slice(drop);
+  const cutHere = lines.length < page.lines.length;
+  return compact({
+    from: iso(cutHere ? page.lines[page.lines.length - lines.length][0] : page.covered.from), to: iso(page.covered.to),
+    lines, returned: lines.length, matched: page.matched, truncated: cutHere || !!page.older || undefined,
+    quiet: page.quiet.length ? page.quiet.map((q) => compact({ service: q.service, container: q.container, lastLineAt: iso(q.lastAt) })) : undefined,
+    problems: page.problems.length ? page.problems.map((p) => `${p.service}: ${p.message}`) : undefined, note: page.note,
+    deleted: page.kept?.map((k) => `${k.service}${k.container ? `/${k.container}` : ""}: its log group keeps ${k.days} days, nothing before ${iso(k.from)}`),
+  });
 }
+
+// A range's lines. The caller of an operation can't ask again for a query that isn't done, so this waits for its end.
+async function rangeLines(scope: LogScope, o: { window: LogWindow; filter?: LineFilter; limit: number }): Promise<LogPage> {
+  const page = await readRange(scope, { ...o, waitMs: LIMITS.logQueryMs + 1_000 });
+  if (page.pending) throw new HttpError(504, page.pending.queued ? "other log searches are still running; try again in a minute" : "CloudWatch is still searching; choose a shorter range or fewer services");
+  return page;
+}
+const scopeFor = (env: string, services?: string[]) => servicesScope(env, services?.length ? services.join(",") : "all");
 
 const logsRecent = op<{ env: string; services?: string[]; limit?: number; contains?: string }>({
   name: "logs.recent",
   title: "Recent log lines",
   description:
-    "The latest log lines of one or more services (from CloudWatch Logs, the current task and the one before it), oldest first, each with its time and service. Optionally keep only lines containing some text. For a specific time range or a CloudWatch filter pattern, use logs.search. Output is capped (≈60 KB); `truncated` says when lines were left out.",
+    "The newest log lines of one or more services, every task and container included, oldest first, each with its time and service. All services cover the same time; `quiet` names those that wrote nothing in it, with the time of their last line. With `contains`, the newest lines of the last 24 hours that contain the text. For a time range, a level or a field, use logs.search. Output is capped (≈60 KB); `truncated` says that older lines were left out.",
   risk: "read",
   perm: "view",
   input: obj(
-    {
-      env: ENV,
-      services: SERVICES,
-      limit: { type: "integer", minimum: 1, maximum: 1000, default: 200, description: "Maximum lines (default 200)." },
-      contains: { type: "string", maxLength: 200, description: "Keep only lines containing this text (case-insensitive)." },
-    },
+    { env: ENV, services: SERVICES, limit: LOG_LIMIT, contains: { type: "string", maxLength: 200, description: "Only lines containing this text (case-insensitive), from the last 24 hours." } },
     ["env"],
   ),
   env: byEnv,
-  run: async ({ env, services, limit, contains }) => {
-    const targets = await servicesParam(env, services?.length ? services.join(",") : "all");
-    const n = limit ?? 200;
-    const page = await logTail(targets, null, contains ? 2_000 : Math.max(n, 100));
-    return { env, services: targets.map((t) => t.service), ...logLines(page, targets, n, contains) };
+  run: async ({ env, services, limit = 200, contains }) => {
+    const scope = await scopeFor(env, services);
+    const to = Date.now();
+    const page = contains?.trim()
+      ? await rangeLines(scope, { window: { from: to - 86_400_000, to }, filter: literalFilter(contains), limit: withTies(limit) })
+      : await readHistory(scope, { limit: withTies(limit) });
+    return { env, services: [...new Set(scope.targets.map((t) => t.service))], ...logLines(page, limit) };
   },
 });
 
-const logsSearch = op<{ env: string; services?: string[]; query: string; mode?: "text" | "pattern"; minutes?: number; limit?: number }>({
+const MOMENT: JsonSchema = { type: "string", maxLength: 40, description: "ISO 8601 time, e.g. 2026-01-31T14:00:00Z." };
+
+const logsSearch = op<{ env: string; services?: string[]; query: string; mode?: "query" | "text" | "pattern"; level?: string; minutes?: number; from?: string; to?: string; limit?: number }>({
   name: "logs.search",
   title: "Search logs",
   description:
-    "Searches the logs of one or more services over the last N minutes (up to 24 hours). mode \"text\" (default) matches the query literally; mode \"pattern\" passes a CloudWatch filter pattern as-is (e.g. `?ERROR ?WARN`, `{ $.level >= 50 }`). Returns matching lines oldest first with time and service; `truncated` means more matched than were returned — narrow the range or the query.",
+    "Searches the logs of one or more services over the last N minutes or between two times, up to 30 days, and returns the newest matches, oldest first, with `matched`, the number of lines that match in the whole range. `query` is the console's filter language: words and \"phrases\" are ANDed; OR, -not and ( ) combine; `level:>=error`, `status:>=500`, `duration:>1.5s`, `path:/orders/:n`, any `field:value`; /regex/i. mode \"text\" takes the query literally; mode \"pattern\" passes a CloudWatch filter pattern as-is (then nothing is counted). `truncated` means more matched than were returned; `from` and `to` are what the returned lines cover; `deleted` names the services whose log group no longer keeps the beginning of the range.",
   risk: "read",
   perm: "view",
   input: obj(
     {
       env: ENV,
       services: SERVICES,
-      query: { type: "string", minLength: 1, maxLength: 1024, description: "Text to find, or a CloudWatch filter pattern when mode is \"pattern\". One line." },
-      mode: { type: "string", enum: ["text", "pattern"], default: "text", description: "text (literal match) or pattern (CloudWatch filter pattern)." },
-      minutes: { type: "integer", minimum: 1, maximum: 1440, default: 60, description: "How far back to search (default 60)." },
-      limit: { type: "integer", minimum: 1, maximum: 1000, default: 200, description: "Maximum lines (default 200)." },
+      query: { type: "string", minLength: 1, maxLength: 1024, description: "A filter, e.g. `level:error checkout -healthz`. One line." },
+      mode: { type: "string", enum: ["query", "text", "pattern"], default: "query", description: "query (filter language), text (literal, any case) or pattern (CloudWatch filter pattern)." },
+      level: { type: "string", enum: ["debug", "info", "warn", "error", "fatal"], description: "Only lines of this level and worse." },
+      minutes: { type: "integer", minimum: 1, maximum: DAYS_30, default: 60, description: "How far back to search (default 60, at most 43200 = 30 days). Ignored with `from`." },
+      from: MOMENT,
+      to: { ...MOMENT, description: "End of the range (default now)." },
+      limit: LOG_LIMIT,
     },
     ["env", "query"],
   ),
   env: byEnv,
-  run: async ({ env, services, query, mode, minutes, limit }) => {
-    const targets = await servicesParam(env, services?.length ? services.join(",") : "all");
-    const end = Date.now();
-    const page = await logSearch(targets, query, mode ?? "text", end - (minutes ?? 60) * 60_000, end, null);
-    const out = logLines(page, targets, limit ?? 200);
-    return { env, services: targets.map((t) => t.service), from: iso(end - (minutes ?? 60) * 60_000), to: iso(end), ...out, truncated: out.truncated || (page.cursor ? true : undefined) };
+  run: async ({ env, services, query, mode = "query", level, minutes = 60, from, to, limit = 200 }) => {
+    const end = to ? Date.parse(to) : Date.now();
+    const window = { from: from ? Date.parse(from) : end - minutes * 60_000, to: end };
+    const problem = rangeProblem(window.from, window.to);
+    if (problem) throw new HttpError(400, problem);
+    if (/[\r\n]/.test(query)) throw new HttpError(400, "query must be one line");
+    const scope = await scopeFor(env, services);
+    let page: LogPage;
+    if (mode === "pattern") {
+      if (level) throw new HttpError(400, "level goes with mode query or text; put it in the pattern instead");
+      page = await readHistory(scope, { limit: withTies(limit), window, pattern: query.trim(), budgetMs: 4 * LIMITS.logPageBudgetMs });
+    } else {
+      page = await rangeLines(scope, { window, limit: withTies(limit), filter: mode === "text" ? literalFilter(query, level) : lineFilter(query, level) });
+    }
+    return { env, services: [...new Set(scope.targets.map((t) => t.service))], ...logLines(page, limit) };
   },
 });
 
@@ -431,21 +462,21 @@ const metricsGet = op<{ env: string; resource: string; minutes?: number }>({
   name: "metrics.get",
   title: "Resource metrics",
   description:
-    "CloudWatch metrics of one resource over the last N minutes, summarised per series (latest, min, max, average) with up to 30 points. Resources are keys from envs.status: \"service:<id>\" (CPU, memory %), \"box:<instance id>\" (CPU, credit balance), \"database:<id>\" (CPU, connections, free storage GB) or \"loadbalancer:alb\" (requests/s, latency p50/p90/p99 ms, 5xx, connections).",
+    "CloudWatch metrics of one resource over the last N minutes, summarised per series (latest, min, max, average) with up to 30 points. Resources are keys from envs.status: \"service:<id>\" (CPU, memory %, and behind a load balancer requests/s, latency ms, 4xx, 5xx), \"box:<instance id>\" (CPU, credits, network), \"database:<id>\" (CPU, connections, latency, IOPS, memory, storage), \"cache:<id>\" (CPU, memory, connections, evictions) or \"loadbalancer:alb\" (requests/s, latency, 5xx by code, 4xx, connections). max is the highest sample, not the highest average.",
   risk: "read",
   perm: "view",
   input: obj(
     {
       env: ENV,
-      resource: { type: "string", pattern: "^(service|box|database|loadbalancer):[A-Za-z0-9._/-]{1,255}$", description: "Resource key, e.g. \"service:api\" or \"loadbalancer:alb\"." },
-      minutes: { type: "integer", minimum: 15, maximum: 1440, default: 60, description: "Window in minutes (15–1440, default 60)." },
+      resource: { type: "string", pattern: "^(service|box|database|cache|loadbalancer):[A-Za-z0-9._/-]{1,255}$", description: "Resource key, e.g. \"service:api\" or \"loadbalancer:alb\"." },
+      minutes: { type: "integer", minimum: 15, maximum: 43_200, default: 60, description: "Window in minutes (15–43200, which is 30 days; default 60)." },
     },
     ["env", "resource"],
   ),
   env: byEnv,
   run: async ({ env, resource, minutes }) => {
     const m = minutes ?? 60;
-    const series = await metrics(env, resource, m);
+    const series = await resourceMetrics(env, resource, lastMinutes(m));
     return {
       env, resource, minutes: m,
       series: series.map((s) => {
@@ -458,7 +489,7 @@ const metricsGet = op<{ env: string; resource: string; minutes?: number }>({
           points.push([iso(chunk[0][0])!, round(chunk.reduce((a, p) => a + p[1], 0) / chunk.length)]);
         }
         return vals.length
-          ? { id: s.id, label: s.label, unit: s.unit, latest: round(vals[vals.length - 1]), min: round(Math.min(...vals)), max: round(Math.max(...vals)), avg: round(vals.reduce((a, b) => a + b, 0) / vals.length), points }
+          ? { id: s.id, label: s.label, unit: s.unit, latest: round(vals[vals.length - 1]), min: round(Math.min(...vals)), max: round(Math.max(...(s.peak ?? s.points).map((p) => p[1]))), avg: round(vals.reduce((a, b) => a + b, 0) / vals.length), points }
           : { id: s.id, label: s.label, unit: s.unit, points: [], note: "no data in this window" };
       }),
     };
@@ -661,40 +692,33 @@ const auditRecent = op<{ limit?: number; env?: string; action?: string }>({
   },
 });
 
-const PROBLEM = new Set<State>(["DOWN", "DEGRADED", "UNKNOWN"]);
 const issuesList = op<Record<string, never>>({
   name: "issues.list",
   title: "Current issues",
-  description: "Everything that is down, degraded or unreadable, across every environment, worst first: environment, resource key, name, state, reasons and since when. An environment the background sampler hasn't read recently is one UNKNOWN entry (\"not sampled since …\"); EC2 hosts launched for a cluster that never joined it are listed too. An empty list means all clear.",
+  description: "Everything that needs attention, across every environment, worst first: resources that are down, degraded or unreadable, resources a CloudWatch alarm is firing for, whose requests fail or whose last rollout failed (`source`: alarm, requests or rollout; the resource itself may be up), and EC2 hosts that never joined their cluster: environment, resource key, name, state, reasons and since when (`atLeastSince`: it was already so when the console first looked). UNKNOWN means the console couldn't read it, not that it is broken. An empty list means all clear.",
   risk: "read",
   perm: "view",
   input: obj({}),
-  run: async () => {
-    const envs = await listEnvs();
-    const all = await Promise.all(
-      envs.map(async (e) => {
-        // A stale sample is never reported as current: read the environment now instead (light: describes only).
-        const s = samplerStatus(e.id);
-        const o = (s.stale ? undefined : latestOverview(e.id)) ?? (await overview(e.id, { light: true }).catch(() => undefined));
-        if (!o) return [{ env: e.id, key: "env", name: e.label, state: "UNKNOWN" as State, reasons: [s.reason ?? "could not read this environment"] }];
-        return [...o.services, ...o.infra].filter((r) => PROBLEM.has(r.state)).map((r) => compact({ env: e.id, protected: e.protected || undefined, key: r.key, kind: r.kind, name: r.name, state: r.state, reasons: r.reasons.slice(0, 5), since: iso(uptime(`${e.id}/${r.key}`).since) }));
+  // A look that is too old is never reported as current: those environments are read now (light: describes only).
+  run: async () =>
+    (await currentIssues({ readStale: true })).map((i) =>
+      compact({
+        env: i.env || undefined, protected: i.protected || undefined, key: i.key, kind: i.kind, name: i.name, state: i.state, source: i.source === "state" ? undefined : i.source,
+        reasons: i.reasons.slice(0, 5), since: iso(i.since), atLeastSince: iso(i.seenSince),
       }),
-    );
-    const hosts = (await hostIssues().catch(() => [])).map((h) => ({ env: h.env, key: `box:${h.id}`, kind: "box", name: h.id, state: "DEGRADED" as State, reasons: [h.reason], since: iso(h.at) }));
-    return [...all.flat(), ...hosts].sort((a, b) => byState(a as { state: State }, b as { state: State }));
-  },
+    ),
 });
 
 const releasesCompare = op<{ service?: string }>({
   name: "releases.compare",
   title: "Compare releases across environments",
   description:
-    "For each service with a repository: which commit and revision every environment runs (in promotion order, e.g. staging before production), and for each next environment how many commits it is behind, their titles (up to 10) and whether database migrations are among them. Use to answer \"what would go out if we promoted staging?\".",
+    "For each service: which commit and revision every environment runs (in promotion order, e.g. staging before production). For a service with a repository, also for each next environment how many commits it is behind, their titles (up to 10) and whether database migrations are among them. Use to answer \"what would go out if we promoted staging?\".",
   risk: "read",
   perm: "view",
   input: obj({ service: { type: "string", maxLength: 255, description: "Only this service (ECS service name)." } }),
   run: async ({ service }) =>
-    (await releases())
+    (await releases()).items
       .filter((r) => !service || r.service === service)
       .map((r) => compact({
         service: r.service, name: r.name, repo: r.repo, note: r.note,

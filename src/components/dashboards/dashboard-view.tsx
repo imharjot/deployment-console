@@ -5,18 +5,20 @@
 // save over it deliberately. Also: duplicate, delete, and "Set as my home page".
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Copy, House, LayoutDashboard, Lock, Pencil, Plus, Trash2, TriangleAlert, Users } from "lucide-react";
+import { Clock, Copy, House, LayoutDashboard, Lock, Pencil, Plus, Trash2, TriangleAlert, Users, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSWRConfig } from "swr";
 import { useConfirm } from "@/components/confirm";
+import { TimeRangePicker } from "@/components/time-range";
 import { useToast } from "@/components/toast";
-import { Button, Chip, Empty, Segmented, Skeleton, TimeAgo, cx } from "@/components/ui";
+import { Button, Chip, Empty, IconButton, Segmented, Skeleton, TimeAgo, cx } from "@/components/ui";
 import { ROLE_INFO } from "@/components/user-menu";
 import { WORKSPACE_LIMITS, moveWidget, snapSize, type Dashboard, type Visibility, type Widget } from "@/lib/dashboards";
 import { ROLES, type Role } from "@/lib/rbac";
+import { last } from "@/lib/timerange";
 import { PAGE_TITLE, Page } from "@/app/_components/page-frame";
 import { WidgetDialog } from "./config-form";
-import { SendError, send, useApi, usePrefs, useRefresh } from "./data";
+import { SendError, send, useApi, useBoardRange, usePrefs, useRefresh } from "./data";
 import { DashboardGrid } from "./grid";
 import { Select } from "@/components/select";
 
@@ -71,6 +73,7 @@ export function DashboardView({ id, home, startEditing }: { id: string; home?: b
   const router = useRouter();
   const refresh = useRefresh();
   const { mutate } = useSWRConfig();
+  const [range, setRange, rangeProblem] = useBoardRange();
   const dirty = !!draft && !!d && !same(draft, d);
 
   // Opened in edit mode (a new blank dashboard), once it has loaded.
@@ -232,6 +235,18 @@ export function DashboardView({ id, home, startEditing }: { id: string; home?: b
             </>
           ) : (
             <>
+              {range ? (
+                <span className="flex min-w-0 items-center gap-0.5">
+                  <TimeRangePicker value={range} onChange={setRange} problem={rangeProblem} />
+                  <IconButton label="Give each widget its own time range again" onClick={() => setRange(undefined)}>
+                    <X className="size-3.5" />
+                  </IconButton>
+                </span>
+              ) : (
+                <Button variant="ghost" onClick={() => setRange(last(360))} title="Show every chart, log and activity widget over the same time range">
+                  <Clock className="size-3.5" aria-hidden /> One time range
+                </Button>
+              )}
               {d.canEdit && (
                 <Button variant="secondary" onClick={() => setDraft(draftOf(d))}>
                   <Pencil className="size-3.5" aria-hidden /> Edit
@@ -299,6 +314,7 @@ export function DashboardView({ id, home, startEditing }: { id: string; home?: b
       <DashboardGrid
         widgets={widgets}
         edit={edit || undefined}
+        range={draft ? undefined : range}
         empty={
           <div className="rounded-2xl border border-dashed border-line-strong">
             <Empty

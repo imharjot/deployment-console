@@ -303,7 +303,7 @@ function AgentPendingCard({ a }: { a: ApprovalView }) {
   const toast = useToast();
   const { mutate } = useSWRConfig();
   const runId = a.run!.id;
-  const { data: run } = useSWR<RunDetail>(runKey(runId), fetchRun, { refreshInterval: 30_000, shouldRetryOnError: false });
+  const { data: run } = useSWR<RunDetail>(runKey(runId), fetchRun, { refreshInterval: 30_000 });
   const envLabel = useEnvInfo(a.env ?? "")?.label ?? a.env ?? undefined;
   const found = run?.proposals?.find((p) => p.approvalId === a.id || (!!a.run?.grantId && p.grantId === a.run.grantId));
   // Without the runs API (or before the run is read), the request itself still says what it would change.

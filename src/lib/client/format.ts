@@ -1,6 +1,7 @@
 // Formatting and small view rules for the UI. Pure (no React, no browser APIs at import time), so node --test checks
 // them (src/lib/chart-scale.test.ts) and the server could reuse them.
 import { ago as agoText, isStale, type Freshness } from "../freshness.ts";
+import { switchWarning } from "../revision-diff.ts";
 import type { EnvOverview, OperationNote, ReleaseStep, ReleaseView, ResourceView, RevisionView, State, UptimeView } from "../types.ts";
 import { getZone, type Zone } from "./clock-zone.ts";
 
@@ -23,14 +24,7 @@ export function agoChangesAt(ms: number | string | undefined, now: number): numb
   return t + (Math.floor(age / unit) + 1) * unit;
 }
 
-export function duration(ms: number) {
-  if (!Number.isFinite(ms) || ms < 0) return "—";
-  const s = Math.round(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${s % 60}s`;
-  return `${Math.floor(m / 60)}h ${m % 60}m`;
-}
+export { duration } from "../duration.ts";
 
 const inZone = (o: Intl.DateTimeFormatOptions) => {
   const f = (timeZone?: string) => new Intl.DateTimeFormat("en-GB", { ...o, hourCycle: "h23", timeZone });
@@ -55,13 +49,13 @@ export function clock(ms: number, z: Zone = getZone()) {
   return `${timeFmt[z].format(ms)}.${String(new Date(ms).getMilliseconds()).padStart(3, "0")}`;
 }
 
-// The zone's name at that moment ("IST", "GMT+1", "UTC"), so a time is never shown without one (F71).
+// The zone's name at that moment ("IST", "GMT+1", "UTC"), so a time is never shown without one.
 export function zone(ms: number = Date.now(), z: Zone = getZone()): string {
   if (z === "utc") return "UTC";
   return zoneFmt.formatToParts(new Date(ms)).find((p) => p.type === "timeZoneName")?.value ?? "";
 }
 
-// "05 Oct 14:02:11 IST": a moment in full, always with its zone (F71).
+// "05 Oct 14:02:11 IST": a moment in full, always with its zone.
 export function stamp(ms: number | string | undefined, z: Zone = getZone()) {
   if (!ms) return "—";
   const t = typeof ms === "string" ? Date.parse(ms) : ms;
@@ -72,6 +66,12 @@ export function stamp(ms: number | string | undefined, z: Zone = getZone()) {
 // stamp() without the date when it's today: for compact places such as a chart's hover time.
 export function stampShort(ms: number, z: Zone = getZone()) {
   return dayKey(ms, z) === dayKey(Date.now(), z) ? `${timeFmt[z].format(ms)} ${zone(ms, z)}`.trim() : stamp(ms, z);
+}
+
+// A bucket of a chart: "16:30 – 17:30 IST", with the day it began when that isn't today.
+export function stampSpan([from, to]: [number, number], z: Zone = getZone()) {
+  const day = dayKey(from, z) === dayKey(Date.now(), z) ? "" : `${dayText(from, Date.now(), z)} `;
+  return `${day}${minuteFmt[z].format(from)} – ${minuteFmt[z].format(to)} ${zone(from, z)}`.trim();
 }
 
 // The same moment in the viewer's zone and in UTC, for tooltips: "22 Dec 14:02:51 IST · 22 Dec 08:32:51 UTC".
@@ -103,6 +103,11 @@ export function asOf(ms: number, now = Date.now(), z: Zone = getZone()): string 
 
 // The calendar day a moment falls on in that zone, for grouping: equal keys = the same day.
 export const dayKey = (ms: number, z: Zone = getZone()) => `${yearFmt[z].format(ms)} ${dateFmt[z].format(ms)}`;
+
+// The day beside a log line's time: "22 Dec". Needed as soon as the lines aren't all from one day, or that day isn't today.
+export const lineDay = (ms: number, z: Zone = getZone()) => dateFmt[z].format(ms);
+export const needsDay = (oldest: number, newest: number, now = Date.now(), z: Zone = getZone()) =>
+  dayKey(oldest, z) !== dayKey(newest, z) || dayKey(newest, z) !== dayKey(now, z);
 
 // The heading of a day's group: "Today", "Yesterday", "Mon 21 Dec".
 export function dayLabel(ms: number, now = Date.now(), z: Zone = getZone()): string {
@@ -189,13 +194,20 @@ export function capacityText(c: ResourceView["capacity"]): string | undefined {
   return `${c.running}/${c.desired} running${c.pending > 0 ? ` · ${c.pending} pending` : ""}`;
 }
 
-// The uptime chip: "healthy 100% · last 23m". It is the console's view of the service's operational state over the
-// time it watched, not customer availability (F39).
-export function uptimeLabel(u: Pick<UptimeView, "pct" | "coveredMs">): string {
-  if (u.pct === null) return "collecting…";
-  const m = Math.round(u.coveredMs / 60_000);
-  return `healthy ${u.pct}% · last ${m < 120 ? `${m}m` : `${Math.round(m / 60)}h`}`;
+// The uptime chip: "healthy 100% of 24 min watched in the last 2 h". It is the console's view of the operational state
+// over the time it watched, not customer availability, so how much of the window that was is part of the claim.
+export function uptimeLabel(u: Pick<UptimeView, "pct" | "coveredMs" | "windowMs">): string {
+  if (u.pct === null || u.coveredMs < 60_000) return "watched for less than a minute";
+  const window = hours(u.windowMs);
+  return u.coveredMs >= u.windowMs * 0.98 ? `healthy ${u.pct}% of the last ${window}` : `healthy ${u.pct}% of ${minutes(u.coveredMs)} watched in the last ${window}`;
 }
+const hours = (ms: number) => `${Math.round(ms / 3_600_000)} h`;
+const minutes = (ms: number) => (ms < 119.5 * 60_000 ? `${Math.round(ms / 60_000)} min` : hours(ms));
+
+// What that number means, for the tooltip and screen readers, whatever the window is.
+export const uptimeExplained = (u: Pick<UptimeView, "coveredMs" | "gapMs" | "windowMs">): string =>
+  `Operational state, not customer availability: the console watched ${minutes(u.coveredMs)} of the last ${hours(u.windowMs)}, and this is the share of that time in which it was up or intentionally stopped.` +
+  `${u.gapMs && u.gapMs >= 30_000 ? ` ${minutes(u.gapMs)} nobody watched, or that couldn't be read, are left out.` : ""}`;
 
 // An ECS change's verification as the overview reports it (services[].operations). Read defensively: an older server
 // or a cached payload may lack the field or carry odd entries.
@@ -239,6 +251,8 @@ export function revisionGuard(
               ? sw.why
               : undefined;
   const warnings: string[] = [];
+  const more = v.diff && switchWarning(v.diff);
+  if (more) warnings.push(more);
   if (v.imageCheck === "unknown") warnings.push(`Couldn't confirm the image still exists${v.imageCheckWhy ? ` (${v.imageCheckWhy})` : ""}. If it's gone, the new tasks won't start and the circuit breaker rolls back.`);
   if (v.mutableTag) warnings.push(v.mutableTagWhy ?? `The image tag ${v.tag} can move: switching may not restore the image this revision originally ran.`);
   if (sw?.warning) warnings.push(sw.warning);
@@ -274,8 +288,10 @@ export function hopOf(step: Pick<ReleaseStep, "aheadBy" | "behindBy">, fromSha: 
 export const needsPromotion = (r: Pick<ReleaseView, "steps">) => r.steps.some((s) => (s.aheadBy ?? 0) > 0 || (s.behindBy ?? 0) > 0);
 
 // The page headline: "in sync" only when there is a chain to compare (2+ stages) and every step is known and equal.
-export function releasesHeadline(rs: ReleaseView[]): { tone: "ok" | "warn" | "muted"; text: string } | undefined {
+// `unread`: environments that couldn't be read, about which nothing may be claimed.
+export function releasesHeadline(rs: ReleaseView[], unread: string[] = []): { tone: "ok" | "warn" | "muted"; text: string } | undefined {
   const chains = rs.filter((r) => r.stages.length >= 2);
+  if (unread.length && !chains.some(needsPromotion)) return { tone: "muted", text: `${unread.join(", ")} couldn't be read, so this isn't the whole picture.` };
   if (!chains.length) return rs.length ? { tone: "muted", text: "Each service runs in one environment only — nothing to promote." } : undefined;
   const pending = chains.filter(needsPromotion).length;
   if (pending) return { tone: "warn", text: `${pending} service${pending === 1 ? "" : "s"} with changes waiting or out of step.` };

@@ -58,9 +58,9 @@ test("an environment that disappears while it is shown is replaced, and the page
   assert.equal(chooseEnv(on, "staging", [], never), on, "an empty list is no answer");
 });
 
-test("the map, the resources table and the notes keep ?env= for their own filter", () => {
+test("the map, the resources table, the notes and the audit log keep ?env= for their own filter", () => {
   const p = new URLSearchParams("env=production");
-  for (const path of ["/map", "/resources", "/notes"]) assert.equal(envParam(path, p), null, path);
+  for (const path of ["/map", "/resources", "/notes", "/audit"]) assert.equal(envParam(path, p), null, path);
   for (const path of ["/", "/logs", "/metrics", "/mapping"]) assert.equal(envParam(path, p), "production", path);
   assert.equal(envParam("/", new URLSearchParams("env=")), null);
 });

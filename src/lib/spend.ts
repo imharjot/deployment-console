@@ -140,14 +140,14 @@ export function sumDays(daily: Daily, from: Day, toExclusive: Day, service?: str
 // and the week after the 1st looks expensive.
 export const TAX = "Tax";
 
-export const withoutTax = (daily: Daily): Daily =>
+const withoutTax = (daily: Daily): Daily =>
   Object.fromEntries(Object.entries(daily).map(([d, all]) => [d, Object.fromEntries(Object.entries(all).filter(([service]) => service !== TAX))]));
 
 // What days cost at the current rate, for averages that are carried forward: no tax, and a one-day charge (a support plan,
 // a Marketplace fee, a domain) taken down to the most that service cost on any other day of the week before and after it.
 // A weekly job stays: a week away is another day like it. A rise stays from its second day on, and today's partial numbers
 // can already be that day.
-export function dailyUsage(daily: Daily): Daily {
+function dailyUsage(daily: Daily): Daily {
   const all = withoutTax(daily);
   return Object.fromEntries(Object.entries(all).map(([d, usage]) => {
     const near = [...daysBetween(addDays(d, -7), d), ...daysBetween(addDays(d, 1), addDays(d, 8))];

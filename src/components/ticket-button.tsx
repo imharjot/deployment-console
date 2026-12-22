@@ -48,14 +48,17 @@ export function resourceTicket(r: Pick<ResourceView, "key" | "kind" | "env" | "n
   return { title: `${r.name} is ${r.state} in ${r.env}`, body: lines.join("\n") };
 }
 
-export function logTicket(line: string, ts: number, stream: string, env?: string) {
-  const service = stream.split("/")[1] ?? stream;
-  const link = env ? `${origin()}/logs?env=${encodeURIComponent(env)}&service=${encodeURIComponent(service)}` : undefined;
-  const body = [fence(line.length > 4_000 ? `${line.slice(0, 4_000)} …(+${line.length - 4_000} chars)` : line), "", `- Time: ${new Date(ts).toISOString()}`, `- Service: ${service}`, ...(env ? [`- Environment: ${env}`] : []), `- Stream: ${stream}`, ...(link ? [`- Logs: ${link}`] : [])];
-  return { title: line.replace(/\s+/g, " ").trim().slice(0, 120) || "Log line", body: body.join("\n") };
+// `link` is the console page that opens this very line.
+export function logTicket(l: { ts: number; msg: string; stream: string; service?: string }, env: string | undefined, link: string | undefined) {
+  const text = l.msg.length > 4_000 ? `${l.msg.slice(0, 4_000)} …(+${l.msg.length - 4_000} chars)` : l.msg;
+  const body = [
+    fence(text), "", `- Time: ${new Date(l.ts).toISOString()}`, ...(l.service ? [`- Service: ${l.service}`] : []), ...(env ? [`- Environment: ${env}`] : []),
+    `- Stream: ${l.stream}`, ...(link ? [`- Logs: ${origin()}${link}`] : []),
+  ];
+  return { title: l.msg.replace(/\s+/g, " ").trim().slice(0, 120) || "Log line", body: body.join("\n") };
 }
 
-export function ciTicket(run: Pick<CiRun, "title" | "workflow" | "branch" | "sha" | "actor" | "url" | "repo">, jobs?: CiJob[], tests?: TestReport | null) {
+export function ciTicket(run: Pick<CiRun, "id" | "title" | "workflow" | "branch" | "sha" | "actor" | "url" | "repo">, jobs?: CiJob[], tests?: TestReport | null) {
   const lines = [`CI run **${run.workflow}** failed on \`${run.branch}\` at \`${run.sha.slice(0, 7)}\` (${run.repo}, by ${run.actor}).`, ""];
   const failed = (jobs ?? []).filter((j) => j.conclusion === "failure" || j.conclusion === "timed_out");
   if (failed.length) {
@@ -66,7 +69,7 @@ export function ciTicket(run: Pick<CiRun, "title" | "workflow" | "branch" | "sha
   if (tests?.failures.length) {
     lines.push(`Failed tests (${tests.failed} of ${tests.total}):`, ...tests.failures.slice(0, 20).map((f) => `- ${f.suite ? `${f.suite} › ` : ""}${f.name}`), "");
   }
-  lines.push(`- GitHub run: ${run.url}`, `- Console: ${origin()}/ci`);
+  lines.push(`- GitHub run: ${run.url}`, `- Console: ${origin()}/ci?repo=${encodeURIComponent(run.repo)}&run=${run.id}`);
   return { title: `CI failed: ${run.title}`, body: lines.join("\n") };
 }
 

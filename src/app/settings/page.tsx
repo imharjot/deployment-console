@@ -4,11 +4,11 @@
 import { ChevronRight, Lock } from "lucide-react";
 import Link from "next/link";
 import useSWR from "swr";
-import { useTheme } from "@/components/shell";
 import type { IntegrationList } from "@/components/ticket-button";
 import { cx } from "@/components/ui";
 import { ROLE_INFO, displayName, useMe } from "@/components/user-menu";
 import { useCapability, useEnvList } from "@/lib/client/env";
+import { useTheme } from "@/lib/client/theme";
 import { usePerfChoice } from "@/lib/client/perf";
 import type { ConnectionView } from "@/lib/connection-rules";
 import { SETTINGS_SECTIONS, lockedFor, type SettingsSection } from "./sections";
@@ -41,6 +41,8 @@ export default function SettingsOverview() {
     "/settings/environments": envs ? { text: envs.length ? `${envs.length} environment${envs.length === 1 ? "" : "s"} · ${envs.map((e) => e.label).join(", ")}` : "No environments discovered yet", tone: envs.length ? "ok" : "warn" } : undefined,
     "/settings/permissions": cap ? (cap.readOnly ? { text: "Read-only identity: changes stay disabled", tone: "warn" } : cap.denied.length ? { text: `${cap.denied.length} action${cap.denied.length === 1 ? "" : "s"} denied or likely denied`, tone: "warn" } : { text: "Actions allowed", tone: "ok" }) : undefined,
     "/settings/users": users ? { text: `${users.length} user${users.length === 1 ? "" : "s"}`, tone: "muted" } : undefined,
+    "/automation": { text: "Approvals, runs, workflows, tokens", tone: "muted" },
+    "/assistant": { text: "Your questions and the answers", tone: "muted" },
     "/settings/integrations": integrations ? { text: enabled ? `${enabled} enabled of ${integrations.integrations.length}` : "None enabled yet", tone: enabled ? "ok" : "muted" } : undefined,
   };
 

@@ -40,7 +40,7 @@ export interface MapFilters {
 
 export const DEFAULT_FILTERS: MapFilters = { env: "all", kinds: null, q: "", idle: false, problems: false, region: "all", layers: new Set(DEFAULT_LAYERS), edgeConfidence: null };
 
-export const isProblemResource = (r: Pick<Resource, "health">) => r.health === "error" || r.health === "warning";
+const isProblemResource = (r: Pick<Resource, "health">) => r.health === "error" || r.health === "warning";
 // R14: a resource another account or region owns, named in configuration here.
 export const isRemote = (r: Pick<Resource, "source" | "facts">) => r.source === "reference" || r.facts?.remote === true;
 export const REMOTE_TEXT = "referenced — not in this account/region";

@@ -38,7 +38,6 @@ for (const [name, t] of Object.entries(THEMES)) {
       for (const bg of bgs) {
         const c = contrast(rgb(t[fg]), rgb(t[bg]));
         assert.ok(c >= 4.5, `--${fg} on --${bg}: ${c.toFixed(2)}`);
-        if (process.env.SHOW) console.log(name, fg, bg, c.toFixed(2));
       }
   };
 

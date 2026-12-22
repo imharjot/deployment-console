@@ -3,10 +3,11 @@
 // level (src/lib/client/perf.ts), the sidebar and the time zone of every time shown (src/lib/client/clock-zone.ts). Nothing here is sent to the server.
 import { Clock, Gauge, Monitor, Moon, PanelLeft, Sun, Zap } from "lucide-react";
 import { useSyncExternalStore, type ReactNode } from "react";
-import { useSidebar, useTheme, type ThemeChoice } from "@/components/shell";
+import { useSidebar } from "@/components/shell";
 import { Segmented } from "@/components/ui";
 import { setZone, useZone, type Zone } from "@/lib/client/clock-zone";
 import { zone as zoneName } from "@/lib/client/format";
+import { useTheme, type ThemeChoice } from "@/lib/client/theme";
 import { usePerfChoice, type PerfChoice } from "@/lib/client/perf";
 
 export default function InterfaceSettings() {

@@ -35,7 +35,8 @@ export interface ChipHandlers {
   connectable?(r?: Resource): boolean; // draws the drag-to-connect handle (the map's Connect to)
 }
 
-export const FULL_NAME_CHARS = 26; // what fits beside the icon and the dot at full detail (13px, 216px chip)
+export const FULL_NAME_CHARS = 20; // a longer name may be cut at full detail (14px beside the icon and the dot of a 216px chip)
+const NAME_TAIL = 10; // characters at the end of a name that are never cut
 
 export { REMOTE_TEXT, isRemote } from "./filter";
 export const isVanishing = (r: Pick<Resource, "facts">) => r.facts?.vanishing === true;
@@ -58,13 +59,16 @@ export function nodeTitle(n: LayoutNode, r?: Resource) {
   return kindPlural(n.kind, count);
 }
 
-// F41: long names lose their middle, not their end ("acme-produc…-order-events"), so both the prefix and the
-// distinguishing tail stay readable.
-export function middleTruncate(s: string, max: number): string {
-  if (s.length <= max) return s;
-  const keep = max - 1;
-  const head = Math.ceil(keep / 2), tail = Math.floor(keep / 2);
-  return `${s.slice(0, head)}…${s.slice(s.length - tail)}`;
+// Long names lose their middle, not their end ("acme-prod…der-events"), so both the prefix and the distinguishing
+// tail stay readable. The browser cuts by the room there really is: a count of characters says nothing about width.
+function FullName({ title, kind }: { title: string; kind?: string }) {
+  return (
+    <span className="flex min-w-0 flex-1 overflow-hidden whitespace-pre text-[14px] font-medium tracking-[-0.01em] text-fg">
+      <span className="min-w-0 overflow-hidden text-ellipsis">{title.slice(0, -NAME_TAIL)}</span>
+      <span className="flex-none">{title.slice(-NAME_TAIL)}</span>
+      {kind && <span className="min-w-0 overflow-hidden text-ellipsis font-normal text-fg-3"> · {kind}</span>}
+    </span>
+  );
 }
 
 // F41: a name may break only after - _ . / : (token boundaries), never inside a word.
@@ -181,10 +185,7 @@ export const NodeChip = memo(function NodeChip({ n, r, g, lod, hot, match, ctx, 
         <span className="flex min-w-0 flex-1 flex-col justify-center gap-1 px-3">
           <span className="flex min-w-0 items-center gap-2">
             {createElement(Icon, { className: "hue-text size-3.5 flex-none", strokeWidth: 1.8, "aria-hidden": true })}
-            <span className="min-w-0 flex-1 whitespace-nowrap text-[14px] font-medium tracking-[-0.01em] text-fg">
-              {middleTruncate(title, dupe ? FULL_NAME_CHARS - kindShort.length - 3 : FULL_NAME_CHARS)}
-              {dupe && <span className="font-normal text-fg-3"> · {kindShort}</span>}
-            </span>
+            <FullName title={title} kind={dupe ? kindShort : undefined} />
             {alarm && <Siren className="size-3 flex-none text-down" strokeWidth={1.8} aria-label="alarm" />}
             <HealthDot health={health} className="!size-2" />
           </span>

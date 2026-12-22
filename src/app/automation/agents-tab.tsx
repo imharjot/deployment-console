@@ -130,7 +130,7 @@ function Switches({ admin, mode }: { admin: boolean; mode: string }) {
 const toolList = (t: DefinitionItem["tools"]): string[] => (Array.isArray(t) ? t : [...(t?.read ?? []), ...(t?.propose ?? []), ...(t?.act ?? [])]);
 
 function Definitions() {
-  const { data, error, isLoading } = useSWR<{ definitions: DefinitionItem[] }>(DEFINITIONS, { refreshInterval: 60_000, shouldRetryOnError: false });
+  const { data, error, isLoading } = useSWR<{ definitions: DefinitionItem[] }>(DEFINITIONS, { refreshInterval: 60_000 });
   const [creating, setCreating] = useState<string | null>(null);
   const [history, setHistory] = useState<DefinitionItem | null>(null);
   const [editing, setEditing] = useState<DefinitionItem | null>(null);

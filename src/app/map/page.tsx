@@ -72,7 +72,7 @@ export default function CloudMapPage() {
     router.replace(`/resources${p.size ? `?${p}` : ""}`);
   }, [router]);
   return (
-    <div className="mx-auto flex h-[calc(100dvh-3.5rem)] min-h-[560px] w-full max-w-[1800px] flex-col gap-3 px-4 pb-4 pt-4 sm:gap-4 sm:px-6 sm:pt-6 max-sm:h-[calc(100dvh-3.25rem-env(safe-area-inset-top))]">
+    <div className="mx-auto flex h-[calc(100dvh-3.5rem-var(--section-bar,0px))] min-h-[560px] w-full max-w-[1800px] flex-col gap-3 px-4 pb-4 pt-4 sm:gap-4 sm:px-6 sm:pt-6 max-sm:h-[calc(100dvh-3.25rem-env(safe-area-inset-top)-var(--section-bar,0px))]">
       {table ? (
         <Skeleton className="min-h-0 flex-1 rounded-3xl" />
       ) : error && !data ? (

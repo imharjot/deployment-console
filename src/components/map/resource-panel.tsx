@@ -11,16 +11,19 @@ import { ApiError, getJson } from "@/lib/client/api";
 import { stamp } from "@/lib/client/format";
 import { vpcIdOfKey } from "@/lib/inventory/layout";
 import { categoryOf, kindLabelOf, overviewKey, serviceOf, type ActionInfo, type Edge, type EdgeKind, type EnrichState, type InventoryView, type Prop, type Resource, type ResourceDetail } from "@/lib/inventory/types";
+import { metricsHref as envMetricsHref } from "@/lib/metric-links";
 import { AskAbout, mapSubject } from "../assistant/status";
 import { MetricChart } from "../charts";
+import { useUnsaved } from "../confirm";
+import { Loaded } from "../loaded";
 import { Modal, Sheet, Swap, enter, swap, usePhone } from "../motion";
-import { Notes } from "../notes";
+import { Notes, useNoteDrafts } from "../notes";
 import { PinButton } from "../pin-button";
 import { catHue } from "../hue";
 import { Button, Chip, Empty, IconButton, Skeleton, Tabs, copy, cx } from "../ui";
 import { ActionDialog } from "./action-dialog";
 import { CONNECT_PROVIDER, connectTargets } from "./connect";
-import { detailUrl, useResourceActions, useResourceDetail } from "./data";
+import { actionsUrl, detailUrl, useResourceActions, useResourceDetail } from "./data";
 import { REMOTE_TEXT, isRemote, isVanishing } from "./chips";
 import { PASS_THROUGH } from "./filter";
 import { CONFIDENCE, EDGE_FAMILY, EDGE_VERB, FAMILY, HEALTH, HealthDot, healthStyle, iconOf, routingText } from "./kinds";
@@ -28,9 +31,9 @@ import { logLinks } from "./log-links";
 
 export const TAGS_UNREAD_TEXT = "tags not read — treated as protected"; // same words as src/lib/inventory/action-rules.ts
 
-// F16: resources whose metrics live on the Metrics page (by environment).
-const METRIC_KINDS = new Set(["rds", "loadbalancer", "elasticache"]);
-export const metricsHref = (r: Pick<Resource, "kind" | "env">) => (METRIC_KINDS.has(r.kind) && r.env ? `/metrics?env=${encodeURIComponent(r.env)}` : undefined);
+// Resources whose metrics live on the Metrics page, which the link narrows to this one.
+const METRIC_KINDS = new Set(["rds", "loadbalancer", "elasticache", "ecs-service"]);
+export const metricsHref = (r: Pick<Resource, "kind" | "env" | "key">) => (METRIC_KINDS.has(r.kind) && r.env ? envMetricsHref(r.env, overviewKey(r.key)) : undefined);
 
 const LINK = "press inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 text-xs font-medium text-fg shadow-card hover:border-line-strong hover:bg-panel-2 pointer-coarse:h-9";
 
@@ -55,6 +58,8 @@ export function MapResourcePanel({ r, view, visible, onClose, onSelect, onShowCh
   const [tab, setTab] = useState<Tab>("overview");
   const bodyReady = useDeferredValue(true, false);
   const root = useRef<HTMLDivElement>(null);
+  const noteDrafts = useNoteDrafts(); // here, not in the tab: another tab keeps what was typed
+  useUnsaved(noteDrafts.unsaved ? "the note you are writing" : undefined);
   const byKey = useMemo(() => new Map(view.resources.map((x) => [x.key, x])), [view.resources]);
   const incoming = useMemo(() => view.edges.filter((e) => e.to === r.key), [view.edges, r.key]);
   const outgoing = useMemo(() => view.edges.filter((e) => e.from === r.key), [view.edges, r.key]);
@@ -213,7 +218,7 @@ export function MapResourcePanel({ r, view, visible, onClose, onSelect, onShowCh
               {tab === "connections" && <Connections r={r} incoming={incoming} outgoing={outgoing} byKey={byKey} visible={visible} onSelect={onSelect} />}
               {tab === "details" && <Details r={r} env={env} />}
               {tab === "actions" && <Actions r={r} env={env} view={view} />}
-              {tab === "notes" && <Notes resourceKey={r.key} resourceName={r.name} env={r.env} />}
+              {tab === "notes" && <Notes resourceKey={r.key} resourceName={r.name} env={r.env} drafts={noteDrafts} />}
             </motion.div>
           )}
         </AnimatePresence>
@@ -593,10 +598,11 @@ const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 // download-link action. Object contents are never shown here.
 function Details({ r, env }: { r: Resource; env?: { label: string; protected: boolean } }) {
   const [prefix, setPrefix] = useState(""); // requested folder
-  const { data: latest, error, isLoading, isValidating } = useResourceDetail(r.key, prefix);
-  // What is on screen and which folder it belongs to: the previous folder stays until the next one has loaded.
+  const { data: latest, error, isLoading, isValidating, mutate } = useResourceDetail(r.key, prefix);
+  // What is on screen and which folder it belongs to: the previous folder stays, under its own name, until the next one
+  // has loaded (`latest` is still the previous folder's when that failed). Asking for the failed one again tries again.
   const [shown, setShown] = useState<{ data?: ResourceDetail; prefix: string }>({ prefix: "" });
-  if (latest && !isValidating && (shown.data !== latest || shown.prefix !== prefix)) setShown({ data: latest, prefix });
+  if (latest && !error && !isValidating && (shown.data !== latest || shown.prefix !== prefix)) setShown({ data: latest, prefix });
   const data = shown.data ?? latest;
   const at = data?.page?.prefix ?? shown.prefix;
   const notFound = error instanceof ApiError && error.status === 404;
@@ -623,7 +629,7 @@ function Details({ r, env }: { r: Resource; env?: { label: string; protected: bo
           )}
           {data.sections.map((s, i) =>
             isObjects(s.table) ? (
-              <ObjectBrowser key={`objects-${s.title}`} r={r} env={env} section={s} page={data.page} prefix={at} loading={isValidating} error={error ? (error as Error).message : undefined} onPrefix={setPrefix} i={i} />
+              <ObjectBrowser key={`objects-${s.title}`} r={r} env={env} section={s} page={data.page} prefix={at} loading={isValidating} error={error ? (error as Error).message : undefined} onPrefix={(to) => (to === prefix ? void mutate() : setPrefix(to))} i={i} />
             ) : (
               <Section key={`${s.title}-${i}`} title={s.title} i={i}>
                 {s.rows && s.rows.length > 0 && <Rows rows={s.rows} />}
@@ -726,58 +732,56 @@ function ObjectBrowser({ r, env, section, page, prefix, loading, error, onPrefix
           );
         })}
       </nav>
-      {error ? (
-        <p className="px-4 py-3 text-xs text-down">{error}</p>
-      ) : (
-        <div className="overflow-x-auto overscroll-x-contain">
-          <table className="w-full text-[13.5px]">
-            <thead className="eyebrow border-b border-line text-left">
-              <tr>
-                {(section.table?.columns ?? []).map((c) => (
-                  <th key={c} scope="col" className="whitespace-nowrap px-4 py-2 font-medium">{c}</th>
-                ))}
-                {download && <th scope="col" className="px-4 py-2"><span className="sr-only">Download</span></th>}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line">
-              {rows.map((row, ri) => {
-                const key = row[0] ?? "";
-                const folder = key.endsWith("/") || row[1] === "folder";
-                return (
-                  <tr key={`${key}-${ri}`} className="hover:bg-panel-2/60">
-                    <td className="px-4 py-1.5 font-mono text-[13px] [overflow-wrap:anywhere]">
-                      {folder ? (
-                        <button onClick={() => onPrefix(full(key))} className="inline-flex items-center gap-1.5 rounded text-accent hover:underline pointer-coarse:py-2">
-                          <Folder className="size-3.5 flex-none" strokeWidth={1.6} aria-hidden />
-                          {rel(key)}
-                        </button>
-                      ) : (
-                        <span className="inline-flex items-center gap-1.5 text-fg">
-                          <FileIcon className="size-3.5 flex-none text-fg-3" strokeWidth={1.6} aria-hidden />
-                          {rel(key)}
-                        </span>
+      {/* A folder that failed to load: say so, and keep the one on screen. */}
+      {error && <p className="border-b border-line px-4 py-3 text-xs text-down">Couldn&apos;t load that: {error}</p>}
+      <div className="overflow-x-auto overscroll-x-contain">
+        <table className="w-full text-[13.5px]">
+          <thead className="eyebrow border-b border-line text-left">
+            <tr>
+              {(section.table?.columns ?? []).map((c) => (
+                <th key={c} scope="col" className="whitespace-nowrap px-4 py-2 font-medium">{c}</th>
+              ))}
+              {download && <th scope="col" className="px-4 py-2"><span className="sr-only">Download</span></th>}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {rows.map((row, ri) => {
+              const key = row[0] ?? "";
+              const folder = key.endsWith("/") || row[1] === "folder";
+              return (
+                <tr key={`${key}-${ri}`} className="hover:bg-panel-2/60">
+                  <td className="px-4 py-1.5 font-mono text-[13px] [overflow-wrap:anywhere]">
+                    {folder ? (
+                      <button onClick={() => onPrefix(full(key))} className="inline-flex items-center gap-1.5 rounded text-accent hover:underline pointer-coarse:py-2">
+                        <Folder className="size-3.5 flex-none" strokeWidth={1.6} aria-hidden />
+                        {rel(key)}
+                      </button>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-fg">
+                        <FileIcon className="size-3.5 flex-none text-fg-3" strokeWidth={1.6} aria-hidden />
+                        {rel(key)}
+                      </span>
+                    )}
+                  </td>
+                  {row.slice(1).map((cell, ci) => (
+                    <td key={ci} className="whitespace-nowrap px-4 py-1.5 text-fg-2">{folder && ci === 0 ? <span className="text-fg-3">folder</span> : cell}</td>
+                  ))}
+                  {download && (
+                    <td className="px-3 py-1 text-right">
+                      {!folder && (
+                        <Button size="sm" variant="ghost" disabled={!!blocked} title={blocked ?? "Create a short-lived download link (audited)"} onClick={() => setDl(full(key))} aria-label={`Download ${rel(key)}`} className="!px-2">
+                          <Download className="size-3.5" />
+                        </Button>
                       )}
                     </td>
-                    {row.slice(1).map((cell, ci) => (
-                      <td key={ci} className="whitespace-nowrap px-4 py-1.5 text-fg-2">{folder && ci === 0 ? <span className="text-fg-3">folder</span> : cell}</td>
-                    ))}
-                    {download && (
-                      <td className="px-3 py-1 text-right">
-                        {!folder && (
-                          <Button size="sm" variant="ghost" disabled={!!blocked} title={blocked ?? "Create a short-lived download link (audited)"} onClick={() => setDl(full(key))} aria-label={`Download ${rel(key)}`} className="!px-2">
-                            <Download className="size-3.5" />
-                          </Button>
-                        )}
-                      </td>
-                    )}
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-          {!rows.length && <p className="px-4 py-3 text-xs text-fg-3">Nothing here.</p>}
-        </div>
-      )}
+                  )}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        {!rows.length && <p className="px-4 py-3 text-xs text-fg-3">Nothing here.</p>}
+      </div>
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-4 py-2.5">
         <p className="min-w-0 flex-1 text-xs leading-relaxed text-fg-3">{moreErr ?? section.note}</p>
         {next && (
@@ -792,26 +796,27 @@ function ObjectBrowser({ r, env, section, page, prefix, loading, error, onPrefix
 }
 
 function Actions({ r, env, view }: { r: Resource; env?: { label: string; protected: boolean }; view: InventoryView }) {
-  const { data, error, isLoading } = useResourceActions(r.key);
+  const swr = useResourceActions(r.key);
   const [open, setOpen] = useState<ActionInfo | null>(null);
-  const list = data?.actions ?? [];
   return (
     <>
-      <Swap id={isLoading ? "loading" : error ? "error" : list.length ? "list" : "empty"}>
-        {isLoading ? (
-          <div className="space-y-2">{Array.from({ length: 3 }, (_, i) => <Skeleton key={i} className="h-20 rounded-2xl" />)}</div>
-        ) : error ? (
-          <Empty title="Could not load actions" hint={(error as Error).message} />
-        ) : !list.length ? (
-          <Empty title={`No actions for ${kindLabelOf(r).toLowerCase()}s yet`} hint="The console only reads this kind of resource. Use the AWS console link above to change it." />
-        ) : (
+      <Loaded
+        swr={swr}
+        url={actionsUrl(r.key)}
+        source="actions"
+        title="Could not load actions"
+        loading={<div className="space-y-2">{Array.from({ length: 3 }, (_, i) => <Skeleton key={i} className="h-20 rounded-2xl" />)}</div>}
+        isEmpty={(d) => !d.actions?.length}
+        empty={<Empty title={`No actions for ${kindLabelOf(r).toLowerCase()}s yet`} hint="The console only reads this kind of resource. Use the AWS console link above to change it." />}
+      >
+        {({ actions }) => (
           <ul className="space-y-2">
             {env?.protected && (
               <li className="eyebrow flex items-center gap-1.5 px-1 pb-1 !text-down">
                 <ShieldAlert className="size-3" /> {env.label} is protected: every action asks for the name and a reason
               </li>
             )}
-            {list.map((a) => {
+            {actions.map((a) => {
               const blocked = a.blocked ?? (a.allowed === false ? `Your role can't run this here (needs the “${a.perm}” permission${env?.protected ? " in a protected environment" : ""})` : undefined);
               return (
                 <li key={`${a.provider}:${a.id}`} className="flex flex-col gap-3 rounded-2xl border border-line bg-panel p-4 sm:flex-row sm:items-start">
@@ -875,7 +880,7 @@ function Actions({ r, env, view }: { r: Resource; env?: { label: string; protect
             })}
           </ul>
         )}
-      </Swap>
+      </Loaded>
       <AnimatePresence>
         {open && (
           <ActionDialog

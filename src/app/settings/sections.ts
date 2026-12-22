@@ -1,7 +1,8 @@
 // Settings sections, grouped the way people look for them: this device and me, the cloud the console reads, the
 // team, and where notifications go. The layout draws the side navigation and each section's header from this list;
-// the overview page draws its cards from it. Pages still enforce their own role.
-import { Cloud, LayoutGrid, Palette, Plug, PlugZap, ShieldCheck, UserRound, Users, type LucideIcon } from "lucide-react";
+// the overview page draws its rows from it. Pages still enforce their own role. Automation has pages of its own, outside
+// /settings: they are listed so that everyone finds them, also those whose menu doesn't have the entry.
+import { Bot, Cloud, LayoutGrid, Palette, Plug, PlugZap, ShieldCheck, Sparkles, UserRound, Users, type LucideIcon } from "lucide-react";
 import { ROLES, type Role } from "@/lib/rbac";
 
 export interface SettingsSection {
@@ -48,6 +49,13 @@ export const SETTINGS_GROUPS: { label: string; items: SettingsSection[] }[] = [
         icon: Plug,
         description: "Alerts to chat when services go down or CI fails, and tickets from panels, log lines and CI runs. Credentials are encrypted at rest and never shown again.",
       },
+    ],
+  },
+  {
+    label: "Automation",
+    items: [
+      { href: "/automation", label: "Agents & approvals", icon: Bot, description: "What agents asked for, their runs, workflows, API tokens and operations." },
+      { href: "/assistant", label: "Questions", icon: Sparkles, description: "What you asked the assistant, and what it found." },
     ],
   },
 ];

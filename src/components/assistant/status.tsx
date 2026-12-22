@@ -57,17 +57,10 @@ export function EmergencyStopBanner({ className }: { className?: string }) {
   );
 }
 
-// The header's Ask button. With agents switched off it can't be used: a tooltip says why on larger screens, and
-// phones (no tooltips) don't show it at all.
+// The header's Ask button; not there while agents are switched off (the Assistant page says so, and who can turn them on).
 export function AskButton() {
   const { off } = useAgentsStatus();
-  if (off) {
-    return (
-      <Button size="sm" disabled title={OFF_TEXT} aria-label={`Ask the assistant (unavailable: ${OFF_TEXT})`} className="h-8 max-sm:!hidden">
-        <Sparkles className="size-3.5" strokeWidth={1.75} /> Ask
-      </Button>
-    );
-  }
+  if (off) return null;
   return (
     <>
       <IconButton label="Ask the assistant (g i)" onClick={() => openAssistant()} className="sm:hidden">

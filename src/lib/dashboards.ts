@@ -13,6 +13,8 @@ import type { Freshness } from "./freshness.ts";
 import { validate } from "./ops-schema.ts";
 import { ROLES, isRole, type Role } from "./rbac.ts";
 import type { JsonSchema } from "./server/ops/types.ts";
+import { rangeLabel, rangeToParams, type TimeRange } from "./timerange.ts";
+import type { LogWindow, MetricSeries, ObsSeries, Performance } from "./types.ts";
 
 // ---------- limits ----------
 
@@ -26,7 +28,6 @@ export const WORKSPACE_LIMITS = {
   titleChars: 60,
   payloadBytes: 64 * 1024, // name + description + widgets, as JSON
   savedPayloadBytes: 8 * 1024,
-  incidentCharts: 4, // metric charts the Incident template adds, one per unhealthy service
 } as const;
 
 const bytes = (s: string) => new TextEncoder().encode(s).length;
@@ -41,6 +42,7 @@ const unknownFields = (o: Record<string, unknown>, allowed: readonly string[], p
 export const ENV_PATTERN = "^[a-z0-9][a-z0-9-]{0,62}$"; // envOf() in src/lib/server/http.ts
 export const REGION_PATTERN = "^[a-z]{2}(-[a-z]+)+-[0-9]{1,2}$";
 const SERVICE_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$";
+const LOGS_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._-]{0,254}(/[A-Za-z0-9_-]{1,255})?$"; // "api", or "api/sidecar" for one container
 const KEY_PATTERN = "^[^\\u0000-\\u001f\\u007f]{1,512}$"; // a resource key: "service:api", an ARN, "cloudflare:zone/…"
 const METRIC_PATTERN = "^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$";
 const REPO_PATTERN = "^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$";
@@ -59,7 +61,10 @@ const env = (description = "Environment id") => str(ENV_PATTERN, description);
 
 // ---------- widgets ----------
 
-export const WIDGET_TYPES = ["env-status", "service-status", "metric-chart", "alarms", "map-neighbourhood", "pinned", "log-query", "costs", "activity", "approvals", "issues", "ci-failures", "text"] as const;
+export const WIDGET_TYPES = [
+  "env-status", "service-status", "metric-chart", "alarms", "map-neighbourhood", "pinned", "log-query", "costs", "activity", "approvals", "issues",
+  "requests", "ci-failures", "text",
+] as const;
 export type WidgetType = (typeof WIDGET_TYPES)[number];
 export const WIDTHS = [3, 4, 6, 8, 12] as const;
 export const HEIGHTS = [1, 2, 3] as const;
@@ -89,6 +94,7 @@ export interface WidgetSpec {
 }
 
 const obj = (properties: Record<string, JsonSchema>, required: string[] = []): JsonSchema => ({ type: "object", properties, required, additionalProperties: false });
+const METRIC_MINUTES = [60, 360, 1440, 10080, 43200];
 const ALL_W: Width[] = [3, 4, 6, 8, 12];
 const WIDE_W: Width[] = [4, 6, 8, 12];
 
@@ -110,7 +116,7 @@ export const WIDGETS: Record<WidgetType, WidgetSpec> = {
         env: env(),
         key: str(KEY_PATTERN, "Resource (overview key, e.g. service:api)"),
         metric: str(METRIC_PATTERN, "Metric id (cpu, mem, rps, p90…)"),
-        minutes: { type: "integer", enum: [60, 360, 1440, 10080], default: 360, description: "Window" },
+        minutes: { type: "integer", enum: METRIC_MINUTES, default: 360, description: "Window" },
       },
       ["env", "key", "metric", "minutes"],
     ),
@@ -135,9 +141,9 @@ export const WIDGETS: Record<WidgetType, WidgetSpec> = {
     schema: obj({
       savedId: str(ID_PATTERN, "Saved query"),
       env: env(),
-      services: { type: "array", items: str(SERVICE_PATTERN), maxItems: 20, description: "Services (all with logs when empty)" },
-      query: { type: "string", maxLength: 1024, pattern: ONE_LINE, description: "Text to find" },
-      minutes: { type: "integer", enum: [15, 60, 360, 1440], default: 60, description: "Window" },
+      services: { type: "array", items: str(LOGS_PATTERN), maxItems: 20, description: "Services (all with logs when empty)" },
+      query: { type: "string", maxLength: 1024, pattern: ONE_LINE, description: "Filter (as on the Logs page)" },
+      minutes: { type: "integer", enum: [15, 60, 360, 1440, 10080, 43200], default: 60, description: "Window" },
     }),
     check: (c) => {
       const saved = own(c, "savedId") !== undefined;
@@ -154,12 +160,12 @@ export const WIDGETS: Record<WidgetType, WidgetSpec> = {
     schema: obj({}), widths: [3, 4, 6], heights: [1, 2], size: { w: 4, h: 1 }, defaults: {}, needs: "operator",
   },
   activity: {
-    type: "activity", label: "Activity", description: "Deploys, rollbacks, CI, ECS events and console actions, newest first.",
+    type: "activity", label: "Activity", description: "Deploys, rollbacks, problems, CI and console actions, newest first.",
     schema: obj(
       {
         env: env("Only this environment (all when empty)"),
         kind: { type: "string", enum: ["deploys", "all"], default: "deploys", description: "Deploys and rollbacks only, or everything" },
-        hours: { type: "integer", enum: [1, 6, 24, 168], default: 24, description: "Window" },
+        hours: { type: "integer", enum: [1, 6, 24, 168, 720], default: 24, description: "Window" },
       },
       ["kind"],
     ),
@@ -171,8 +177,14 @@ export const WIDGETS: Record<WidgetType, WidgetSpec> = {
     widths: WIDE_W, heights: [1, 2, 3], size: { w: 6, h: 1 }, defaults: { status: "pending" },
   },
   issues: {
-    type: "issues", label: "Issues", description: "Everything down, degraded or unreadable right now.",
-    schema: obj({}), widths: WIDE_W, heights: [1, 2, 3], size: { w: 6, h: 2 }, defaults: {},
+    type: "issues", label: "Issues", description: "Everything down, degraded, alarming or unreadable right now.",
+    schema: obj({ show: { type: "string", enum: ["list", "blocks"], default: "list", description: "Show" } }),
+    widths: WIDE_W, heights: [1, 2, 3], size: { w: 6, h: 2 }, defaults: {},
+  },
+  requests: {
+    type: "requests", label: "Requests", description: "An environment's request rate, 5xx errors and p99 latency.",
+    schema: obj({ env: env(), minutes: { type: "integer", enum: METRIC_MINUTES, default: 360, description: "Window" } }, ["env", "minutes"]),
+    widths: [8, 12], heights: [2, 3], size: { w: 12, h: 2 }, defaults: { minutes: 360 },
   },
   "ci-failures": {
     type: "ci-failures", label: "CI failures", description: "Workflows whose latest run failed.",
@@ -479,45 +491,26 @@ export interface TemplateInfo {
   widgets: Widget[];
 }
 
-// What the Incident template needs from /api/issues to add its live charts.
-export interface IssueLike {
-  env: string;
-  key: string;
-  kind: string;
-  name?: string;
-  state: string;
-}
-
 const W = (id: string, type: WidgetType, w: Width, h: Height, config: Record<string, unknown> = {}, title?: string): Widget => ({ id, type, ...(title ? { title } : {}), config, w, h });
 
-// Unhealthy ECS services (down or degraded), worst first, at most `max` — the Incident template charts each one.
-export function unhealthyServices(issues: IssueLike[], max: number = WORKSPACE_LIMITS.incidentCharts): IssueLike[] {
-  const rank = (s: string) => (s === "DOWN" ? 0 : 1);
-  return issues
-    .filter((i) => i.kind === "service" && (i.state === "DOWN" || i.state === "DEGRADED") && isEnvId(i.env) && typeof i.key === "string" && i.key.startsWith("service:"))
-    .sort((a, b) => rank(a.state) - rank(b.state) || (a.env + a.key).localeCompare(b.env + b.key))
-    .slice(0, max);
-}
-
-// The Incident board: issues, alarms, CI failures, deploys and rollbacks in the last 6 hours, a CPU chart per
-// unhealthy service (live, from the issues passed in), approvals.
-export function incidentWidgets(issues: IssueLike[] = []): Widget[] {
-  const sick = unhealthyServices(issues);
-  // Two charts a row; an odd last one takes the whole row.
-  const charts = sick.map((i, n) => W(`metric-chart-${n + 1}`, "metric-chart", n === sick.length - 1 && sick.length % 2 ? 12 : 6, 2, { env: i.env, key: i.key, metric: "cpu", minutes: 360 }, `${i.name ?? i.key.slice(8)} · CPU (${i.env})`));
+// The Incident board: a block per open issue (firing alarms are issues), the requests of the environments it is about
+// (requestEnvs in src/lib/incident.ts), deploys and rollbacks, failing CI and approvals.
+export function incidentWidgets(envs: readonly string[] = []): Widget[] {
   return [
-    W("issues-1", "issues", 8, 2),
-    W("alarms-1", "alarms", 4, 2),
+    W("issues-1", "issues", 12, 3, { show: "blocks" }),
+    ...envs.map((env, i) => W(`requests-${i + 1}`, "requests", 12, 2, { env, minutes: 360 })),
+    W("activity-1", "activity", 12, 2, { kind: "deploys", hours: 6 }),
     W("ci-failures-1", "ci-failures", 6, 2),
-    W("activity-1", "activity", 6, 2, { kind: "deploys", hours: 6 }),
-    ...charts,
-    W("approvals-1", "approvals", 12, 1, { status: "pending" }),
+    W("approvals-1", "approvals", 6, 2, { status: "pending" }),
   ];
 }
 
-export function templateDoc(id: TemplateId, issues: IssueLike[] = []): TemplateInfo {
+export function templateDoc(id: TemplateId, envs: readonly string[] = []): TemplateInfo {
   if (id === "incident") {
-    return { id, name: "Incident", description: "Issues, firing alarms, failing CI, recent deploys and rollbacks, a chart per unhealthy service and pending approvals.", widgets: incidentWidgets(issues) };
+    return {
+      id, name: "Incident", widgets: incidentWidgets(envs),
+      description: "What is wrong and since when, with the last deployment and error lines; requests and latency; deploys; failing CI; approvals.",
+    };
   }
   return {
     id,
@@ -642,7 +635,7 @@ export interface SavedItem {
 
 // A same-origin path: "/x", never "//host" or "/\host" (a browser reads both as another site).
 const SAFE_PATH = /^\/(?![/\\])[^\s\\]*$/;
-const reService = new RegExp(SERVICE_PATTERN);
+const reLogs = new RegExp(LOGS_PATTERN);
 
 export function payloadProblems(kind: SavedKind, raw: unknown): string[] {
   if (!isObj(raw)) return ["payload: must be an object"];
@@ -663,9 +656,9 @@ export function payloadProblems(kind: SavedKind, raw: unknown): string[] {
   const query = own(raw, "query");
   const minutes = own(raw, "minutes");
   if (e !== undefined && e !== null && e !== "" && !isEnvId(e)) out.push("payload.env: an environment id"); // "" / null: none
-  if (services !== undefined && (!Array.isArray(services) || services.length > 20 || !services.every((s) => typeof s === "string" && reService.test(s)))) out.push("payload.services: up to 20 service ids");
+  if (services !== undefined && (!Array.isArray(services) || services.length > 20 || !services.every((s) => typeof s === "string" && reLogs.test(s)))) out.push('payload.services: up to 20, each as "service" or "service/container"');
   if (typeof query !== "string" || query.length > 1024 || /[\r\n]/.test(query)) out.push("payload.query: one line, at most 1024 characters");
-  if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > 10080) out.push("payload.minutes: whole minutes, 1–10080");
+  if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > 43200) out.push("payload.minutes: whole minutes, 1–43200 (30 days)");
   return out;
 }
 
@@ -736,12 +729,15 @@ export const canViewSaved = (user: Viewer, item: { ownerId: string; visibility: 
 
 // Where a saved view opens; where a saved (or inline) log query opens on /logs (it reads env, service, q, minutes).
 export const viewHref = (p: ViewPayload) => `${p.path}${p.search ?? ""}`;
-export function logsHref(q: { env?: string; services?: string[]; query: string; minutes?: number }): string {
+// `window`: the moments a widget read, so the page opens on the same lines. A query that names no service is over all of
+// them, and says so: left out, the page would choose one.
+export function logsHref(q: { env?: string; services?: string[]; query: string; minutes?: number; window?: LogWindow }): string {
   const s = new URLSearchParams();
   if (q.env) s.set("env", q.env);
-  if (q.services?.length) s.set("service", q.services.join(","));
+  if (q.env || q.services?.length) s.set("service", q.services?.length ? q.services.join(",") : "all");
   if (q.query) s.set("q", q.query);
-  if (q.minutes) s.set("minutes", String(q.minutes));
+  if (q.window) rangeToParams(s, { kind: "between", ...q.window });
+  else if (q.minutes) s.set("minutes", String(q.minutes));
   const t = s.toString();
   return `/logs${t ? `?${t}` : ""}`;
 }
@@ -832,24 +828,53 @@ export function currentFailures<R extends CiRunLike>(runs: R[], now: number = Da
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
-// Activity: deploys and rollbacks (a deploy run, a console revision switch or rollback, an ECS rollout completing
-// or rolling back). ECS counts on its own: a service deployed without GitHub connected still shows its deploys.
+// The activity widget's rows: which of them are deployments is decided where the feed is made (deployments.ts).
 export interface ActivityLike {
   at: number;
   kind: string;
-  title: string;
-  detail?: string;
 }
-export function isDeployOrRollback(i: ActivityLike): boolean {
-  if (i.kind === "deploy") return true;
-  const text = `${i.title} ${i.detail ?? ""}`;
-  if (i.kind === "action") return /\b(switch|rollback|roll back|revision|deploy)/i.test(text);
-  if (i.kind === "ecs") return /deployment completed|roll(ing|ed)? back|rollback/i.test(text);
-  return false;
+export const filterActivity = <T extends ActivityLike>(items: readonly T[], kind: string): T[] =>
+  items.filter((i) => kind !== "deploys" || i.kind === "deploy").sort((a, b) => b.at - a.at);
+
+// How often a log widget reads its window again. Each read is billed for the whole window, so a day is not read every two
+// minutes: a sixtieth of the window is as fresh as such a list needs to be.
+export const logRefreshMs = (windowMs: number) => Math.max(2 * 60_000, windowMs / 60);
+
+// The moment such a read counts as "now": the start of the minute, so that people and tabs who read the same lines ask the
+// same query, which the server then runs once.
+export const logReadAt = (now: number) => Math.floor(now / 60_000) * 60_000;
+
+// The Activity page for what a list shows: one environment, one kind of change, one service, the same time range.
+export function activityHref(o: { env?: string; kind?: string; service?: string }, range: string): string {
+  const p = new URLSearchParams();
+  for (const k of ["env", "kind", "service"] as const) if (o[k]) p.set(k, o[k]);
+  return `/activity?${p.size ? `${p}&` : ""}${range}`;
 }
-export function filterActivity<T extends ActivityLike>(items: T[], o: { kind?: unknown; hours?: unknown }, now: number = Date.now()): T[] {
-  const hours = typeof o.hours === "number" && o.hours > 0 ? o.hours : 24;
-  return items.filter((i) => now - i.at <= hours * 3_600_000 && (o.kind !== "deploys" || isDeployOrRollback(i))).sort((a, b) => b.at - a.at);
+
+// "in the last 6 hours", for a sentence about what was (not) found.
+export const inRange = (r: TimeRange, utc?: boolean, now?: number) =>
+  `in ${r.kind === "last" ? `the ${rangeLabel(r).toLowerCase()}` : rangeLabel(r, utc, now)}`;
+
+// The request widget's three charts from GET /api/performance: the rate of everything, every 5xx (the services' and the load
+// balancer's own) and the slowest service's p99. A bucket with requests and no error is a zero.
+export function requestCharts(p: Pick<Performance, "window" | "requests" | "errors" | "latency">): MetricSeries[] {
+  const merge = (series: ObsSeries[], f: (a: number, b: number) => number, zeroAt: readonly number[] = []) => {
+    const at = new Map<number, number>(zeroAt.map((t) => [t, 0]));
+    for (const [t, v] of series.flatMap((s) => s.points)) at.set(t, at.has(t) ? f(at.get(t)!, v) : v);
+    return [...at].sort((a, b) => a[0] - b[0]);
+  };
+  const sum = (a: number, b: number) => a + b;
+  const total = p.requests.series.find((s) => s.id === "total");
+  const rate = total ? total.points : merge(p.requests.series, sum);
+  const slow = p.latency.p99.series;
+  return [
+    { id: "rps", label: "Requests", unit: p.requests.unit, window: p.window, points: rate },
+    { id: "5xx", label: "5xx errors", unit: p.errors.unit, window: p.window, points: merge(p.errors.series, sum, rate.map(([t]) => t)) },
+    {
+      id: "p99", label: slow.length > 1 ? "p99, slowest service" : "p99 latency", unit: p.latency.p99.unit, window: p.window,
+      points: merge(slow, Math.max),
+    },
+  ];
 }
 
 // "your role (viewer) can't do this — needs operator" → "operator" (the widget says "needs operator").
@@ -869,15 +894,15 @@ export function widgetFreshness(o: { at?: number; server?: Freshness; error?: st
   return o.error ? { ...base, error: o.error, ...(o.failedAt ? { refreshFailedAt: o.failedAt } : {}) } : base;
 }
 
-// Freshness of sampler-backed rows (/api/envs): as old as the oldest sample; an environment the sampler hasn't read
-// lately makes the view partial and is named.
-export function sampledFreshness(items: { id: string; sampledAt?: number; stale?: boolean }[], staleAfterMs: number): Freshness | undefined {
+// Freshness of sampler-backed rows (/api/envs): as old as the oldest sample. How old is too old depends on how often the
+// server looks, so its own verdict (`stale`) decides, never an age; an environment it calls stale is named.
+export function sampledFreshness(items: { id: string; sampledAt?: number; stale?: boolean }[]): Freshness | undefined {
   if (!items.length) return undefined;
   const known = items.map((i) => i.sampledAt).filter((n): n is number => typeof n === "number" && n > 0);
   const stale = items.filter((i) => i.stale).map((i) => i.id);
   return {
     ...(known.length === items.length ? { observedAt: Math.min(...known) } : {}),
-    staleAfterMs,
+    staleAfterMs: stale.length ? 0 : Infinity,
     source: "sampler",
     completeness: stale.length ? "partial" : "complete",
     ...(stale.length ? { notes: stale.map((id) => `${id} not sampled recently`) } : {}),

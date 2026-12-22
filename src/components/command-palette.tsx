@@ -1,19 +1,22 @@
 "use client";
 // ⌘K: pages, settings sections, automation tabs, environments, every ECS resource and everything on the cloud map, saved
 // views and dashboards, what can be done to a service (it opens the usual confirmation; nothing runs from here), plus
-// "Save this view". Going somewhere is only following a link: the URL says what the page shows. An ARIA combobox (F21):
+// "Save this view". Going somewhere is only following a link: the URL says what the page shows. An ARIA combobox:
 // focus stays in the field, the highlighted option is announced through aria-activedescendant and scrolled into view;
 // options are not buttons (no nested tab stops).
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowRight, Bookmark, LayoutDashboard, Search, Siren, Zap } from "lucide-react";
-import { useRouter } from "next/navigation";
+import { ArrowRight, Bookmark, LayoutDashboard, Search, Zap } from "lucide-react";
 import { createElement, useEffect, useMemo, useRef, useState } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import { postJson } from "@/lib/client/api";
 import { SAVED_VIEWS_KEY, useDashboards, useEnv, useEnvList, useSavedViews } from "@/lib/client/env";
 import { savedViewHref } from "@/lib/client/format";
 import { readRegionFilter, useRegions } from "@/lib/client/region";
+import { useTheme } from "@/lib/client/theme";
+import { useLeavingRouter } from "@/lib/client/unsaved";
 import { categoryOf, kindLabelOf, type InventoryView } from "@/lib/inventory/types";
+import { useShownPath } from "@/lib/client/shown-page";
+import { PAGES, pageOf } from "@/lib/nav";
 import { searchPalette, type PaletteEntry } from "@/lib/palette";
 import type { ActionName, ActionSpec, EnvName, ResourceKind, State } from "@/lib/types";
 import { SETTINGS_SECTIONS } from "@/app/settings/sections";
@@ -24,7 +27,6 @@ import { KIND_ICON } from "./overview/card";
 import { INVENTORY_KEY, fetchInventory } from "./map/data";
 import { iconOf } from "./map/kinds";
 import { catHue, kindHue } from "./hue";
-import { NAV, NAV_FOOT, useTheme } from "./shell";
 import { StateDot } from "./state";
 import { useToast } from "./toast";
 import { Kbd, cx } from "./ui";
@@ -37,15 +39,6 @@ interface Item extends PaletteEntry {
   run(): void;
 }
 
-// Fuller names for some pages, so "audit log" or "promotion" finds them.
-const PAGE_LABEL: Record<string, string> = {
-  "/ci": "CI runs",
-  "/releases": "Releases · promotion chain",
-  "/audit": "Audit log",
-  "/resources": "Resources · every resource in a table",
-  "/settings": "Settings · environments, users, integrations",
-  "/docs": "Docs · connect AWS, roles, integrations",
-};
 const MAX_SHOWN = 40;
 const MAX_GENERIC = 500; // aws-resource rows (Resource Explorer's long tail): enough to find, never thousands (D.11)
 
@@ -59,8 +52,9 @@ export function CommandPalette() {
   const [idx, setIdx] = useState(0);
   const [region, setRegion] = useState("all");
   const [busy, setBusy] = useState(false);
-  const router = useRouter();
+  const router = useLeavingRouter();
   const { env, setEnv } = useEnv();
+  const path = useShownPath();
   const { toggle } = useTheme();
   const toast = useToast();
   const { mutate } = useSWRConfig();
@@ -184,20 +178,19 @@ export function CommandPalette() {
       run: () => router.push(`/dashboards/${encodeURIComponent(d.id)}`),
     }));
     return [
-      ...[...NAV, ...NAV_FOOT].map((n) => ({ id: `nav:${n.href}`, label: PAGE_LABEL[n.href] ?? n.label, hint: `page · g ${n.key}`, icon: <n.icon className="size-3.5 text-fg-3" strokeWidth={1.75} />, run: () => router.push(n.href) })),
-      { id: "nav:/incident", label: "Incident view", hint: "page", icon: <Siren className="size-3.5 text-fg-3" strokeWidth={1.75} />, run: () => router.push("/incident") },
+      ...PAGES.map((n) => ({ id: `nav:${n.href}`, label: n.find ?? n.label, hint: n.key ? `page · g ${n.key}` : "page", icon: <n.icon className="size-3.5 text-fg-3" strokeWidth={1.75} />, run: () => router.push(n.href) })),
       ...(Array.isArray(saved) ? [{ id: "save-view", label: "Save this view…", hint: "name it, find it here later", icon: <Bookmark className="size-3.5 text-fg-3" strokeWidth={1.75} />, run: () => {} }] : []),
       ...views,
       ...boards,
-      ...envs.filter((e) => e.id !== env && inRegion(e.region)).map((e) => ({ id: `env:${e.id}`, label: `Switch to ${e.label}`, hint: `environment${regionList && regionList.length > 1 ? ` · ${e.region}` : ""}`, env: e.label, run: () => setEnv(e.id) })),
+      ...envs.filter((e) => e.id !== env && inRegion(e.region)).map((e) => ({ id: `env:${e.id}`, label: `Switch to ${e.label}`, hint: `environment${regionList && regionList.length > 1 ? ` · ${e.region}` : ""}`, env: e.label, run: () => (pageOf(path)?.env ? setEnv(e.id) : router.push(`/?env=${encodeURIComponent(e.id)}`)) })), // elsewhere the choice would change nothing on screen,
       { id: "theme", label: "Toggle theme", hint: "appearance", run: toggle },
       ...res,
       // Found by name; last, so that what is listed before anything is typed stays pages and services.
-      ...SETTINGS_SECTIONS.filter((s) => s.href !== "/settings").map((s) => ({ id: `nav:${s.href}`, label: s.label, hint: "settings", icon: <s.icon className="size-3.5 text-fg-3" strokeWidth={1.75} />, run: () => router.push(s.href) })),
+      ...SETTINGS_SECTIONS.filter((s) => s.href.startsWith("/settings/")).map((s) => ({ id: `nav:${s.href}`, label: s.label, hint: "settings", icon: <s.icon className="size-3.5 text-fg-3" strokeWidth={1.75} />, run: () => router.push(s.href) })),
       ...AUTOMATION_TABS.map((t) => ({ id: `nav:/automation#${t}`, label: AUTOMATION_TAB_LABEL[t], hint: "automation", run: () => router.push(`/automation#${t}`) })),
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resources, inventory, envs, env, region, saved, dashboards, regionList, serviceAction]);
+  }, [resources, inventory, envs, env, path, region, saved, dashboards, regionList, serviceAction]);
 
   const filtered = useMemo(() => searchPalette(items, q, MAX_SHOWN), [items, q]);
 

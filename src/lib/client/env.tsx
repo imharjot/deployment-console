@@ -6,10 +6,12 @@ import { chooseEnv, envParam, ownEnvFilter, type EnvChoice } from "@/lib/env-cho
 import type { CapabilityView, EnvInfo, EnvName, EnvOverview, State } from "@/lib/types";
 import { ApiError, getJson } from "./api";
 import { savedViewHref } from "./format";
+import { leave } from "./unsaved";
 import { writeSearch } from "./url-state";
 
-// /api/envs adds the sampler's state; `stale` = the sampler hasn't read the env lately (its worst is then UNKNOWN).
-export type EnvListItem = EnvInfo & { worst?: State; summary?: Record<State, number>; sampledAt?: number; stale?: boolean; staleReason?: string };
+// /api/envs adds the newest look at each: when it began, `stale` = nobody has looked lately (its worst is then UNKNOWN),
+// and what that look couldn't read.
+export type EnvListItem = EnvInfo & { worst?: State; summary?: Record<State, number>; sampledAt?: number; stale?: boolean; staleReason?: string; unread?: string[] };
 
 const Ctx = createContext<{ env: EnvName; setEnv: (e: EnvName) => void; missing?: string; dismissMissing: () => void }>({ env: "", setEnv: () => {}, dismissMissing: () => {} });
 const KEY = "console.env";
@@ -98,15 +100,19 @@ function EnvFromUrl({ children }: { children: ReactNode }) {
   }, [env, missing]);
   // A ?env= that names no environment (renamed, ignored, its region not answering, another console's link): the shell says
   // so, and the URL is corrected to what the page shows. The link's resource goes too: it isn't the one with that name
-  // here (F05).
+  // here.
   useEffect(() => {
-    if (missing && missing === url) writeSearch({ env, r: null, tab: null });
+    if (missing && missing === url) writeSearch({ env, r: null, tab: null, line: null });
   }, [missing, url, env]);
   const setEnv = useCallback(
     (e: EnvName) => {
-      setChoice((c) => ({ env: e, url: c.url }));
-      // The open resource belongs to the environment it was opened in. A page whose ?env= is its own filter keeps its URL.
-      if (!ownEnvFilter(path)) writeSearch({ env: e, r: null, tab: null });
+      const choose = () => setChoice((c) => ({ env: e, url: c.url }));
+      if (ownEnvFilter(path)) return choose(); // the page's ?env= is its own filter: its URL and open panel stay
+      // The open resource, or log line, belongs to the environment it was opened in.
+      leave(() => {
+        choose();
+        writeSearch({ env: e, r: null, tab: null, line: null });
+      });
     },
     [path, setChoice],
   );
@@ -135,12 +141,10 @@ export function useEnvInfo(env: EnvName): EnvListItem | undefined {
 export const overviewKey = (env: EnvName) => (env ? `/api/overview?env=${env}` : null);
 
 // One overview request per env, shared by the canvas, palette and panels (SWR de-dupes by key). Polls every 10 s:
-// only the pages that show an overview call this.
+// only the pages that show an overview call this. Without keepPreviousData: another environment that is still loading has
+// none, where this one's services, with their buttons, would stand under its name.
 export function useOverview(env: EnvName) {
-  return useSWR<EnvOverview>(overviewKey(env), overview, {
-    refreshInterval: 10_000,
-    keepPreviousData: true,
-  });
+  return useSWR<EnvOverview>(overviewKey(env), overview, { refreshInterval: 10_000 });
 }
 
 // The overview if a page already loaded it, never a request of its own (F48): the shell's env dot reads the cache
@@ -165,7 +169,7 @@ async function fetchCapability(url: string): Promise<CapabilityView | null> {
   return v && typeof v.readOnly === "boolean" ? (v as CapabilityView) : null;
 }
 export function useCapability() {
-  return useSWR<CapabilityView | null>("/api/capability", fetchCapability, { refreshInterval: 5 * 60_000, revalidateOnFocus: true, shouldRetryOnError: false }).data ?? undefined;
+  return useSWR<CapabilityView | null>("/api/capability", fetchCapability, { refreshInterval: 5 * 60_000, revalidateOnFocus: true }).data ?? undefined;
 }
 
 // ---------- saved views and dashboards (b-dashboards' APIs; hidden until they exist) ----------

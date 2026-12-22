@@ -80,7 +80,7 @@ export default function ResourcesPage() {
   }, [view, open, toast]);
 
   return (
-    <div className="mx-auto flex h-[calc(100dvh-3.5rem)] min-h-[560px] w-full max-w-[1800px] flex-col gap-3 px-4 pb-4 pt-4 sm:gap-4 sm:px-6 sm:pt-6 max-sm:h-[calc(100dvh-3.25rem-env(safe-area-inset-top))]">
+    <div className="mx-auto flex h-[calc(100dvh-3.5rem-var(--section-bar,0px))] min-h-[560px] w-full max-w-[1800px] flex-col gap-3 px-4 pb-4 pt-4 sm:gap-4 sm:px-6 sm:pt-6 max-sm:h-[calc(100dvh-3.25rem-env(safe-area-inset-top)-var(--section-bar,0px))]">
       <header className="flex flex-none flex-wrap items-end justify-between gap-x-6 gap-y-2">
         <div className="min-w-0">
           <h1 className={PAGE_TITLE}>All resources</h1>

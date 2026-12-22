@@ -3,7 +3,7 @@
 
 // Pages whose ?env= is a filter of their own (it can say "all", "shared" or a name discovery doesn't know). The console's
 // environment neither follows it there nor writes it.
-export const ownEnvFilter = (path: string) => /^\/(map|resources|notes)(\/|$)/.test(path);
+export const ownEnvFilter = (path: string) => /^\/(map|resources|notes|audit)(\/|$)/.test(path);
 
 // The ?env= that names the console's environment on this page; null = none (absent, empty, or the page's own filter).
 export const envParam = (path: string, search: { get(k: string): string | null }): string | null => (ownEnvFilter(path) ? null : search.get("env") || null);

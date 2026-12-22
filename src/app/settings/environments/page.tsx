@@ -20,7 +20,7 @@ interface Svc {
   infra: boolean;
   hidden: boolean;
   self: boolean;
-  logs?: { group: string; prefix?: string; container: string };
+  logs?: { group: string; prefix?: string; container: string }[];
   healthcheck?: string;
   proxy: boolean;
   platform?: string; // compose envs: a declared workload, not an ECS service
@@ -281,7 +281,7 @@ const serviceColumns = (e: Env): Column<Svc>[] => [
     className: "font-mono text-[12px] text-fg-2",
     cell: (s) =>
       s.logs ? (
-        <span className="inline-flex items-start gap-1 @max-2xl:[overflow-wrap:anywhere]"><ScrollText className="mt-0.5 size-3 flex-none text-fg-3" />{s.logs.group}{s.logs.prefix ? ` · ${s.logs.prefix}*` : ""}</span>
+        <span className="inline-flex items-start gap-1 @max-2xl:[overflow-wrap:anywhere]"><ScrollText className="mt-0.5 size-3 flex-none text-fg-3" />{s.logs.map((l) => `${l.group}${l.prefix ? ` · ${l.prefix}*` : ""}`).join(", ")}</span>
       ) : s.platform ? (
         <span className="font-sans text-fg-3">{s.platform} · not in CloudWatch</span>
       ) : (

@@ -3,12 +3,14 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { tokenRoute } from "./automation.ts";
 import {
-  TEMPLATES, WIDGETS, WIDGET_TYPES, WORKSPACE_LIMITS, applyPatch, canEdit, canEditSaved, canView, canViewSaved, currentFailures, filterActivity, homeTarget,
-  incidentWidgets, isDeployOrRollback, overviewLink, logsHref, makeWidget, moveWidget, neededRole, neighbourhood, newWidgetId, normaliseLayout, parseDashboardCreate,
+  TEMPLATES, WIDGETS, WIDGET_TYPES, activityHref, applyPatch, canEdit, canEditSaved, canView, canViewSaved, currentFailures, filterActivity, homeTarget,
+  incidentWidgets, inRange, logReadAt, logRefreshMs, overviewLink, logsHref, makeWidget, moveWidget, neededRole, neighbourhood, newWidgetId, normaliseLayout, parseDashboardCreate,
   parseDashboardPatch, parsePin, parsePrefsPatch, parseSavedInput, parseSavedPatch, pinHref, regionMatches, snapSize, storeLayout, templateDoc, textSegments,
-  sampledFreshness, unhealthyServices, validateDashboard, widgetConfigProblems, widgetFreshness, widgetProblems, type Widget,
+  requestCharts, sampledFreshness, validateDashboard, widgetConfigProblems, widgetFreshness, widgetProblems, type Widget,
 } from "./dashboards.ts";
 import { freshnessHeadline } from "./freshness.ts";
+import { last } from "./timerange.ts";
+import type { ObsChart, Performance } from "./types.ts";
 
 const w = (over: Partial<Widget> & Pick<Widget, "type">): Widget => ({ id: `${over.type}-1`, config: {}, ...WIDGETS[over.type].size, ...over });
 const doc = (widgets: unknown[] = [], over: Record<string, unknown> = {}) => ({ name: "Mine", visibility: "private", minRole: "viewer", widgets, ...over });
@@ -16,7 +18,7 @@ const doc = (widgets: unknown[] = [], over: Record<string, unknown> = {}) => ({ 
 // ---------- catalogue ----------
 
 test("catalogue: every type has a closed object schema, allowed sizes that include its default, and valid defaults", () => {
-  assert.equal(WIDGET_TYPES.length, 13);
+  assert.equal(WIDGET_TYPES.length, 14);
   for (const t of WIDGET_TYPES) {
     const s = WIDGETS[t];
     assert.equal(s.type, t);
@@ -44,6 +46,10 @@ test("widget configs: each type's schema and its own rule", () => {
     ["activity", { env: "staging", kind: "all" }],
     ["approvals", { status: "pending" }],
     ["issues", {}],
+    ["issues", { show: "blocks" }],
+    ["requests", { env: "production", minutes: 43200 }],
+    ["metric-chart", { env: "production", key: "cache:acme-production-valkey", metric: "mem", minutes: 43200 }],
+    ["activity", { kind: "all", hours: 720 }],
     ["ci-failures", { repo: "acme/billing" }],
     ["text", { markdownLite: "Runbook: [wiki](https://wiki.example/runbook)" }],
   ];
@@ -51,7 +57,7 @@ test("widget configs: each type's schema and its own rule", () => {
   const bad: [keyof typeof WIDGETS, unknown, RegExp][] = [
     ["service-status", { env: "production" }, /config\.service: required/],
     ["service-status", { env: "Prod!", service: "api" }, /config\.env: does not match/],
-    ["metric-chart", { env: "production", key: "service:api", metric: "cpu", minutes: 30 }, /config\.minutes: must be one of 60, 360, 1440, 10080/],
+    ["metric-chart", { env: "production", key: "service:api", metric: "cpu", minutes: 30 }, /config\.minutes: must be one of 60, 360, 1440, 10080, 43200/],
     ["map-neighbourhood", { key: "x", hops: 3 }, /config\.hops/],
     ["alarms", { region: "mars-1" }, /config\.region/],
     ["log-query", {}, /needs savedId, or env and query/],
@@ -216,29 +222,52 @@ test("API tokens never reach the workspace routes (they are not in tokenRoute)",
 
 // ---------- templates ----------
 
-test("templates: Team overview and Incident; the Incident board charts each unhealthy service (worst first, at most 4)", () => {
+test("templates: Team overview and Incident; the Incident board has a block per issue and the requests of the environments it is about", () => {
   assert.deepEqual(TEMPLATES.map((t) => t.id), ["team-overview", "incident"]);
   for (const t of TEMPLATES) assert.ok(validateDashboard(doc(t.widgets)).ok, t.id);
-  const base = incidentWidgets();
-  assert.deepEqual(base.map((x) => x.type), ["issues", "alarms", "ci-failures", "activity", "approvals"]);
-  assert.deepEqual(base.find((x) => x.type === "activity")!.config, { kind: "deploys", hours: 6 });
-  const issues = [
-    { env: "production", key: "service:api", kind: "service", name: "API", state: "DEGRADED" },
-    { env: "production", key: "database:pg", kind: "database", state: "DOWN" },
-    { env: "staging", key: "service:worker", kind: "service", name: "Worker", state: "DOWN" },
-    { env: "staging", key: "service:jobs", kind: "service", state: "UNKNOWN" },
-    ...Array.from({ length: 6 }, (_, i) => ({ env: "production", key: `service:s${i}`, kind: "service", state: "DEGRADED" })),
-  ];
-  assert.deepEqual(unhealthyServices(issues).map((i) => i.key), ["service:worker", "service:api", "service:s0", "service:s1"]);
-  const live = incidentWidgets(issues);
-  const charts = live.filter((x) => x.type === "metric-chart");
-  assert.equal(charts.length, WORKSPACE_LIMITS.incidentCharts);
-  assert.deepEqual(charts[0].config, { env: "staging", key: "service:worker", metric: "cpu", minutes: 360 });
-  assert.equal(charts[0].title, "Worker · CPU (staging)");
-  assert.deepEqual(charts.map((c) => c.w), [6, 6, 6, 6]);
-  assert.deepEqual(incidentWidgets(issues.slice(0, 1)).filter((x) => x.type === "metric-chart").map((c) => c.w), [12]); // an odd last chart fills its row
+  // Firing alarms are issues already: a second list of them would count them twice.
+  assert.deepEqual(incidentWidgets().map((x) => x.type), ["issues", "activity", "ci-failures", "approvals"]);
+  assert.deepEqual(incidentWidgets()[0].config, { show: "blocks" });
+  const live = incidentWidgets(["production", "staging"]);
+  assert.deepEqual(live.filter((x) => x.type === "requests").map((x) => [x.id, x.config, x.w]), [
+    ["requests-1", { env: "production", minutes: 360 }, 12], ["requests-2", { env: "staging", minutes: 360 }, 12],
+  ]);
+  assert.ok(!live.some((x) => x.type === "metric-chart"), "CPU says nothing about a rollout that never started");
   assert.ok(validateDashboard(doc(live)).ok);
-  assert.equal(templateDoc("incident", issues).widgets.length, live.length);
+  assert.equal(templateDoc("incident", ["production"]).widgets.length, 5);
+});
+
+// As the previous version wrote them: the two columns of a copied Incident board and of one with every widget of then.
+const STORED_INCIDENT = {
+  widgets: [
+    { id: "issues-1", type: "issues", config: {} }, { id: "alarms-1", type: "alarms", config: {} }, { id: "ci-failures-1", type: "ci-failures", config: {} },
+    { id: "activity-1", type: "activity", config: { kind: "deploys", hours: 6 } },
+    { id: "metric-chart-1", type: "metric-chart", title: "API · CPU (production)", config: { env: "production", key: "service:api", metric: "cpu", minutes: 360 } },
+    { id: "approvals-1", type: "approvals", config: { status: "pending" } },
+  ],
+  layout: { cols: 12, items: [
+    { id: "issues-1", w: 8, h: 2 }, { id: "alarms-1", w: 4, h: 2 }, { id: "ci-failures-1", w: 6, h: 2 }, { id: "activity-1", w: 6, h: 2 },
+    { id: "metric-chart-1", w: 12, h: 2 }, { id: "approvals-1", w: 12, h: 1 },
+  ] },
+};
+const STORED_ALL: [string, Record<string, unknown>, number, number][] = [
+  ["env-status", { envs: ["staging"] }, 12, 1], ["service-status", { env: "production", service: "api" }, 4, 1],
+  ["metric-chart", { env: "production", key: "cache:acme-production-valkey", metric: "cpu", minutes: 10080 }, 4, 1],
+  ["alarms", { env: "production", region: "us-east-1" }, 4, 3], ["map-neighbourhood", { key: "arn:aws:sqs:us-east-1:123456789012:orders", hops: 2 }, 6, 3],
+  ["pinned", {}, 3, 3], ["log-query", { env: "staging", services: ["api"], query: "timeout", minutes: 1440 }, 6, 2], ["log-query", { savedId: "abc" }, 12, 3],
+  ["costs", {}, 3, 1], ["activity", { env: "staging", kind: "all", hours: 168 }, 4, 2], ["approvals", { status: "pending" }, 6, 1], ["issues", {}, 4, 3],
+  ["ci-failures", { repo: "acme/billing" }, 6, 1], ["text", { markdownLite: "note" }, 3, 1],
+];
+
+test("boards stored by the previous version read back unchanged and can be saved again", () => {
+  const all = STORED_ALL.map(([type, config], i) => ({ id: `w${i}`, type, config }));
+  const rows = [STORED_INCIDENT, { widgets: all, layout: { cols: 12, items: STORED_ALL.map(([, , w, h], i) => ({ id: `w${i}`, w, h })) } }];
+  for (const row of rows) {
+    const read = normaliseLayout(row.widgets, row.layout);
+    assert.deepEqual(storeLayout(read), row);
+    const saved = validateDashboard(doc(read));
+    assert.ok(saved.ok, saved.ok ? "" : saved.problems.join("; "));
+  }
 });
 
 // ---------- home page and prefs ----------
@@ -293,6 +322,8 @@ test("saved items: views are console paths, log queries one-line queries; own fi
   assert.ok(noEnv.ok && !("env" in noEnv.value.payload));
   assert.ok(!parseSavedInput({ kind: "log-query", name: "x", payload: { env: "Prod!", query: "a", minutes: 60 } }).ok);
   assert.ok(!parseSavedInput({ kind: "log-query", name: "x", payload: { query: "a", minutes: 0 } }).ok);
+  assert.ok(parseSavedInput({ kind: "log-query", name: "x", payload: { query: "a", minutes: 43_200 } }).ok, "as long as the longest range");
+  assert.ok(!parseSavedInput({ kind: "log-query", name: "x", payload: { query: "a", minutes: 43_201 } }).ok);
   assert.ok(!parseSavedInput({ kind: "log-query", name: "x", payload: { query: "a", minutes: 60, extra: 1 } }).ok);
   assert.ok(!parseSavedInput({ kind: "note", name: "x", payload: {} }).ok);
   assert.ok(!parseSavedInput({ kind: "view", name: "x", payload: { path: "/logs", search: `?q=${"x".repeat(9000)}` } }).ok);
@@ -301,9 +332,25 @@ test("saved items: views are console paths, log queries one-line queries; own fi
   assert.ok(!parseSavedPatch("view", { kind: "log-query" }).ok);
   assert.equal(logsHref({ env: "staging", services: ["api", "worker"], query: "level:error", minutes: 60 }), "/logs?env=staging&service=api%2Cworker&q=level%3Aerror&minutes=60");
   assert.equal(logsHref({ query: "" }), "/logs");
+  // From a widget: exactly the window it read, so the page shows the same lines however much later it is opened.
+  const at = Date.parse("2026-10-05T12:00:00Z");
+  assert.equal(
+    logsHref({ env: "staging", query: "level:error", minutes: 60, window: { from: at - 3_600_000, to: at } }),
+    "/logs?env=staging&service=all&q=level%3Aerror&from=2026-10-05T11%3A00%3A00.000Z&to=2026-10-05T12%3A00%3A00.000Z",
+  );
 });
 
 // ---------- widget helpers ----------
+
+test("reads within a minute ask the same query, whoever makes them", () => {
+  const at = Date.parse("2026-10-05T12:00:00Z");
+  assert.deepEqual([at, at + 1, at + 59_999, at + 60_000].map(logReadAt), [at, at, at, at + 60_000]);
+});
+
+test("links to the Activity page name the environment, the kind of change and the service", () => {
+  assert.equal(activityHref({ env: "production", kind: "deploy", service: "Billing API" }, "range=6h"), "/activity?env=production&kind=deploy&service=Billing+API&range=6h");
+  assert.equal(activityHref({}, "range=6h"), "/activity?range=6h");
+});
 
 test("text widget: plain text with safe links only", () => {
   const segs = textSegments("See [the runbook](https://wiki.example/rb) or https://status.example.\n[home](/dashboards) [bad](javascript:alert(1)) [proto](//evil.example)");
@@ -346,22 +393,39 @@ test("CI failures: the latest run per workflow and branch, kept only when it fai
   assert.deepEqual(currentFailures(runs, now).map((r) => r.id), [3, 5]);
 });
 
-test("activity: deploys and rollbacks within the window", () => {
-  const now = 10 * 3_600_000;
-  const items = [
-    { at: now - 1_000, kind: "deploy", title: "Deploy success" },
-    { at: now - 2_000, kind: "ci", title: "CI failure" },
-    { at: now - 3_000, kind: "action", title: "services.switch ok", detail: "revision 41" },
-    { at: now - 4_000, kind: "ecs", title: "ECS problem", detail: "deployment failed: rolling back to 40" },
-    { at: now - 5_000, kind: "ecs", title: "ECS", detail: "has reached a steady state" },
-    { at: now - 6_000, kind: "ecs", title: "ECS", detail: "(deployment ecs-svc/1234567890123456789) deployment completed." },
-    { at: now - 6_500, kind: "ecs", title: "ECS", detail: "has started 1 tasks: (task 0123456789abcdef0123456789abcdef)." },
-    { at: now - 7 * 3_600_000, kind: "deploy", title: "Deploy success" },
-  ];
-  assert.deepEqual(items.map(isDeployOrRollback), [true, false, true, true, false, true, false, true]);
-  assert.equal(filterActivity(items, { kind: "deploys", hours: 6 }, now).length, 4);
-  assert.equal(filterActivity(items, { kind: "all", hours: 6 }, now).length, 7);
-  assert.equal(filterActivity(items, { kind: "all" }, now).length, 8);
+test("activity: deploys and rollbacks, or everything, newest first", () => {
+  const items = [{ at: 7, kind: "action" }, { at: 9, kind: "deploy" }, { at: 8, kind: "ci" }, { at: 6, kind: "problem" }, { at: 3, kind: "deploy" }];
+  assert.deepEqual(filterActivity(items, "deploys").map((i) => i.at), [9, 3]);
+  assert.deepEqual(filterActivity(items, "all").map((i) => i.kind), ["deploy", "ci", "action", "problem", "deploy"]);
+});
+
+test("a log widget reads a long window less often: every read of it is billed for all of it", () => {
+  assert.deepEqual([15, 60, 120, 1440, 43200].map((m) => logRefreshMs(m * 60_000) / 60_000), [2, 2, 2, 24, 720]);
+});
+
+test("the window in words", () => {
+  assert.equal(inRange(last(60)), "in the last hour");
+  assert.equal(inRange(last(43200)), "in the last 30 days");
+  assert.equal(inRange({ kind: "between", from: Date.UTC(2026, 9, 5, 10), to: Date.UTC(2026, 9, 5, 11) }, true, Date.UTC(2026, 9, 6)), "in 05 Oct, 10:00 – 11:00");
+});
+
+test("request charts: the whole environment's rate, every 5xx, and the slowest service's p99", () => {
+  const chart = (unit: string, series: ObsChart["series"]): ObsChart => ({ id: "x", title: "x", unit, series });
+  const window = { start: 0, end: 180, period: 60 };
+  const p = {
+    window,
+    requests: chart("rps", [{ id: "api", label: "API", points: [[0, 1], [60, 2]] }, { id: "total", label: "Total", points: [[0, 3], [60, 5], [120, 4]] }]),
+    errors: chart("/1 min", [{ id: "api", label: "API", points: [[60, 2]] }, { id: "elb-502", label: "502", points: [[60, 1], [120, 7]] }]),
+    latency: { p99: chart("ms", [{ id: "api", label: "API", points: [[0, 90], [60, 100]] }, { id: "web", label: "Web", points: [[60, 700]] }]) },
+  } as unknown as Performance;
+  const [rate, errors, p99] = requestCharts(p);
+  assert.deepEqual(rate.points, [[0, 3], [60, 5], [120, 4]]);
+  assert.deepEqual(errors.points, [[0, 0], [60, 3], [120, 7]], "a minute with requests and no error is a zero, not a gap");
+  assert.deepEqual(p99.points, [[0, 90], [60, 700]]);
+  assert.match(p99.label, /slowest service/);
+  assert.ok([rate, errors, p99].every((s) => s.window === window));
+  const quiet = requestCharts({ ...p, requests: chart("rps", [p.requests.series[0]]), errors: chart("/1 min", []) } as Performance);
+  assert.deepEqual(quiet[1].points, [[0, 0], [60, 0]], "no error at all is a line at zero");
 });
 
 test("needs <role> from a 403, and the region filter", () => {
@@ -382,10 +446,13 @@ test("R21: a widget's freshness comes from its own data; a failed refresh keeps 
   // The API's own freshness wins over load time (an overview the sampler stopped refreshing is stale however recently fetched).
   const server = { observedAt: now - 600_000, staleAfterMs: 30_000, source: "simulated ECS", completeness: "complete" as const };
   assert.equal(freshnessHeadline(widgetFreshness({ at: now, server, staleAfterMs: 60_000, source: "overview" })!, now), "Showing stale data");
-  const envs = sampledFreshness([{ id: "staging", sampledAt: now - 10_000 }, { id: "production", sampledAt: now - 20_000, stale: true }], 90_000)!;
+  const envs = sampledFreshness([{ id: "staging", sampledAt: now - 10_000 }, { id: "production", sampledAt: now - 20_000, stale: true }])!;
   assert.deepEqual([envs.observedAt, envs.completeness, envs.notes], [now - 20_000, "partial", ["production not sampled recently"]]);
-  assert.equal(sampledFreshness([{ id: "a" }], 90_000)!.observedAt, undefined); // never sampled: age unknown
-  assert.equal(sampledFreshness([], 90_000), undefined);
+  assert.equal(freshnessHeadline(envs, now), "Showing stale data");
+  assert.equal(sampledFreshness([{ id: "a" }])!.observedAt, undefined); // never sampled: age unknown
+  assert.equal(sampledFreshness([]), undefined);
+  // The server looks every few minutes and knows when a look is too old: until it says so, minutes are no warning.
+  assert.equal(freshnessHeadline(sampledFreshness([{ id: "staging", sampledAt: now - 4 * 60_000, stale: false }])!, now), undefined);
 });
 
 // ---------- the stores, end to end on SQLite ----------
@@ -568,4 +635,14 @@ test("store: saved items — team ones visible to all, changed by owner or admin
     team: ["saved.share:intent", "saved.share:result", "saved.delete:intent", "saved.delete:result"], // created shared, renamed by an admin (not audited), deleted
   });
   assert.deepEqual(o.auditActors, ["alice@acme.example", "carol@acme.example"]);
+});
+
+test("a log query can name one container of a service, saved and on a board", () => {
+  const payload = (services: string[]) => parseSavedInput({ kind: "log-query", name: "x", payload: { env: "staging", services, query: "a", minutes: 60 } });
+  assert.ok(payload(["billing/pdf", "api"]).ok);
+  const bad = payload(["billing/pdf/x"]);
+  assert.ok(!bad.ok && /services: .*"service" or "service\/container"/.test(bad.problems.join()), JSON.stringify(bad));
+  assert.ok(!payload(["/pdf"]).ok && !payload(["billing/"]).ok);
+  assert.deepEqual(widgetConfigProblems("log-query", { env: "staging", services: ["billing/pdf"], query: "a", minutes: 60 }), []);
+  assert.ok(widgetConfigProblems("service-status", { env: "staging", service: "billing/pdf" }).length, "a status is a whole service's");
 });
