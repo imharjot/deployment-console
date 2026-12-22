@@ -54,11 +54,14 @@ export function awsBilling(): Billing {
       return rows;
     },
 
+    // Asked per day and added up: with MONTHLY granularity a request from mid-month is answered for the whole month,
+    // spend so far included, which would then be counted twice. Either way it is one billed request.
     async forecast(start, end) {
       count++;
       try {
-        const r = await ce().send(new GetCostForecastCommand({ TimePeriod: { Start: start, End: end }, Metric: "UNBLENDED_COST", Granularity: "MONTHLY", Filter: NO_CREDITS }), t());
-        return Number(r.Total?.Amount ?? 0) || 0;
+        const TimePeriod = { Start: start, End: end };
+        const r = await ce().send(new GetCostForecastCommand({ TimePeriod, Metric: "UNBLENDED_COST", Granularity: "DAILY", Filter: NO_CREDITS }), t());
+        return (r.ForecastResultsByTime ?? []).reduce((sum, day) => sum + (Number(day.MeanValue) || 0), 0);
       } catch (e) {
         // New accounts (or ones with a gap in spend) don't have the history AWS needs to forecast.
         if ((e as Error).name === "DataUnavailableException") return null;

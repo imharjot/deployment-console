@@ -3,9 +3,10 @@
 // visitor sees the same history, and the per-day amounts line up with what the demo runs (Fargate task sizes, the
 // staging t3a.small, the two Postgres instances, the Valkey node). One anomaly is built in: CloudWatch Logs ingestion
 // jumped five days ago (a service left at debug log level) — Cost Anomaly Detection reports it and the spike check
-// flags it. Requests are counted as if they were billed, so the demo shows what a snapshot would cost.
+// flags it. Tax is booked on the 1st as a share of the month's usage and grows with it, as on a real bill. Requests are
+// counted as if they were billed, so the demo shows what a snapshot would cost.
 import "server-only";
-import { addDays, daysBetween, isoDay, monthStart, type Day, type RawAnomaly } from "../spend.ts";
+import { TAX, addDays, daysBetween, isoDay, monthStart, nextMonthStart, type Day, type RawAnomaly } from "../spend.ts";
 import type { Billing, CostQuery, CostRow } from "./billing.ts";
 
 // Cost Explorer SERVICE names → USD per day. `traffic` services follow weekday load and a slow seasonal swing.
@@ -24,6 +25,8 @@ const SERVICES: { name: string; daily: number; traffic?: boolean; first?: number
   { name: "AWS Key Management Service", daily: 0.04 },
   { name: "Amazon Route 53", daily: 0.03, first: 1.0 }, // hosted zones are charged on the 1st
 ];
+
+const TAX_RATE = 0.1;
 
 // Split cost allocation data: Fargate spend by task size (production), the EC2 host by reserved CPU (staging).
 const FARGATE_SPLIT: Record<string, number> = { api: 0.04498, worker: 0.02135, billing: 0.01179, "deployment-console": 0.00987 };
@@ -60,6 +63,14 @@ function amount(svc: (typeof SERVICES)[number], d: Day, now: number) {
   return Math.round(v * 1e4) / 1e4;
 }
 
+// What each service has recorded on one day, tax included.
+function charges(d: Day, now: number): { name: string; amount: number }[] {
+  const usage = SERVICES.map((svc) => ({ name: svc.name, amount: amount(svc, d, now) }));
+  if (d !== monthStart(d)) return usage;
+  const month = daysBetween(d, nextMonthStart(d)).reduce((sum, day) => sum + SERVICES.reduce((a, svc) => a + amount(svc, day, now), 0), 0);
+  return [...usage, { name: TAX, amount: month * TAX_RATE }];
+}
+
 // One service-day split into (cluster, ECS service) pieces the way split cost allocation data would tag it.
 function pieces(service: string, v: number): { cluster: string; svc: string; amount: number }[] {
   const split = (cluster: string, w: Record<string, number>) => {
@@ -88,11 +99,10 @@ export function mockBilling(): Billing {
       const acc = new Map<string, CostRow>();
       for (const d of daysBetween(q.start, q.end)) {
         const start = q.granularity === "DAILY" ? d : monthStart(d);
-        for (const svc of SERVICES) {
-          const v = amount(svc, d, now);
+        for (const { name, amount: v } of charges(d, now)) {
           if (!v) continue;
-          for (const p of pieces(svc.name, v)) {
-            const keys = q.groupBy.map((g) => keyOf(g, svc.name, p));
+          for (const p of pieces(name, v)) {
+            const keys = q.groupBy.map((g) => keyOf(g, name, p));
             const k = `${start}|${keys.join("|")}`;
             const row = acc.get(k) ?? { start, keys, amount: 0, estimated: start >= monthStart(isoDay(now)) };
             row.amount += p.amount;
