@@ -773,7 +773,7 @@ function slimSections(r: Resource): ResourceDetail["sections"] {
 // GET /api/inventory/detail: the provider's detail() (the first of the providers that reported the key that has one), in
 // the resource's own region, plus the daily activity series: beside an idle mark, as its evidence, or when the provider
 // shows no metrics of its own. `page` browses inside a resource (S3 prefixes); the provider returns the next token in
-// detail.page. F15: an external host has nothing to load, and only the provider that owns the resource can fail the
+// detail.page. An external host has nothing to load, and only the provider that owns the resource can fail the
 // request — another provider's failure is noted and skipped.
 export async function resourceDetail(key: string, page?: { prefix?: string; token?: string }): Promise<ResourceDetail> {
   const found = await findResource(key);

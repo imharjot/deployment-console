@@ -1,53 +1,24 @@
-// Env-wide observability (metrics with deploy markers), request performance, the activity feed, and the release
-// chain (what each env runs vs the next env in promotion order). Everything is read from discovery. The rules (which
-// series, per-minute scaling, attribution, markers, release steps) are pure, in ../observe-rules.ts and ../perf.ts.
+// Env-wide observability (metrics with deploy markers, from ./changes.ts) and request performance. Everything is read
+// from discovery. The rules (which series, per-minute scaling, attribution) are pure, in ../observe-rules.ts and ../perf.ts.
 import "server-only";
-import { compareWhy, type DeployClass } from "../ci-rules.ts";
 import type { Freshness } from "../freshness.ts";
-import { lastMinutes } from "../metric-window.ts";
+import { metricWindow, type MetricWindow } from "../metric-window.ts";
 import {
-  attribute, capPerService, ecsMarkers, isSteady, mergeMarkers, obsSections, obsSpecs, perfTtlMs, releaseStep, snapMinutes, tgDim, type Marker, type TrafficTarget,
+  attribute, heldFrom, isLive, logTtlMs, metricTtlMs, obsSections, obsSpecs,
 } from "../observe-rules.ts";
-import { binLabel, fromAccessLogs, fromAlb, mergeLbSeries, periodFor, toPerformance, type AlbSeries, type Scoped } from "../perf.ts";
-import type { ActivityItem, CiRun, EnvInfo, EnvName, InsightsResult, Observability, Performance, RawService, ReleaseStep, ReleaseView } from "../types.ts";
+import { requestsByResource } from "../overview-table.ts";
+import { albPlan, binLabel, firstBucket, fromAccessLogs, toPerformance, type Requests } from "../perf.ts";
+import type { EnvInfo, EnvName, InsightsResult, Observability, OverviewRequests, Performance } from "../types.ts";
 import { cached } from "./cache.ts";
-import { deployClassifier, migrationsChanged } from "./ci.ts";
-import { auditLog, events, overview, settle } from "./console.ts";
-import { catalog, consoleConfig, envInfo, listEnvs, servicesOf, workloadsOf, type Catalog } from "./discovery.ts";
+import { markers } from "./changes.ts";
+import { settle } from "./console.ts";
+import { catalog, envInfo, servicesOf, type Catalog } from "./discovery.ts";
 import { errText } from "./errors.ts";
-import { cloudFor, getCi, type Cloud, type MetricSpec } from "./sources.ts";
+import { readRequests, targetsOf, tglbOf, windowKey } from "./resource-metrics.ts";
+import { cloudFor, type Cloud, type MetricSpec } from "./sources.ts";
 
 const apps = (cat: Catalog) => [...cat.meta.values()].filter((m) => !m.infra && !m.hidden);
 const labels = (cat: Catalog) => Object.fromEntries([...cat.meta.values()].map((m) => [m.id, m.name]));
-const DEPLOY_NAME = /deploy|release|publish/i;
-
-// A run shown as a deploy of `env` (markers, activity): bound to it, or — for display only, never for safety (that is
-// ci.ts) — a successful unbound workflow named like a deploy on its branch.
-const deploysTo = (c: DeployClass, run: CiRun, env: EnvInfo) => (c.scope === "bound" ? c.env?.id === env.id : run.branch === env.branch && DEPLOY_NAME.test(run.workflow));
-
-// A branch's newest 50 runs for markers and the activity feed, cached 15 s. Its own key: the CI page caches 25 per
-// branch under `runs:<repo>:<branch>`, and a shared key would hand whichever list came first to the other.
-const recentRuns = async (repo: string, branch: string) => {
-  const ci = await getCi();
-  return (await cached(`runs:${repo}:${branch}#50`, 15_000, () => ci.runs(repo, branch, 50))).value;
-};
-
-// Target group → load balancer ARN (F28: cached 10 min, ARNs don't move; the same key as console.ts, so one lookup).
-async function tglbOf(env: EnvInfo, arns: string[]): Promise<Record<string, string>> {
-  const c = await cloudFor(env);
-  const sorted = [...new Set(arns)].sort();
-  return (await cached(`tglb:${env.region}:${sorted.join(",")}`, 10 * 60_000, () => c.targetGroupLbs(sorted))).value;
-}
-
-// Every target group of every visible service (a service can have several, one per port), labelled by service.
-function trafficTargets(cat: Catalog, svcs: RawService[]): TrafficTarget[] {
-  return svcs.flatMap((s) => {
-    const m = cat.meta.get(s.name);
-    if (m?.hidden) return [];
-    const name = m?.name ?? s.name;
-    return s.targetGroupArns.map((tgArn) => ({ service: s.name, tgArn, label: s.targetGroupArns.length > 1 ? `${name} · ${tgDim(tgArn).split("/")[1]}` : name }));
-  });
-}
 
 // The cache key carries the spec list's fingerprint: positional series ids must never meet another spec list's data.
 const fingerprint = (specs: MetricSpec[]) => {
@@ -56,67 +27,41 @@ const fingerprint = (specs: MetricSpec[]) => {
   return (h >>> 0).toString(36);
 };
 
-export async function observability(envId: EnvName, minutesIn: number): Promise<Observability & { freshness: Freshness }> {
-  const minutes = snapMinutes(minutesIn);
+// How old an answer may be before the page says so: its cache time and a slow poll. A window that has ended doesn't age.
+const staleAfter = (ttl: number, w: MetricWindow) => (isLive(w) ? ttl + 2 * 60_000 : 365 * 86_400_000);
+
+// CPU, memory and the rest of what CloudWatch says about each service, database, cache and host in a window, with the
+// deployments in it.
+export async function observability(envId: EnvName, window: MetricWindow): Promise<Observability & { freshness: Freshness }> {
   const env = await envInfo(envId);
   const cat = await catalog(env.id);
   const cloud = await cloudFor(env);
-  const problems: string[] = [];
-  const raw = await settle(servicesOf(env.cluster, env.region));
-  if (!raw.ok) problems.push(`ECS services unreadable: ${raw.error}`);
-  const targets = trafficTargets(cat, raw.ok ? raw.value : []);
-  const tglb = targets.length ? await settle(tglbOf(env, targets.map((t) => t.tgArn))) : null;
-  if (tglb && !tglb.ok) problems.push(`load balancer lookup failed: ${tglb.error}`);
-  const a = attribute(targets, tglb?.ok ? tglb.value : {});
-
   const input = {
-    minutes, cluster: env.cluster, apps: apps(cat).map((m) => ({ id: m.id, name: m.name })), traffic: a.targets, lbs: a.lbs,
+    window, cluster: env.cluster, apps: apps(cat).map((m) => ({ id: m.id, name: m.name })),
     databases: cat.databases, caches: cat.caches, hosts: cat.hosts.map((h) => ({ id: h.id, name: h.tags.Name })),
   };
   const specs = obsSpecs(input);
-  const r = await cached(`obs:${env.id}:${minutes}:${fingerprint(specs)}`, 60_000, () => cloud.metrics(specs, lastMinutes(minutes)));
-  const sections = obsSections(input, specs, r.value);
-
-  const { deploys, deploysNote } = await markers(env, cat, minutes);
+  const ttl = metricTtlMs(window.period);
+  const [r, deploys, services] = await Promise.all([
+    cached(`obs:${env.id}:${windowKey(window)}:${fingerprint(specs)}`, ttl, () => cloud.metrics(specs, window)),
+    markers(env, cat, { from: window.start, to: isLive(window) ? Date.now() : window.end }), // one that finished a moment ago counts
+    settle(servicesOf(env.cluster, env.region)),
+  ]);
+  const balanced = services.ok && services.value.some((s) => s.targetGroupArns.length);
   return {
-    env: env.id, minutes, sections, deploys, ...(deploysNote ? { deploysNote } : {}),
-    freshness: { observedAt: r.at, staleAfterMs: 3 * 60_000, source: "CloudWatch", completeness: problems.length ? "partial" : "complete", ...(problems.length ? { notes: problems } : {}) },
+    env: env.id, window, sections: obsSections(input, specs, r.value), ...deploys,
+    resources: [
+      ...input.apps.map((a) => ({ key: `service:${a.id}`, label: a.name, kind: "service" as const })),
+      ...(balanced ? [{ key: "loadbalancer:alb", label: "Load balancer", kind: "loadbalancer" as const }] : []),
+      ...cat.databases.map((d) => ({ key: `database:${d.id}`, label: d.id, kind: "database" as const })),
+      ...cat.caches.map((c) => ({ key: `cache:${c.id}`, label: c.id, kind: "cache" as const })),
+      ...input.hosts.map((h) => ({ key: `box:${h.id}`, label: h.name ?? h.id, kind: "box" as const })),
+    ],
+    freshness: { observedAt: r.at, staleAfterMs: staleAfter(ttl, window), source: "CloudWatch", completeness: "complete" },
   };
 }
 
-// Deploy markers (F12): ECS's own deployment events per service, with a GitHub deploy run's commit and link merged
-// in when one finished within 10 minutes. Whatever source is missing is said in deploysNote, never silently.
-async function markers(env: EnvInfo, cat: Catalog, minutes: number): Promise<{ deploys: Marker[]; deploysNote?: string }> {
-  const since = Date.now() - minutes * 60_000;
-  const list = apps(cat);
-  const notes: string[] = [];
-  const evR = await Promise.all(list.map(async (m) => ({ m, r: await settle(events(env.id, m.id)) })));
-  const ecs = evR.flatMap(({ m, r }) => (r.ok ? ecsMarkers(m.name, r.value, since) : []));
-  const evBad = evR.filter((x) => !x.r.ok);
-  if (evBad.length) notes.push(`ECS events unreadable for ${evBad.map((x) => x.m.name).join(", ")}`);
-
-  const runs: { at: number; service: string; sha: string; title: string; url: string }[] = [];
-  const repos = env.branch ? list.filter((m) => m.repo) : [];
-  if (repos.length) {
-    const classify = await settle(deployClassifier());
-    const got = await Promise.all(repos.map(async (m) => ({ m, r: await settle(recentRuns(m.repo!, env.branch!)) })));
-    const failed = got.find((x) => !x.r.ok);
-    for (const { m, r } of got) {
-      if (!r.ok || !classify.ok) continue;
-      for (const run of r.value) {
-        const at = Date.parse(run.updatedAt);
-        if (run.conclusion === "success" && at >= since && deploysTo(classify.value(run), run, env)) runs.push({ at, service: m.name, sha: run.sha, title: run.title, url: run.url });
-      }
-    }
-    if (failed && !failed.r.ok) {
-      const why = /GITHUB_TOKEN is not set|not connected/i.test(failed.r.error) ? "GITHUB_TOKEN not set" : failed.r.error;
-      notes.push(`GitHub deploy runs unavailable (${why}) — markers from ECS events only`);
-    } else if (!classify.ok) notes.push(`GitHub deploy runs not classified (${classify.error}) — markers from ECS events only`);
-  }
-  return { deploys: mergeMarkers(ecs, runs), ...(notes.length ? { deploysNote: notes.join(" · ") } : {}) };
-}
-
-// ---------- request performance: RPS, avg/p50/p90/p99, 5xx rate ----------
+// ---------- request performance: rate, errors, latency ----------
 
 async function insightsRun(cloud: Cloud, groups: string[], query: string, start: number, end: number): Promise<InsightsResult> {
   const id = await cloud.insightsStart(groups, { text: query }, start, end, 10_000);
@@ -139,213 +84,153 @@ class Unavailable extends Error {
   }
 }
 
-const SOURCE: Record<Performance["source"], string> = { alb: "CloudWatch (load balancer)", "access-logs": "Logs Insights (access logs)", none: "none" };
+const SOURCE: Record<Performance["source"], string> = {
+  alb: "CloudWatch (load balancer)", "access-logs": "Logs Insights (access logs)", none: "none",
+};
 
-export async function performance(envId: EnvName, minutesIn: number): Promise<Performance & { freshness: Freshness }> {
-  const minutes = snapMinutes(minutesIn);
-  const period = periodFor(minutes);
+// `keepMs`: how long the answer may be used, when that is longer than its window's own time.
+export async function performance(envId: EnvName, window: MetricWindow, keepMs = 0): Promise<Performance & { freshness: Freshness }> {
   const env = await envInfo(envId);
-  const ttl = perfTtlMs(minutes); // F60: a 7-day window is re-read every ~100 min, not every minute
   try {
-    const r = await cached(`perf:${env.id}:${minutes}`, ttl, () => measure(env, minutes, period));
-    return { ...r.value, freshness: { observedAt: r.at, staleAfterMs: ttl + 2 * 60_000, source: SOURCE[r.value.source], completeness: r.value.source === "none" ? "unknown" : "complete" } };
+    const r = await measure(env, window, keepMs);
+    const { at, ttl, partial, ...perf } = r;
+    return {
+      ...perf,
+      freshness: {
+        observedAt: at, staleAfterMs: staleAfter(ttl, window), source: SOURCE[perf.source],
+        completeness: perf.source === "none" ? "unknown" : partial ? "partial" : "complete", ...(partial ? { notes: [partial] } : {}),
+      },
+    };
   } catch (e) {
     if (!(e instanceof Unavailable)) throw e;
-    return { ...e.perf, freshness: { observedAt: Date.now(), staleAfterMs: ttl, source: "none", completeness: "unknown", error: e.perf.note } };
+    return { ...e.perf, freshness: { observedAt: Date.now(), staleAfterMs: 60_000, source: "none", completeness: "unknown", error: e.perf.note } };
   }
 }
 
-async function measure(env: EnvInfo, minutes: number, period: number): Promise<Performance> {
+const EVERY_MS = 5 * 60_000;
+
+// The last hour's requests per service, for the Overview. It is the landing page, so its price must not grow with who has
+// it open or how often it asks: the window moves every 5 minutes (with 2 for CloudWatch to finish it), and each window is
+// read once per environment. A failed read isn't kept.
+export async function overviewRequests(envId: EnvName): Promise<OverviewRequests> {
+  const now = Date.now();
+  const end = Math.floor((now - 2 * 60_000) / EVERY_MS) * EVERY_MS;
+  const p = await performance(envId, metricWindow(end - 60 * 60_000, end, now), EVERY_MS);
+  return {
+    env: p.env, window: p.window, source: p.source, latencyOf: p.latencyOf, ...(p.note ? { note: p.note } : {}),
+    resources: requestsByResource(p), freshness: { ...p.freshness, staleAfterMs: EVERY_MS + 2 * 60_000 },
+  };
+}
+
+const EMPTY: Requests = { bins: {}, latency: {} };
+
+// `partial`: why the numbers don't cover the whole window.
+async function measure(env: EnvInfo, window: MetricWindow, keepMs: number): Promise<Performance & { at: number; ttl: number; partial?: string }> {
   const cloud = await cloudFor(env);
   const cat = await catalog(env.id);
-  const LABELS = labels(cat);
-  const none = (note: string) => new Unavailable(toPerformance(env.id, minutes, period, "none", {}, LABELS, note));
+  const nothing = (note: string) => toPerformance({ env: env.id, window, source: "none", targets: [], requests: EMPTY, note });
   const raw = await settle(servicesOf(env.cluster, env.region));
-  if (!raw.ok) throw none(`ECS services unreadable: ${raw.error}`);
-  const targets = trafficTargets(cat, raw.value);
+  if (!raw.ok) throw new Unavailable(nothing(`ECS services unreadable: ${raw.error}`));
+  const targets = targetsOf(cat, raw.value);
+  // A service has the colour it has in the CPU chart, which lists the services in this order; further targets come after.
+  const order = apps(cat).map((m) => m.id);
+  const coloured = <T extends { service?: string }>(list: T[]) => {
+    const seen = new Set<string>();
+    let next = order.length;
+    return list.map(({ service, ...t }) => {
+      const own = service === undefined || seen.has(service) ? -1 : order.indexOf(service);
+      if (service !== undefined) seen.add(service);
+      return { ...t, ...(service === undefined ? {} : { resource: `service:${service}` }), hue: own < 0 ? next++ : own };
+    });
+  };
 
-  // Behind a load balancer: it measures every request. Each service on its own load balancer; "all" = every distinct
-  // load balancer at load balancer level, added up (R22).
+  // Behind a load balancer: it measures every request. Each target on its own load balancer; the total is every distinct
+  // load balancer as a whole, added up.
   if (targets.length) {
-    const tglb = await settle(tglbOf(env, targets.map((t) => t.tgArn)));
-    if (!tglb.ok) throw none(`load balancer lookup failed: ${tglb.error}`);
-    const a = attribute(targets, tglb.value);
-    if (!a.lbs.length) throw none("load balancer lookup found no load balancer for these target groups");
-    type K = "req" | "avg" | "p50" | "p90" | "p99" | "e5" | "rej";
-    const specs: (MetricSpec & { scope: string; k: K })[] = [];
-    const add = (scope: string, k: K, metric: string, dims: Record<string, string>, stat: MetricSpec["stat"]) =>
-      specs.push({ id: `q${specs.length}`, scope, k, namespace: "AWS/ApplicationELB", metric, dims, stat });
-    const latency = (scope: string, dims: Record<string, string>) => {
-      add(scope, "req", "RequestCount", dims, "Sum");
-      add(scope, "avg", "TargetResponseTime", dims, "Average");
-      add(scope, "p50", "TargetResponseTime", dims, "p50");
-      add(scope, "p90", "TargetResponseTime", dims, "p90");
-      add(scope, "p99", "TargetResponseTime", dims, "p99");
-      add(scope, "e5", "HTTPCode_Target_5XX_Count", dims, "Sum");
-    };
-    for (const lb of a.lbs) {
-      latency(`lb:${lb}`, { LoadBalancer: lb });
-      add(`lb:${lb}`, "rej", "HTTPCode_ELB_503_Count", { LoadBalancer: lb }, "Sum"); // answered by the ALB itself: no healthy target
-    }
-    for (const t of a.targets) if (t.lb) latency(`tg:${t.service}:${t.tg}`, { LoadBalancer: t.lb, TargetGroup: t.tg });
-    const window = lastMinutes(minutes);
-    const data = await cloud.metrics(specs, window);
-    const bySeries = new Map<string, AlbSeries>();
-    for (const sp of specs) {
-      const s = bySeries.get(sp.scope) ?? { req: [], avg: [], p50: [], p90: [], p99: [], e5: [] };
-      s[sp.k] = data[sp.id] ?? [];
-      bySeries.set(sp.scope, s);
-    }
-    // A service with several target groups: add them up like load balancers.
-    const series: Record<string, AlbSeries> = { all: mergeLbSeries(a.lbs.map((lb) => bySeries.get(`lb:${lb}`)!)) };
-    for (const svc of new Set(a.targets.filter((t) => t.lb).map((t) => t.service))) {
-      const parts = a.targets.filter((t) => t.service === svc && t.lb).map((t) => bySeries.get(`tg:${svc}:${t.tg}`)!);
-      series[svc] = parts.length === 1 ? parts[0] : mergeLbSeries(parts);
-    }
-    const unknown = a.targets.filter((t) => !t.lb).map((t) => t.label);
-    const scoped = fromAlb(series, { start: window.start, stepSec: period });
-    const notes = [a.lbs.length > 1 ? `measured by ${a.lbs.length} load balancers (CloudWatch); percentiles across them show the slowest` : "measured by the load balancer (CloudWatch)"];
-    if (unknown.length) notes.push(`${unknown.join(", ")}: load balancer unknown, not shown per service`);
-    return toPerformance(env.id, minutes, period, "alb", scoped, LABELS, notes.join(" · "));
+    const tglb = await settle(tglbOf(env, targets.flatMap((t) => t.arns)));
+    const a = attribute(targets, tglb.ok ? tglb.value : {});
+    const plan = albPlan(a.targets, a.lbs);
+    const ttl = Math.max(keepMs, metricTtlMs(window.period));
+    const r = await cached(`perf:${env.id}:${windowKey(window)}:${fingerprint(plan.specs)}`, ttl, () => readRequests(cloud, plan, window));
+    const unknown = a.targets.filter((t) => t.groups.some((g) => !g.lb));
+    const notes = [
+      a.lbs.length > 1 ? `Measured by ${a.lbs.length} load balancers. Percentiles of all requests are the slowest one's.` : "",
+      tglb.ok ? "" : `Load balancer lookup failed: ${tglb.error}.`,
+      unknown.length ? `${unknown.map((t) => t.label).join(", ")}: load balancer unknown, so only requests per task are shown.` : "",
+    ].filter(Boolean).join(" ");
+    const perf = toPerformance({
+      env: env.id, window, source: "alb", targets: coloured(a.targets.map(({ id, label, service }) => ({ id, label, service }))),
+      requests: r.value, ...(notes ? { note: notes } : {}),
+    });
+    return { ...perf, at: r.at, ttl };
   }
 
   // No load balancer: derive the same numbers from the reverse proxy's JSON access log (Caddy format).
+  const none = (note: string) => ({ ...nothing(note), at: Date.now(), ttl: 60_000 });
   const proxy = cat.ingress?.startsWith("service:") ? cat.meta.get(cat.ingress.slice(8)) : undefined;
-  if (!proxy?.logs) return toPerformance(env.id, minutes, period, "none", {}, LABELS, "no load balancer and no reverse proxy with CloudWatch logs in this environment");
-  if (!/caddy/i.test(proxy.id) && !/caddy/i.test(proxy.ecrRepo ?? "") && !proxy.proxy) return toPerformance(env.id, minutes, period, "none", {}, LABELS, "request metrics need a load balancer or Caddy JSON access logs");
-  const bin = binLabel(period);
-  // Whole, finished bins, like the load balancer's. Insights includes the last second it is given, a window doesn't.
-  const window = lastMinutes(minutes);
-  const [start, end] = [window.start, window.end - 1];
-  const stream = proxy.logs.prefix ? ` and @logStream like /^${proxy.logs.prefix.replace(/[/.]/g, "\\$&")}/` : "";
-  const base = `filter logger like /http\\.log\\.access/${stream}`;
-  const stats = "stats count(*) as n, avg(duration) as avg, pct(duration, 50) as p50, pct(duration, 90) as p90, pct(duration, 99) as p99";
+  if (!proxy?.logs) return none("no load balancer and no reverse proxy with CloudWatch logs in this environment");
+  if (!/caddy/i.test(proxy.id) && !/caddy/i.test(proxy.ecrRepo ?? "") && !proxy.proxy)
+    return none("request metrics need a load balancer or Caddy JSON access logs");
+  const ttl = Math.max(keepMs, logTtlMs(window));
+  // One scan serves a window that follows the clock until it is due again, so the key names its length, not its end; the
+  // answer carries the window it was read for. A window kept for as long as it is asked for is its own key.
+  const key = isLive(window) && !keepMs ? `last:${window.end - window.start}:${window.period}` : windowKey(window);
   try {
-    const g = [proxy.logs.group];
-    const allQuery = () => insightsRun(cloud, g, `${base} | ${stats} by bin(${bin})`, start, end);
-    // One host answering (the usual small setup): its rows ARE the total, so the separate "all" scan is skipped (F60).
-    const [byHost, errs, early] = await Promise.all([
-      insightsRun(cloud, g, `${base} | ${stats} by bin(${bin}), request.host`, start, end),
-      insightsRun(cloud, g, `${base} and status >= 500 | stats count(*) as e by bin(${bin}), request.host`, start, end),
-      cat.routes.length > 1 ? allQuery() : Promise.resolve(null),
-    ]);
-    const hosts = new Set(byHost.rows.map((r) => r["request.host"]));
-    const all = early ?? (hosts.size <= 1 ? { ...byHost, rows: byHost.rows.map(({ "request.host": _h, ...rest }) => (void _h, rest)) } : await allQuery());
-    const scoped: Scoped = fromAccessLogs(byHost.rows, all.rows, errs.rows, Object.fromEntries(cat.routes.map((r) => [r.host, r.service])), period);
-    if (!all.rows.length) return toPerformance(env.id, minutes, period, "none", {}, LABELS, `no access-log lines from ${proxy.name} — enable Caddy's JSON access log (log { format json })`);
-    return toPerformance(env.id, minutes, period, "access-logs", scoped, LABELS, `from ${proxy.name} access logs via Logs Insights`);
-  } catch (e) {
-    throw none(`access-log query failed: ${errText(e)}`);
-  }
-}
-
-// ---------- activity ----------
-
-export async function activity(envId: EnvName): Promise<ActivityItem[]> {
-  const env = await envInfo(envId);
-  const cat = await catalog(env.id);
-  const items: ActivityItem[] = [];
-  // Services with a repo, plus the declared workloads that name one (a docker compose env has no ECS services, so its
-  // CI runs on the env's branch come only from these). One entry per repo.
-  const declared = Object.values(workloadsOf(consoleConfig().config, env.id))
-    .filter((w) => w.repo)
-    .map((w) => ({ name: w.name, repo: w.repo }));
-  const repos = env.branch ? [...apps(cat).filter((m) => m.repo), ...declared].filter((m, i, all) => all.findIndex((x) => x.repo === m.repo) === i) : [];
-  const [ciR, evR, auR, cls] = await Promise.all([
-    Promise.all(repos.map((m) => settle(recentRuns(m.repo!, env.branch!).then((runs) => ({ m, runs }))))),
-    Promise.all(apps(cat).map((m) => settle(events(env.id, m.id).then((ev) => ({ m, ev }))))),
-    settle(auditLog(300, env.id)),
-    repos.length ? settle(deployClassifier()) : Promise.resolve(null),
-  ]);
-  for (const r of ciR) {
-    if (!r.ok) continue;
-    for (const run of r.value.runs) {
-      const done = run.status === "completed";
-      const deploy = cls?.ok ? deploysTo(cls.value(run), run, env) : DEPLOY_NAME.test(run.workflow);
-      items.push({
-        id: `ci-${run.id}-${run.attempt}`, at: Date.parse(run.createdAt), kind: deploy ? "deploy" : "ci", env: env.id, service: r.value.m.name,
-        tone: !done ? "info" : run.conclusion === "success" ? "ok" : run.conclusion === "failure" ? "bad" : "warn",
-        title: `${deploy ? "Deploy" : run.workflow} ${done ? run.conclusion : run.status.replace("_", " ")}`,
-        detail: `${run.sha.slice(0, 7)} · ${run.title}`, url: run.url, user: run.actor,
-      });
-    }
-  }
-  // ECS keeps up to 100 events per service; steady-state noise is dropped first, then each service keeps its newest 50 (F11).
-  const ecs: ActivityItem[] = [];
-  for (const r of evR) {
-    if (!r.ok) continue;
-    for (const e of r.value.ev) {
-      if (isSteady(e.message)) continue;
-      const bad = /fail|unable|unhealthy|rolling back|stopped .* essential/i.test(e.message);
-      ecs.push({ id: `ecs-${e.id}`, at: e.at, kind: "ecs", env: env.id, service: r.value.m.name, tone: bad ? "bad" : /completed/i.test(e.message) ? "ok" : "info", title: bad ? "ECS problem" : "ECS", detail: e.message.replace(/^\(service [^)]+\) /, "") });
-    }
-  }
-  items.push(...capPerService(ecs, 50));
-  if (auR.ok) {
-    for (const a of auR.value) {
-      if (a.phase !== "result") continue;
-      items.push({ id: `au-${a.at}-${a.target}-${a.action}`, at: a.at, kind: "action", env: env.id, service: cat.meta.get(a.target)?.name ?? a.target, tone: a.result === "ok" ? "ok" : "bad", title: `${a.action} ${a.result}`, detail: a.reason ?? a.detail, user: a.user });
-    }
-  }
-  return items.sort((a, b) => b.at - a.at).slice(0, 250);
-}
-
-// ---------- releases ----------
-
-// Promotion chain per service: envs where it runs, in order, and what each next env would receive.
-export async function releases(): Promise<ReleaseView[]> {
-  const envs = await listEnvs();
-  const overviews = new Map(await Promise.all(envs.map(async (e) => [e.id, await settle(overview(e.id, { light: true }))] as const)));
-  const cats = new Map(await Promise.all(envs.map(async (e) => [e.id, await settle(catalog(e.id))] as const)));
-  const ci = await getCi();
-  const workloads = Object.values(consoleConfig().config.workloads ?? {});
-  const rev = (v?: { properties: { items: { label: string; value: string }[] }[] }) => {
-    const td = v?.properties.flatMap((g) => g.items).find((i) => i.label === "Task definition")?.value;
-    return td ? Number(td.split(":").pop()) : undefined;
-  };
-  // One row per app service that has a repo, across every env it appears in.
-  const services = new Map<string, { name: string; repo: string; migrations: string[] }>();
-  for (const e of envs) {
-    const c = cats.get(e.id);
-    if (!c?.ok) continue;
-    for (const m of apps(c.value)) if (m.repo && !m.self && !services.has(m.id)) services.set(m.id, { name: m.name, repo: m.repo, migrations: m.migrations });
-  }
-  const out: ReleaseView[] = [];
-  for (const [id, svc] of services) {
-    const stages = envs.flatMap((e: EnvInfo) => {
-      const o = overviews.get(e.id);
-      const v = o?.ok ? o.value.services.find((x) => x.id === id) : undefined;
-      return v ? [{ env: e.id, label: e.label, protected: e.protected, sha: v.sha, revision: rev(v), state: v.state }] : [];
+    const r = await cached(
+      `perf-logs:${env.id}:${key}`, ttl, () => accessLogs(cloud, cat, { group: proxy.logs![0].group, prefix: proxy.logs![0].prefix }, window),
+    );
+    const { kept, since } = r.value;
+    if (since !== undefined && since >= r.value.window.end)
+      return none(`${proxy.name} has nothing left of this window: ${kept}`);
+    if (!r.value.requests.bins.all?.length)
+      return none(`no access-log lines from ${proxy.name} in this window. Caddy writes them with log { format json }`);
+    const perf = toPerformance({
+      env: env.id, window: r.value.window, source: "access-logs",
+      targets: coloured(r.value.hosts.map((id) => ({ id, label: labels(cat)[id] ?? id, ...(cat.meta.has(id) ? { service: id } : {}) }))),
+      requests: r.value.requests, note: `From the access log of ${proxy.name}, which has no 4xx count here.`,
     });
-    const steps: ReleaseStep[] = [];
-    for (let i = 0; i + 1 < stages.length; i++) {
-      const a = stages[i], b = stages[i + 1];
-      let step: ReleaseStep;
-      if (a.sha && b.sha && a.sha !== b.sha) {
-        // What `b` would get from `a`: base = b's commit, head = a's (ahead = new to b, behind = only on b).
-        try {
-          const cmp = (await cached(`cmp:${svc.repo}:${b.sha}:${a.sha}`, 10 * 60_000, () => ci.compare(svc.repo, b.sha!, a.sha!))).value;
-          step = releaseStep(a.env, b.env, cmp, cmp ? await migrationsChanged(svc.repo, b.sha, a.sha, svc.migrations) : { changed: "unknown", why: "compare failed" });
-        } catch (e) {
-          step = releaseStep(a.env, b.env, null, { changed: "unknown", why: compareWhy(e) });
-          step.note = `compare failed: ${errText(e)}`;
-        }
-        step.compareUrl = `https://github.com/${svc.repo}/compare/${b.sha}...${a.sha}`;
-      } else if (a.sha && a.sha === b.sha) {
-        step = { ...releaseStep(a.env, b.env, { aheadBy: 0, behindBy: 0, commits: [] }, { changed: false }) };
-      } else {
-        step = releaseStep(a.env, b.env, null, { changed: "unknown", why: "commit unknown (image tag has no git sha)" });
-        step.note = "commit unknown (image tag has no git sha)";
-      }
-      steps.push(step);
-    }
-    // F05: the same repo also runs outside ECS as a declared workload (console.config.json `workloads`).
-    const elsewhere = workloads.filter((w) => w.repo === svc.repo && !stages.some((s) => s.env === w.env));
-    const where = (w: (typeof workloads)[number]) => (w.env ? (envs.find((e) => e.id === w.env)?.label ?? w.env) : w.name);
-    const note = elsewhere.length
-      ? `ECS: ${stages.map((s) => s.label).join(", ") || "no environment"} only — ${[...new Set(elsewhere.map(where))].join(", ")} runs as a declared workload (see the cloud map)`
-      : stages.length < 2 ? `runs only in ${stages[0]?.label ?? "no environment"}` : undefined;
-    out.push({ service: id, name: svc.name, repo: svc.repo, stages, steps, ...(note ? { note } : {}) });
+    return { ...perf, ...(since === undefined ? {} : { since, partial: kept }), at: r.at, ttl };
+  } catch (e) {
+    throw new Unavailable(nothing(`access-log query failed: ${errText(e)}`));
   }
-  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// `since`: the first bucket the log still has, when that is after the window's start, and `kept`, why.
+interface AccessLogs { window: MetricWindow; since?: number; kept?: string; requests: Requests; hosts: string[] }
+
+async function accessLogs(
+  cloud: Cloud, cat: Catalog, logs: { group: string; prefix?: string }, window: MetricWindow,
+): Promise<AccessLogs> {
+  // A bucket without a line is zero only where the log still has its lines.
+  const group = await settle(cloud.logGroup(logs.group));
+  const { retentionDays: days, createdAt = 0 } = group.ok ? group.value : {};
+  const from = heldFrom(window, group.ok ? group.value : undefined);
+  const kept = !group.ok ? "how long the access log is kept couldn't be read, so the numbers start at its first line"
+    : days && createdAt < Date.now() - days * 86_400_000 ? `the access log keeps ${days} day${days === 1 ? "" : "s"}`
+    : "the access log didn't exist before";
+  const cut = (since: number) => (since > window.start ? { since, kept } : {});
+  if (from !== undefined && from >= window.end) return { window, ...cut(from), requests: EMPTY, hosts: [] };
+  const bin = binLabel(window.period);
+  // Whole, finished bins, like the load balancer's. Insights includes the last second it is given, a window doesn't.
+  const [start, end] = [from ?? window.start, window.end - 1];
+  const stream = logs.prefix ? ` and @logStream like /^${logs.prefix.replace(/[/.]/g, "\\$&")}/` : "";
+  const base = `filter logger like /http\\.log\\.access/${stream}`;
+  const stats = `stats count(*) as n, avg(duration) as avg, ${[50, 90, 95, 99].map((p) => `pct(duration, ${p}) as p${p}`).join(", ")}`;
+  const g = [logs.group];
+  const allQuery = () => insightsRun(cloud, g, `${base} | ${stats} by bin(${bin})`, start, end);
+  // One host answering (the usual small setup): its rows ARE the total, so the separate "all" scan is skipped.
+  const [byHost, errs, early] = await Promise.all([
+    insightsRun(cloud, g, `${base} | ${stats} by bin(${bin}), request.host`, start, end),
+    insightsRun(cloud, g, `${base} and status >= 500 | stats count(*) as e by bin(${bin}), request.host`, start, end),
+    cat.routes.length > 1 ? allQuery() : Promise.resolve(null),
+  ]);
+  const hosts = new Set(byHost.rows.map((r) => r["request.host"]));
+  const all = early ?? (hosts.size <= 1 ? {
+    ...byHost, rows: byHost.rows.map(({ "request.host": _h, ...rest }) => (void _h, rest)),
+  } : await allQuery());
+  const since = from ?? firstBucket(all.rows, window);
+  const bins = fromAccessLogs(
+    byHost.rows, all.rows, errs.rows, Object.fromEntries(cat.routes.map((r) => [r.host, r.service])), { ...window, start: since },
+  );
+  return { window, ...cut(since), requests: { bins, latency: {} }, hosts: Object.keys(bins).filter((k) => k !== "all").sort() };
 }

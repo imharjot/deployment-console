@@ -6,37 +6,41 @@ import "server-only";
 import { actionSpecs, checkAction, checkPower, parseActionBody, powerSpecs, type ActionContext, type RevisionFact } from "../actions.ts";
 import { CONSOLE_WRITES } from "../capability-rules.ts";
 import { LIMITS } from "../config.ts";
-import { nextSyncDelay, syncIntervalMs } from "../sync-rules.ts";
-import { periodFor } from "../metric-specs.ts";
+import { nextSyncDelay, pauseWorthTelling, syncIntervalMs } from "../sync-rules.ts";
 import { lastMinutes } from "../metric-window.ts";
 import { parseImageRef, placement } from "../discover.ts";
-import type { Freshness } from "../freshness.ts";
-import { WINDOW_MS, extendSpans, latestState, rebuild, record, reset as resetHistory, restore, uptime, type Span, type Transition } from "../history.ts";
+import { ago as ageText, type Freshness } from "../freshness.ts";
+import { HISTORY_DAYS, extendSpans, historyOf, rebuild, record, reset as resetHistory, restore, sampleCapMs, sinceIn, uptime, type Span, type Transition } from "../history.ts";
+import { arnOf } from "../inventory/arn.ts";
+import { keys } from "../inventory/types.ts";
+import { alarmSignal, buildIssues, firingAlarms, type AlarmsRead, type FiringAlarm } from "../issues.ts";
 import { mutationState } from "../mutation-core.ts";
 import { canonicalKey, parseArn } from "../mutation-keys.ts";
+import { observe, seenIn, type Alert, type Seen } from "../observation.ts";
 import {
-  GIB, VERIFIED_ACTION, VERIFIED_ACTION_SQL, autoscalingNote, ecsServicesOf, imageVerdict, joinWarning, lbDim, lbRollup, migrationsWhy, mutableTag, outsideRange, rateStat,
-  samplerStaleness, sig3, targetGroupItem, trafficPlan, trafficRates, verificationOf, verifyOutcome, withCapability, type Autoscaling, type ContainerCheck,
+  VERIFIED_ACTION, VERIFIED_ACTION_SQL, autoscalingNote, errorSpecs, imageVerdict, joinWarning, lbRollup, migrationsWhy, mutableTag, outsideRange, rateStat, requestFaults,
+  samplerStaleness, serviceOfOp, sig3, targetGroupItem, trafficPlan, trafficRates, verificationOf, verifyOutcome, withCapability, type Autoscaling, type ContainerCheck, type RequestFaults,
 } from "../overview-rules.ts";
-import { STATE_RANK, capacityState, deriveState, deriveWorkloadState, emptySummary, parseImage } from "../status.ts";
+import { revisionDiff } from "../revision-diff.ts";
+import { STATE_RANK, cacheState, capacityState, crashed, deriveState, deriveWorkloadState, emptySummary, exitText, parseImage, probeFailing, rdsState, shortfallOf, type Shortfall } from "../status.ts";
 import type { Workload } from "../console-config.ts";
 import type {
-  ActionResult, ActionSpec, AuditEntry, BoxAction, CommitInfo, Derived, EnvInfo, EnvOverview, Fetched, MetricSeries, PropertyGroup, PropertyItem,
-  OperationNote, ProbeResult, RawBox, RawCache, RawDb, RawLb, RawRevision, RawService, RawTargetHealth, ResourceView, RevisionView, Signals, State, TopoEdge, TopoNode,
+  ActionResult, ActionSpec, AuditEntry, BoxAction, CommitInfo, Derived, EnvInfo, EnvOverview, Fetched, Issue, PropertyGroup, PropertyItem,
+  OperationNote, ProbeResult, RawBox, RawCache, RawDb, RawLb, RawRevision, RawService, RawTargetHealth, RawTask, ResourceView, RevisionView, Signals, State, TopoEdge, TopoNode, Trend,
 } from "../types.ts";
 import { readAudit, recallDesired, rememberDesired } from "./audit.ts";
 import { cached, invalidate } from "./cache.ts";
-import { migrationsChanged } from "./ci.ts";
+import { BRANCH_RUNS, migrationsChanged, recentRuns } from "./ci.ts";
 import { capability } from "./capability.ts";
 import { connectionState, generation, onConnectionChange } from "./connection-state.ts";
 import { getDb, newId } from "./db.ts";
-import { catalog, consoleConfig, envInfo, inRegion, listEnvs, metaOf, servicesAt, workloadsOf, type Catalog, type ServiceMeta } from "./discovery.ts";
+import { catalog, consoleConfig, envInfo, inRegion, listEnvs, metaOf, servicesAt, unreadRegions, workloadsOf, type Catalog, type ServiceMeta } from "./discovery.ts";
 import { HttpError, errText } from "./errors.ts";
 import { mutate, onMutation, type MutationActor, type MutationEvent } from "./mutations.ts";
 import { markVerified } from "./operations.ts";
 import { lastActiveAt, onWake } from "./presence.ts";
 import { probe } from "./probes.ts";
-import { cloudFor, getCi, type Cloud, type LbConfig, type MetricSpec, type TargetHealthDetail } from "./sources.ts";
+import { cloudFor, getCi, homeRegion, type Cloud, type LbConfig, type MetricSpec, type TargetHealthDetail } from "./sources.ts";
 
 // Runs a fetch and keeps its failure as data, so one unreadable source degrades a tile instead of the whole view.
 export const settle = async <T,>(p: Promise<T>): Promise<Fetched<T>> => {
@@ -55,7 +59,19 @@ const ago = (ms?: number) => {
   if (s < 172800) return `${Math.round(s / 3600)}h ago`;
   return `${Math.round(s / 86400)}d ago`;
 };
-const when = (ms?: number) => (ms ? `${new Date(ms).toISOString().replace("T", " ").slice(0, 16)} UTC · ${ago(ms)}` : "—");
+// A moment as a property: the browser writes it, in the viewer's own time zone.
+const when = (ms?: number): { value: string; at?: number } => (ms ? { value: "", at: ms } : { value: "—" });
+function groupBy<T>(list: T[], key: (x: T) => string): Map<string, T[]> {
+  const out = new Map<string, T[]>();
+  for (const x of list) out.set(key(x), [...(out.get(key(x)) ?? []), x]);
+  return out;
+}
+// What a decoration (charts, commit titles) may hold a page up for: later than that it comes with the next poll.
+const within = <T,>(ms: number, p: Promise<T>): Promise<T | undefined> => {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<undefined>((done) => (timer = setTimeout(() => done(undefined), ms)));
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+};
 const short = (id: string, n = 12) => (id.length > n ? id.slice(0, n) : id);
 const log = (level: 40 | 50, msg: string, o: Record<string, unknown> = {}) =>
   (level === 50 ? console.error : console.warn)(JSON.stringify({ level, msg, ...o }));
@@ -67,6 +83,10 @@ type View = ResourceView;
 
 const at = (env: EnvInfo) => inRegion(env.cluster || `box/${env.host}`, env.region); // a compose env has no cluster
 const servicesRaw = (env: EnvInfo) => servicesAt(env.cluster, env.region);
+function servicesNow(env: EnvInfo) {
+  invalidate(`svc:${inRegion(env.cluster, env.region)}`);
+  return servicesRaw(env);
+}
 const hostsRaw = (env: EnvInfo) =>
   cloudFor(env).then((c) => cached(`hosts:${at(env)}`, 5_000, () => (env.kind === "compose" ? c.instances([env.host!]) : c.hosts(env.cluster)), { staleMs: 12_000 }));
 const dbsAll = (env: EnvInfo) => cloudFor(env).then((c) => cached(`dbs:${inRegion("all", env.region)}`, 10_000, () => c.databases(), { staleMs: 30_000 }));
@@ -110,11 +130,14 @@ export async function autoscalingOf(env: EnvInfo, service: string): Promise<Auto
   return (await scalableOf(env).catch(() => new Map<string, Autoscaling>())).get(service);
 }
 
-async function probeFor(env: EnvInfo, m: ServiceMeta) {
+// A page asks a health-check URL once and again with its next poll. The background sync asks a failing one twice, and so
+// does everyone for a service that wasn't up at the last look, also before a restart: one answer doesn't end an outage.
+const askTwice = (env: EnvInfo, id: string, light: boolean) => light || (seen.get(`${env.id}/service:${id}`)?.state ?? "UP") !== "UP";
+async function probeFor(env: EnvInfo, m: ServiceMeta, light: boolean) {
   if (!m.healthcheck) return undefined;
   const c = await cloudFor(env);
   if (c.probe) return c.probe(env.cluster, m.id, m.healthcheck);
-  return probe(m.healthcheck);
+  return probe(m.healthcheck, askTwice(env, m.id, light));
 }
 
 async function commitFor(repo: string | undefined, sha: string | undefined): Promise<CommitInfo | undefined> {
@@ -136,9 +159,13 @@ async function behindBy(env: EnvInfo, repo: string | undefined, sha: string | un
   }
 }
 
-// CPU sparkline for every card in one GetMetricData call per env.
+// CPU of everything on the cards, memory of the services and connections of the databases, in one GetMetricData call per
+// environment. The series ids follow the lists, so the lists are part of the cache key.
 function sparkSpecs(env: EnvInfo, services: RawService[], hosts: RawBox[], dbs: RawDb[]): MetricSpec[] {
-  const specs: MetricSpec[] = services.map((s, i) => ({ id: `s${i}`, namespace: "AWS/ECS", metric: "CPUUtilization", dims: { ClusterName: env.cluster, ServiceName: s.name }, stat: "Average" }));
+  const specs: MetricSpec[] = services.flatMap((s, i) => {
+    const of = { namespace: "AWS/ECS", dims: { ClusterName: env.cluster, ServiceName: s.name }, stat: "Average" as const };
+    return [{ ...of, id: `s${i}`, metric: "CPUUtilization" }, { ...of, id: `m${i}`, metric: "MemoryUtilization" }];
+  });
   hosts.forEach((h, i) => specs.push({ id: `h${i}`, namespace: "AWS/EC2", metric: "CPUUtilization", dims: { InstanceId: h.id }, stat: "Average" }));
   dbs.forEach((d, i) => {
     specs.push({ id: `d${i}`, namespace: "AWS/RDS", metric: "CPUUtilization", dims: { DBInstanceIdentifier: d.id }, stat: "Average" });
@@ -146,6 +173,28 @@ function sparkSpecs(env: EnvInfo, services: RawService[], hosts: RawBox[], dbs: 
   });
   return specs;
 }
+type Series = Record<string, [number, number][]>;
+const sparks = (env: EnvInfo, cloud: Cloud, services: RawService[], hosts: RawBox[], dbs: RawDb[]): Promise<Series> => {
+  const names = [services.map((x) => x.name), hosts.map((x) => x.id), dbs.map((x) => x.id)].map((l) => l.join(",")).join(";");
+  return cached(`spark:${at(env)}:${names}`, 60_000, () => cloud.metrics(sparkSpecs(env, services, hosts, dbs), lastMinutes(60)), { staleMs: CHART_STALE_MS }).then((x) => x.value);
+};
+// Charts and request rates may be this much older than their minute while a page refreshes them in the background.
+const CHART_STALE_MS = 5 * 60_000;
+
+const percent = (v: number) => `${v < 10 ? Number(v.toPrecision(2)) : Math.round(v)}%`;
+const memory = (mib: number) => (mib >= 1024 ? `${sig3(mib / 1024)} GiB` : `${mib} MiB`);
+const trend = (label: string, points: [number, number][] | undefined, text: (v: number) => string): Trend[] =>
+  points?.length ? [{ label, value: text(points[points.length - 1][1]), points: points.map((p) => sig3(p[1])) }] : [];
+
+// The CloudWatch alarms that fire in the environment's region, as CloudWatch lists them.
+const alarmsIn = (env: EnvInfo) => cloudFor(env).then((c) => cached(`alarms:${env.region}`, 60_000, () => c.alarmsFiring()));
+
+// What an environment's resources are called by an alarm, kept from its newest look so that an alarm read later, for
+// another environment of the region, still finds its resource. `refs`: resource key → inventory references.
+interface AlarmScope { accountId?: string; targetGroups: Record<string, string>; refs: Map<string, string[]> }
+const firingIn = (env: EnvInfo, scope: AlarmScope, raw: AlarmsRead): FiringAlarm[] =>
+  firingAlarms({ region: env.region, accountId: scope.accountId, home: homeRegion(), now: Date.now(), targetGroups: scope.targetGroups, ...raw });
+const alarmsOn = (scope: AlarmScope, key: string, list: FiringAlarm[]) => list.filter((a) => a.watches.some((w) => scope.refs.get(key)?.includes(w)));
 
 // ---------- capability and in-process locks on the views ----------
 
@@ -198,13 +247,13 @@ function workloadView(env: EnvInfo, id: string, w: Workload, d: Derived, p: Prob
 }
 
 function serviceView(env: EnvInfo, svc: Fetched<RawService>, m: ServiceMeta, d: Derived, routes: Catalog["routes"], names: Map<string, string>, extras: {
-  checkedAt: number; probe?: Signals["probe"]; targets?: Signals["targets"]; commit?: CommitInfo; behind?: number; spark?: number[]; locked: boolean;
+  checkedAt: number; probe?: Signals["probe"]; targets?: Signals["targets"]; commit?: CommitInfo; behind?: number; trends?: Trend[]; locked: boolean;
   autoscaling?: Autoscaling; shortfallSince?: number; operations?: OperationNote[];
 }): View {
   const name = m.id;
   const base = {
     key: `service:${name}`, kind: "service" as const, env: env.id, id: name, name: m.name, state: d.state, reasons: d.reasons,
-    checkedAt: extras.checkedAt, fetchedAt: extras.checkedAt, repo: m.repo, readOnly: m.self, infra: m.infra,
+    checkedAt: extras.checkedAt, fetchedAt: extras.checkedAt, repo: m.repo, readOnly: m.self, infra: m.infra, ...(d.signals ? { signals: d.signals } : {}),
     tabs: [...(["overview", "revisions", "variables", "events"] as const), ...(m.logs ? (["logs"] as const) : []), "metrics"] as ResourceView["tabs"],
   };
   if (!svc.ok) {
@@ -232,8 +281,8 @@ function serviceView(env: EnvInfo, svc: Fetched<RawService>, m: ServiceMeta, d: 
         { label: "Launch type", value: s.launchType },
         { label: "Cluster", value: s.cluster, mono: true },
         { label: "Service status", value: s.status },
-        { label: "Circuit breaker", value: s.circuitBreaker ? "on (auto-rollback)" : "off", tone: s.circuitBreaker ? "ok" : "warn" },
-        { label: "Created", value: when(s.createdAt) },
+        { label: "Circuit breaker", value: !s.circuitBreaker ? "off" : s.circuitBreakerRollback === false ? "on, no rollback" : "on (auto-rollback)", tone: s.circuitBreaker && s.circuitBreakerRollback !== false ? "ok" : "warn" },
+        { label: "Created", ...when(s.createdAt) },
       ],
     },
     {
@@ -242,10 +291,10 @@ function serviceView(env: EnvInfo, svc: Fetched<RawService>, m: ServiceMeta, d: 
         { label: "Task definition", value: td ? `${td.family}:${td.revision}` : "—", mono: true, edit: m.self ? undefined : "revision" },
         { label: "Image tag", value: img?.tag ?? "—", mono: true, copy: true },
         { label: "Commit", value: img?.sha ? img.sha.slice(0, 7) : "unknown (tag has no git sha)", mono: true, href: extras.commit?.url, tone: img?.sha ? undefined : "warn" },
-        ...(extras.commit ? [{ label: "Title", value: extras.commit.title }, { label: "Author", value: `${extras.commit.author} · ${ago(Date.parse(extras.commit.date))}` }] : []),
+        ...(extras.commit ? [{ label: "Title", value: extras.commit.title }, { label: "Author", value: extras.commit.author, at: Date.parse(extras.commit.date) }] : []),
         ...(extras.behind !== undefined ? [{ label: "Behind branch", value: extras.behind === 0 ? `up to date with ${env.branch}` : `${extras.behind} commit(s) behind ${env.branch}`, tone: extras.behind === 0 ? ("ok" as const) : ("warn" as const) }] : []),
         { label: "Repository", value: m.repo ? `${m.repo}${m.repoSource === "guess" ? " (matched by name)" : ""}` : "not mapped", href: m.repo ? `https://github.com/${m.repo}` : undefined, tone: m.repo ? undefined : "muted" },
-        { label: "Registered", value: when(td?.registeredAt) },
+        { label: "Registered", ...when(td?.registeredAt) },
       ],
     },
     {
@@ -253,12 +302,13 @@ function serviceView(env: EnvInfo, svc: Fetched<RawService>, m: ServiceMeta, d: 
       items: [
         { label: "Main container", value: td?.main || "—", mono: true },
         { label: "CPU units", value: td?.cpu ?? "—" },
-        { label: "Memory (hard)", value: td?.memory ? `${td.memory} MiB` : "—" },
+        // What the container is killed at: its own limit, else everything the task has.
+        td?.memoryLimit ? { label: "Memory (container limit)", value: `${td.memoryLimit} MiB` } : { label: "Memory (task)", value: td?.memory ? `${td.memory} MiB` : "—" },
         ...(td?.memoryReservation ? [{ label: "Memory (reserved)", value: `${td.memoryReservation} MiB` }] : []),
         { label: "Network mode", value: td?.networkMode ?? "—" },
         { label: "Ports", value: td?.ports.join(", ") || "—", mono: true },
         { label: "Health check", value: td?.healthcheck ?? "none", mono: true },
-        { label: "Log group", value: m.logs ? `${m.logs.group}${m.logs.prefix ? ` · ${m.logs.prefix}*` : ""}` : "no awslogs configuration", mono: true, copy: !!m.logs, tone: m.logs ? undefined : "warn" },
+        { label: "Log group", value: m.logs?.map((l) => `${l.group}${l.prefix ? ` · ${l.prefix}*` : ""}`).join(", ") ?? "no awslogs configuration", mono: true, copy: !!m.logs, tone: m.logs ? undefined : "warn" },
         ...((td?.containers.length ?? 0) > 1 ? [{ label: "Sidecars", value: td!.containers.filter((c) => c.name !== td!.main).map((c) => c.name).join(", "), mono: true }] : []),
       ],
     },
@@ -271,10 +321,15 @@ function serviceView(env: EnvInfo, svc: Fetched<RawService>, m: ServiceMeta, d: 
       items: [
         ...running.map((t) => ({
           label: `Task ${short(t.id)}`,
-          value: `${t.lastStatus} · health ${t.hasHealthcheck ? t.health : "n/a"} · started ${ago(t.startedAt)}`,
+          value: `${t.lastStatus} · health ${t.hasHealthcheck ? t.health : "n/a"}${t.startedAt ? " · started" : ""}`,
+          at: t.startedAt,
           tone: t.lastStatus === "RUNNING" && (t.health === "HEALTHY" || !t.hasHealthcheck) ? ("ok" as const) : ("warn" as const),
         })),
-        ...stopped.map((t) => ({ label: `Stopped ${short(t.id)}`, value: `${t.stoppedReason ?? "stopped"}${t.exitCode !== undefined ? ` · exit ${t.exitCode}` : ""} · ${ago(t.stoppedAt)}`, tone: "muted" as const })),
+        ...stopped.map((t) => {
+          const died = crashed(t);
+          const why = [t.stoppedReason ?? "stopped", exitText(t)].filter(Boolean).join(" · ");
+          return { label: `Stopped ${short(t.id)}`, value: why, at: t.stoppedAt, tone: died ? ("bad" as const) : ("muted" as const), ...(died && m.logs ? { href: taskLogs(env.id, name, t) } : {}) };
+        }),
         ...(s.tasks.length ? [] : [{ label: "Tasks", value: s.running > 0 ? `${s.running} running (details unavailable)` : "none", tone: "muted" as const }]),
       ],
     },
@@ -282,8 +337,9 @@ function serviceView(env: EnvInfo, svc: Fetched<RawService>, m: ServiceMeta, d: 
       title: "Deployments",
       items: s.deployments.map((x) => ({
         label: `${x.status.toLowerCase()} ${short(x.id.replace("ecs-svc/", ""), 10)}`,
-        value: `${x.rolloutState ?? "—"} · rev ${x.taskDefinition.split(":").pop()} · ${x.running}/${x.desired} running · ${ago(x.createdAt)}${x.rolloutReason ? ` · ${x.rolloutReason}` : ""}`,
-        tone: x.rolloutState === "FAILED" ? ("bad" as const) : x.rolloutState === "IN_PROGRESS" ? ("warn" as const) : undefined,
+        value: `${x.rolloutState ?? "—"} · rev ${x.taskDefinition.split(":").pop()} · ${x.running}/${x.desired} running${x.pending ? ` · ${x.pending} pending` : ""}${x.failedTasks ? ` · ${x.failedTasks} failed to start` : ""}${x.rolloutReason ? ` · ${x.rolloutReason}` : ""} · began`,
+        at: x.createdAt,
+        tone: x.rolloutState === "FAILED" || x.failedTasks ? ("bad" as const) : x.rolloutState === "IN_PROGRESS" ? ("warn" as const) : undefined,
       })),
     },
   ];
@@ -301,9 +357,9 @@ function serviceView(env: EnvInfo, svc: Fetched<RawService>, m: ServiceMeta, d: 
     stats: [
       { label: "tasks", value: `${s.running}/${s.desired}` },
       { label: "rev", value: td ? String(td.revision) : "—" },
-      { label: "mem", value: td?.memory ? `${td.memory}M` : "—" },
     ],
-    spark: extras.spark,
+    ...(extras.trends?.length ? { trends: extras.trends } : {}),
+    ...liveSince(s),
     properties,
     capacity: { desired: s.desired, running: s.running, pending: s.pending, ...(extras.shortfallSince !== undefined ? { shortfallSince: extras.shortfallSince } : {}) },
     ...(scaling ? { autoscaling: scaling } : {}),
@@ -312,11 +368,26 @@ function serviceView(env: EnvInfo, svc: Fetched<RawService>, m: ServiceMeta, d: 
   };
 }
 
+// The logs of a task that died: its last minutes.
+function taskLogs(env: string, service: string, t: RawTask): string {
+  const end = t.stoppedAt ?? Date.now();
+  const iso = (ms: number) => new Date(ms).toISOString();
+  return `/logs?${new URLSearchParams({ env, service, q: `task:${t.id}`, from: iso(end - 10 * 60_000), to: iso(end + 60_000) })}`;
+}
+
+// What ECS itself says about how long this has been running, which the console's own watching can't tell.
+function liveSince(s: RawService): Pick<View, "deployedAt" | "runningSince"> {
+  const d = s.deployments.find((x) => x.status === "PRIMARY");
+  const deployedAt = d && (d.rolloutState === "COMPLETED" ? d.updatedAt : d.rolloutState ? undefined : d.createdAt); // not while it rolls out
+  const started = s.tasks.flatMap((t) => (t.lastStatus === "RUNNING" && t.startedAt ? [t.startedAt] : []));
+  return { ...(deployedAt ? { deployedAt } : {}), ...(started.length ? { runningSince: Math.min(...started) } : {}) };
+}
+
 // What runs on a host. Compose: every declared workload. ECS: placement() of the env's tasks — tasks whose host wasn't
 // read are `unknown` (any host may have them) and their services `maybe` here: never shown as absent.
 interface OnHost { services: string[]; maybe: string[]; running: number; starting: number; unknown: number }
 
-function hostView(env: EnvInfo, h: RawBox, checkedAt: number, on: OnHost, spark?: number[]): View {
+function hostView(env: EnvInfo, h: RawBox, checkedAt: number, on: OnHost, trends: Trend[]): View {
   const placed = on.services.length;
   const compose = env.kind === "compose"; // the box runs docker compose: no ECS agent, no container instance
   // shutting-down is deliberate (a terminate), not an outage: no "down" alert while a console-created host goes away.
@@ -337,7 +408,7 @@ function hostView(env: EnvInfo, h: RawBox, checkedAt: number, on: OnHost, spark?
     ],
     placed: on.services,
     ...(on.maybe.length ? { maybePlaced: on.maybe } : {}),
-    spark,
+    ...(trends.length ? { trends } : {}),
     properties: [
       {
         title: "Instance",
@@ -349,7 +420,7 @@ function hostView(env: EnvInfo, h: RawBox, checkedAt: number, on: OnHost, spark?
           { label: "Platform", value: h.platform ?? "—" },
           { label: "Private IP", value: h.privateIp ?? "—", mono: true },
           { label: "Public IP", value: h.publicIp ?? "—", mono: true },
-          { label: "Running since", value: h.state === "running" ? when(h.launchedAt) : "—" },
+          { label: "Running since", ...when(h.state === "running" ? h.launchedAt : undefined) },
           ...(h.asg ? [{ label: "Auto Scaling group", value: h.asg, mono: true }] : []),
         ],
       },
@@ -361,17 +432,16 @@ function hostView(env: EnvInfo, h: RawBox, checkedAt: number, on: OnHost, spark?
   };
 }
 
-const DB_STATE: Record<string, State> = { available: "UP", stopped: "STOPPED", starting: "DEPLOYING", stopping: "DEPLOYING", modifying: "DEPLOYING", "backing-up": "UP", rebooting: "DEPLOYING", upgrading: "DEPLOYING" };
 const ENGINE: Record<string, string> = { postgres: "PostgreSQL", "aurora-postgresql": "Aurora PostgreSQL", mysql: "MySQL", "aurora-mysql": "Aurora MySQL", mariadb: "MariaDB", "sqlserver-se": "SQL Server", oracle: "Oracle" };
 const ENGINE_SHORT: Record<string, string> = { postgres: "Postgres", "aurora-postgresql": "Aurora Postgres", mysql: "MySQL", "aurora-mysql": "Aurora MySQL", mariadb: "MariaDB", "sqlserver-se": "SQL Server", oracle: "Oracle" };
 
-function dbView(env: EnvInfo, d: RawDb, checkedAt: number, spark?: number[]): View {
-  const state = DB_STATE[d.status] ?? "DOWN";
+function dbView(env: EnvInfo, d: RawDb, checkedAt: number, trends: Trend[]): View {
+  const { state, reasons } = rdsState(d.status);
   return {
-    key: `database:${d.id}`, kind: "database", env: env.id, id: d.id, name: ENGINE[d.engine] ?? d.engine, subtitle: d.id, state, reasons: [`status ${d.status}`], checkedAt, fetchedAt: checkedAt,
+    key: `database:${d.id}`, kind: "database", env: env.id, id: d.id, name: ENGINE[d.engine] ?? d.engine, subtitle: d.id, state, reasons, checkedAt, fetchedAt: checkedAt,
     // Cards print "<value> <label>": "Postgres 17.6 · db.r6g.large · 100 GiB disk" (F39); RDS storage is in GiB (F70).
-    stats: [{ label: d.engineVersion, value: ENGINE_SHORT[d.engine] ?? d.engine }, { label: "", value: d.instanceClass }, { label: "disk", value: `${d.storageGb} GiB` }],
-    spark,
+    stats: [{ label: d.engineVersion, value: ENGINE_SHORT[d.engine] ?? d.engine }, { label: "", value: d.instanceClass }, ...(d.aurora ? [] : [{ label: "disk", value: `${d.storageGb} GiB` }])],
+    ...(trends.length ? { trends } : {}),
     properties: [
       {
         title: "Database",
@@ -380,7 +450,7 @@ function dbView(env: EnvInfo, d: RawDb, checkedAt: number, spark?: number[]): Vi
           { label: "Identifier", value: d.id, mono: true, copy: true },
           { label: "Engine", value: `${d.engine} ${d.engineVersion}` },
           { label: "Instance class", value: d.instanceClass },
-          { label: "Storage", value: `${d.storageGb} GiB` },
+          ...(d.aurora ? [] : [{ label: "Storage", value: `${d.storageGb} GiB` }]), // Aurora's volume is the cluster's and grows by itself
           { label: "Multi-AZ", value: d.multiAz ? "yes" : "no" },
           { label: "Endpoint", value: d.endpoint ? `${d.endpoint}${d.port ? `:${d.port}` : ""}` : "—", mono: true, copy: true },
           ...(d.aurora ? [{ label: "Aurora cluster", value: d.aurora, mono: true }] : []),
@@ -393,11 +463,11 @@ function dbView(env: EnvInfo, d: RawDb, checkedAt: number, spark?: number[]): Vi
 }
 
 function cacheView(env: EnvInfo, c: RawCache, checkedAt: number): View {
-  const state: State = c.status === "available" ? "UP" : ["creating", "modifying", "snapshotting"].includes(c.status) ? "DEPLOYING" : "DEGRADED";
+  const { state, reasons } = cacheState(c.status);
   const engine = c.engine === "valkey" ? "Valkey" : c.engine === "memcached" ? "Memcached" : "Redis";
   return {
-    key: `cache:${c.id}`, kind: "cache", env: env.id, id: c.id, name: engine, subtitle: c.id, state, checkedAt, fetchedAt: checkedAt, readOnly: true, tabs: ["overview"],
-    reasons: [`status ${c.status}`],
+    key: `cache:${c.id}`, kind: "cache", env: env.id, id: c.id, name: engine, subtitle: c.id, state, checkedAt, fetchedAt: checkedAt, readOnly: true, tabs: ["overview", "metrics"],
+    reasons,
     stats: [
       ...(c.engineVersion ? [{ label: c.engineVersion, value: engine }] : []),
       { label: "", value: c.nodeType ?? "—" },
@@ -453,7 +523,7 @@ function lbView(env: EnvInfo, lb: RawLb, state: LbState, svcByTg: Map<string, st
           { label: "DNS name", value: lb.dns, mono: true, copy: true },
           { label: "Scheme / type", value: `${lb.scheme} · ${lb.type}` },
           { label: "Availability zones", value: lb.azs.join(", ") || "—" },
-          { label: "Created", value: when(lb.createdAt) },
+          { label: "Created", ...when(lb.createdAt) },
           ...(others ? [{ label: "Other load balancers", value: `${others} more in front of this environment's services (traffic totals include them)`, tone: "muted" as const }] : []),
         ],
       },
@@ -503,7 +573,7 @@ function lbView(env: EnvInfo, lb: RawLb, state: LbState, svcByTg: Map<string, st
 }
 
 // Topology: discovered resources + declared externals + the load balancer; edges from discovery (inferred + declared).
-function topology(cat: Catalog | undefined, services: ResourceView[], infra: ResourceView[], lb: LbState | null, rates: { services: Record<string, number>; total?: number }) {
+function topology(cat: Catalog | undefined, services: ResourceView[], infra: ResourceView[], lb: LbState | null, rates: Rates | undefined) {
   const nodes: TopoNode[] = [];
   const has = new Set<string>();
   const add = (n: TopoNode) => {
@@ -527,19 +597,19 @@ function topology(cat: Catalog | undefined, services: ResourceView[], infra: Res
   }
   for (const e of edges) {
     const svc = e.from === "lb:alb" && e.to.startsWith("service:") ? e.to.slice("service:".length) : undefined;
-    const perMin = svc !== undefined ? (Object.hasOwn(rates.services, svc) ? rates.services[svc] : undefined) : e.to === "lb:alb" ? rates.total : undefined;
-    if (perMin !== undefined) e.rate = { value: sig3(perMin), unit: "req/min" };
+    const perMin = svc !== undefined ? (rates && Object.hasOwn(rates.services, svc) ? rates.services[svc] : undefined) : e.to === "lb:alb" ? rates?.total : undefined;
+    if (rates && perMin !== undefined) e.rate = { value: sig3(perMin), unit: "req/min", from: rates.from, to: rates.to };
   }
   return { nodes, edges };
 }
 
 export interface OverviewOptions {
-  light?: boolean; // states only: no metrics, commits, compare, autoscaling or operations (used by the background sampler)
+  light?: boolean; // states and failing requests only: no charts, commits, compare, autoscaling or operations (the background sampler)
 }
 
 // ---------- shared state (globalThis: the sampler runs in the instrumentation bundle, routes in another) ----------
 
-type Transition0 = { env: EnvInfo; r: ResourceView; previous: State };
+type Transition0 = { env: EnvInfo; r: ResourceView; previous: State; alert?: Alert };
 // An action as notify.ts and the live event stream see it; fired from onMutation for every mutate() caller.
 type ActionEvent = {
   env: Pick<EnvInfo, "id" | "label" | "protected"> & { region?: string };
@@ -554,17 +624,26 @@ interface SamplerState {
   prunedAt?: number;
   timer?: ReturnType<typeof setTimeout>;
   nextAt?: number; // when the next background sync is due; undefined = paused until someone uses the console
+  failed?: number; // syncs in a row with a part that couldn't be read
+  pausedAt?: number; // the last sync before the pause it is in
+  lastPause?: { from: number; to: number }; // the last time nothing was watched for longer than usual, and no alert sent
   pending?: number; // changes still waiting to be verified after the last tick
   current?: Promise<void>; // the tick in progress, for syncNow() to join
   tickNow?: () => Promise<void>;
 }
 interface Shared {
-  latest: Map<string, EnvOverview>;
+  latest: Map<string, EnvOverview>; // env → its newest look, whoever made it: the page, an agent or the sampler
   transitions: ((t: Transition0) => void)[];
   actions: ((e: ActionEvent) => void)[];
-  sampled?: Map<string, number>; // env → when the sampler last read it (R21)
-  spans?: Map<string, Span[]>; // env → when the sampler was observing it (persisted, for uptime after a restart)
-  shortfall?: Map<string, number>; // "<env>/<service>" → first sight of running < desired without a rollout (R11)
+  sampled?: Map<string, number>; // env → when that look began
+  seen?: Map<string, Seen>; // "<env>/<key>" → the last state that counted, for transitions and alerts
+  alarmsRead?: Map<string, { value: AlarmsRead; at: number }>; // region → the alarms that fire, as last read
+  alarmScopes?: Map<string, AlarmScope>; // env → what they are matched with
+  traffic?: Map<string, TrafficRead>; // env → the request counts CloudWatch last answered with
+  spans?: Map<string, Span[]>; // env → when it was watched (persisted, for uptime after a restart)
+  spansSaved?: Map<string, number>; // env → when those were last written
+  short?: Map<string, Shortfall>; // "<env>/<service>" → running < desired without a rollout, since its first sight
+  starts?: Map<string, number>; // "<env>/<key>" → first sight of a stopped service asked to run again, until it is up
   restoring?: Map<string, Promise<void>>; // env → its state history restored from the console DB (once per process)
   bridged?: boolean;
   sampler?: SamplerState;
@@ -573,20 +652,27 @@ const fresh = (): Shared => ({ latest: new Map(), transitions: [], actions: [] }
 const shared: Shared = ((globalThis as { __consoleShared?: Shared }).__consoleShared ??= fresh());
 const latest = shared.latest;
 const sampled = (shared.sampled ??= new Map());
+const seen: Map<string, Seen> = (shared.seen ??= new Map());
+const alarmsRead: NonNullable<Shared["alarmsRead"]> = (shared.alarmsRead ??= new Map());
+const alarmScopes: Map<string, AlarmScope> = (shared.alarmScopes ??= new Map());
+const trafficRead: Map<string, TrafficRead> = (shared.traffic ??= new Map());
 const spans = (shared.spans ??= new Map());
-const shortfalls = (shared.shortfall ??= new Map());
+const spansSaved = (shared.spansSaved ??= new Map());
+const shortfalls: Map<string, Shortfall> = (shared.short ??= new Map());
+const starts: Map<string, number> = (shared.starts ??= new Map());
 const restoring = (shared.restoring ??= new Map());
 // A new AWS connection: the overviews, observed spans, shortfalls and state histories in memory describe the previous
 // one. History is restored again from the console DB, where connection.ts has forgotten the previous account's rows.
 onConnectionChange("console", () => {
-  latest.clear();
-  sampled.clear();
-  spans.clear();
-  shortfalls.clear();
-  restoring.clear();
+  for (const m of [latest, sampled, seen, alarmsRead, alarmScopes, trafficRead, spans, spansSaved, shortfalls, starts, restoring]) m.clear();
   resetHistory();
 });
 export const latestOverview = (env: string) => latest.get(env);
+// The last state a resource was known to be in, through reads that fail; undefined: not watched (any more).
+export const knownState = (env: string, key: string): State | undefined => {
+  const s = seen.get(`${env}/${key}`);
+  return s?.state === "UNKNOWN" ? s.before : s?.state;
+};
 // Subscribers get an unsubscribe function (the live event stream subscribes per connection). Removal replaces the
 // array, so a broadcast already iterating the old one is never disturbed.
 export const onTransition = (f: (t: Transition0) => void) => {
@@ -620,27 +706,72 @@ if (!shared.bridged) {
   });
 }
 
-// When a service's shortfall began (R11); cleared when it is full again or a rollout runs (that has its own clock).
+// When a service's shortfall began, from one look to the next.
 function shortfallSince(env: EnvInfo, s: RawService, seenAt: number): number | undefined {
   const k = `${env.id}/${s.name}`;
-  const rollout = s.deployments.some((d) => d.rolloutState === "IN_PROGRESS");
-  if (s.desired > 0 && s.running < s.desired && !rollout) {
-    if (!shortfalls.has(k)) shortfalls.set(k, seenAt);
-    return shortfalls.get(k);
-  }
-  shortfalls.delete(k);
-  return undefined;
+  const now = shortfallOf(shortfalls.get(k), s, seenAt, sampleCapMs());
+  if (now) shortfalls.set(k, now);
+  else shortfalls.delete(k);
+  return now?.since;
 }
 
-// Records a resource's state; a change is persisted to state_changes so uptime and "since" survive a restart.
-function noteState(env: EnvInfo, key: string, state: State, t: number) {
-  const k = `${env.id}/${key}`;
-  const prev = latestState(k);
-  record(k, state, t);
-  if (prev === state || latestState(k) !== state) return;
+// When a service that was stopped was first seen asked to run again, until it has been up: its start is no outage.
+function startedAt(env: EnvInfo, s: RawService, seenAt: number): number | undefined {
+  const k = `${env.id}/service:${s.name}`;
+  if (s.desired === 0) return void starts.delete(k);
+  if (seen.get(k)?.state === "STOPPED" && !starts.has(k)) starts.set(k, seenAt);
+  return starts.get(k);
+}
+
+// ---------- one published look per environment ----------
+
+// Everyone who reads an environment ends here, so the header, the pages, uptime and the alerts are made from the same
+// look. Nothing in here waits, so two reads that finish together can't both report the same change. A look that began
+// before the published one is dropped: it knows less, and would tell the story backwards.
+function publish(env: EnvInfo, o: EnvOverview, at: number, extra: { idle: ReadonlySet<string>; alarms?: { value: AlarmsRead; at: number }; scope: AlarmScope; traffic?: TrafficRead }) {
+  if (at <= (sampled.get(env.id) ?? 0)) return;
+  latest.set(env.id, o);
+  sampled.set(env.id, at);
+  // What couldn't be read keeps its last answer: a problem isn't over because the console can't look.
+  if (extra.alarms && extra.alarms.at >= (alarmsRead.get(env.region)?.at ?? 0)) alarmsRead.set(env.region, extra.alarms);
+  alarmScopes.set(env.id, extra.scope);
+  if (extra.traffic) trafficRead.set(env.id, extra.traffic);
+  watched(env.id, at);
+  const views = [...o.services, ...o.infra].filter((r) => r.id !== "?"); // "?" stands for a list that couldn't be read
+  for (const r of views) {
+    const k = `${env.id}/${r.key}`;
+    const change = record(k, r.state, at, !extra.idle.has(r.key));
+    if (change) keepState(env.id, r.key, r.state, at, change.exact, !extra.idle.has(r.key));
+    const { next, previous, alert } = observe(seen.get(k), r.state, at);
+    seen.set(k, next);
+    if (previous === undefined) continue;
+    for (const f of shared.transitions) {
+      try {
+        f({ env, r, previous, ...(alert ? { alert } : {}) });
+      } catch {
+        // listeners never break a read
+      }
+    }
+  }
+  // What is no longer there has nothing left to recover from. After a partial read, absence proves nothing: that time is
+  // unknown in its history, not a continuation of the last state.
+  const here = new Set(views.map((r) => `${env.id}/${r.key}`));
+  for (const k of seen.keys()) {
+    if (!k.startsWith(`${env.id}/`) || here.has(k)) continue;
+    if (o.freshness?.completeness === "complete") seen.delete(k);
+    else {
+      const change = record(k, "UNKNOWN", at);
+      if (change) keepState(env.id, k.slice(env.id.length + 1), "UNKNOWN", at, change.exact, true);
+    }
+  }
+}
+
+// A change of state is persisted, so uptime, "since" and an open incident survive a restart. exact: the console watched
+// it happen; serving: false while a deployment leaves nothing running.
+function keepState(env: string, key: string, state: State, at: number, exact: boolean, serving: boolean) {
   void getDb()
-    .then((db) => db.run("INSERT INTO state_changes (id, env, rkey, state, at) VALUES (?, ?, ?, ?, ?)", [newId(), env.id, key, state, t]))
-    .catch((e) => log(40, "state history: could not persist a transition", { env: env.id, key, err: errText(e) }));
+    .then((db) => db.run("INSERT INTO state_changes (id, env, rkey, state, at, exact, serving) VALUES (?, ?, ?, ?, ?, ?, ?)", [newId(), env, key, state, at, Number(exact), Number(serving)]))
+    .catch((e) => log(40, "state history: could not persist a transition", { env, key, err: errText(e) }));
 }
 
 // ---------- operations shown on the service cards (accepted → verified) ----------
@@ -653,6 +784,7 @@ interface OpRow {
   region: string | null;
   targets: string;
   params: string | null;
+  result?: string | null;
   state: string;
   verify: string | null;
   error: string | null;
@@ -676,16 +808,16 @@ async function recentOperations(env: EnvInfo, now: number): Promise<Map<string, 
   const out = new Map<string, OperationNote[]>();
   for (const r of rows) {
     if (!VERIFIED_ACTION.test(r.action)) continue;
-    for (const s of ecsServicesOf(parseJson<{ keys?: unknown }>(r.targets)?.keys)) {
-      if (s.region !== env.region || s.cluster !== env.cluster) continue;
-      const list = out.get(s.service) ?? [];
-      list.push({
-        id: r.id, action: r.action, actor: r.actor, at: Number(r.created_at),
-        verification: r.state === "outcome_unknown" ? "unknown" : verificationOf(r.verify),
-        ...(r.state === "outcome_unknown" || r.verify === "failed" ? { detail: r.error ?? undefined } : {}),
-      });
-      out.set(s.service, list);
-    }
+    if (r.action === "env.update" && r.env !== env.id) continue; // made in another environment that shares the secret
+    const s = serviceOfOp(r.action, parseJson(r.targets), env.cluster);
+    if (!s || s.region !== env.region || s.cluster !== env.cluster) continue;
+    const list = out.get(s.service) ?? [];
+    list.push({
+      id: r.id, action: r.action, actor: r.actor, at: Number(r.created_at),
+      verification: r.state === "outcome_unknown" ? "unknown" : verificationOf(r.verify),
+      ...(r.state === "outcome_unknown" || r.verify === "failed" ? { detail: r.error ?? undefined } : {}),
+    });
+    out.set(s.service, list);
   }
   return out;
 }
@@ -702,19 +834,24 @@ export async function overview(envId: string, opts: OverviewOptions = {}): Promi
   const now = Date.now();
   const env = await envInfo(envId);
   const cloud = await cloudFor(env);
-  const catR = await settle(catalog(env.id));
-  const cat = catR.ok ? catR.value : undefined;
   const ec2 = env.kind === "ec2" || env.kind === "mixed";
   const compose = env.kind === "compose"; // no ECS services: its apps are config workloads on one EC2 box
   const boxed = ec2 || compose;
-  const [svcsR, hostsR, dbsR, cachesR, scalR, opsR] = await Promise.all([
+  await restoreEnv(env); // what an earlier process wrote comes first: this look is compared with it
+  // Independent reads go out together; the databases and caches wait only for the catalog that says whether there are any.
+  const catP = settle(catalog(env.id));
+  const ofCatalog = <T,>(some: (c: Catalog) => unknown[], read: () => Promise<T>) => catP.then((c) => (c.ok && some(c.value).length ? settle(read()) : undefined));
+  const [catR, svcsR, hostsR, dbsR, cachesR, alarmsR, scalR, opsR] = await Promise.all([
+    catP,
     settle(servicesRaw(env)),
-    boxed ? settle(hostsRaw(env)) : Promise.resolve(undefined),
-    cat?.databases.length ? settle(dbsAll(env)) : Promise.resolve(undefined),
-    cat?.caches.length ? settle(cachesAll(env)) : Promise.resolve(undefined),
-    opts.light ? Promise.resolve(undefined) : settle(scalableOf(env)),
-    opts.light ? Promise.resolve(undefined) : settle(recentOperations(env, now)),
+    boxed ? settle(hostsRaw(env)) : undefined,
+    ofCatalog((c) => c.databases, () => dbsAll(env)),
+    ofCatalog((c) => c.caches, () => cachesAll(env)),
+    settle(alarmsIn(env)),
+    opts.light ? undefined : settle(scalableOf(env)),
+    opts.light ? undefined : settle(recentOperations(env, now)),
   ]);
+  const cat = catR.ok ? catR.value : undefined;
   const svcAll = svcsR.ok ? svcsR.value.value : [];
   const svcAt = svcsR.ok ? svcsR.value.at : now;
   const metas = new Map(await Promise.all(svcAll.map(async (s) => [s.name, await metaOf(env, s)] as const)));
@@ -726,41 +863,76 @@ export async function overview(envId: string, opts: OverviewOptions = {}): Promi
   const caches = cachesR?.ok ? cachesR.value.value.filter((c) => cacheIds.has(c.id)) : (cat?.caches ?? []);
   const names = new Map([...metas.values()].map((m) => [m.id, m.name]));
   const notes: string[] = [];
-  for (const [what, r] of [["catalog", catR], ["hosts", hostsR], ["databases", dbsR], ["caches", cachesR]] as const) if (r && !r.ok) notes.push(`${what}: ${r.error}`);
+  for (const [what, r] of [["catalog", catR], ["hosts", hostsR], ["databases", dbsR], ["caches", cachesR], ["alarms", alarmsR]] as const) if (r && !r.ok) notes.push(`${what}: ${r.error}`);
 
-  // Services on EC2 capacity are "parked", not down, when the capacity itself is off.
-  const box: Fetched<RawBox | null> | undefined = !boxed || !hostsR ? undefined : !hostsR.ok ? hostsR : { ok: true, value: hosts.length === 1 ? hosts[0] : hosts.find((h) => h.state === "running") ?? hosts[0] ?? null };
+  // Services on EC2 capacity are "parked", not down, when the capacity itself is off, and starting when all of it has only
+  // just started: the host that has run longest speaks for them.
+  const oldest = hosts.filter((h) => h.state === "running").sort((a, b) => (a.launchedAt ?? 0) - (b.launchedAt ?? 0))[0];
+  const box: Fetched<RawBox | null> | undefined = !boxed || !hostsR ? undefined : !hostsR.ok ? hostsR : { ok: true, value: oldest ?? hosts[0] ?? null };
 
-  const spark = opts.light
-    ? ({ ok: false, error: "light" } as Fetched<Record<string, [number, number][]>>)
-    : await settle(cached(`spark:${at(env)}`, 60_000, () => cloud.metrics(sparkSpecs(env, svcList, hosts, dbs), lastMinutes(60))).then((r) => r.value));
-  const sparkOf = (id: string) => (spark.ok ? spark.value[id]?.map((p) => sig3(p[1])) : undefined);
-
-  // Target health once per target group, for the tiles and the load balancer (F58).
+  // The rest needs the services and nothing else, so it all starts now: target health once per target group, for the
+  // tiles and the load balancer; the health checks; the load balancers and what they counted; the charts.
   const tgs = [...new Set(svcList.flatMap((s) => s.targetGroupArns))];
-  const th = tgs.length ? await settle(targetHealthOf(env, tgs)) : undefined;
-  const healthByTg = new Map((th?.ok ? th.value.value : []).map((h) => [h.targetGroupArn, h]));
+  const thP = tgs.length ? settle(targetHealthOf(env, tgs)) : Promise.resolve(undefined);
+  const probes = svcList.map((s) => settle(probeFor(env, metas.get(s.name)!, !!opts.light)));
+  const tglbP = tgs.length ? settle(tglbOf(env, tgs)) : Promise.resolve(undefined);
+  const trafficP = tglbP.then((r): Promise<Fetched<TrafficRead>> => settle(!r ? Promise.resolve({ at: now }) : r.ok ? traffic(env, cloud, svcList, r.value, !!opts.light) : Promise.reject(new Error(r.error))));
+  const lbP = tglbP.then(async (r) => {
+    const arn = r?.ok ? primaryLb(r.value, tgs) : undefined;
+    return arn ? { arn, cfg: await settle(lbConfigOf(env, arn)) } : undefined;
+  });
+  const sparkP = opts.light ? Promise.resolve(undefined) : settle(sparks(env, cloud, svcList, hosts, dbs));
 
-  const services = await Promise.all(
-    svcList.map(async (raw, idx) => {
+  const th = await thP;
+  const healthByTg = new Map((th?.ok ? th.value.value : []).map((h) => [h.targetGroupArn, h]));
+  // The background sync has time to wait for what CloudWatch counted; a page takes it with its next poll instead.
+  const [sparkR, trafficR] = await Promise.all([within(DECORATION_MS, sparkP), opts.light ? trafficP : within(DECORATION_MS, trafficP)]);
+  const spark = sparkR?.ok ? sparkR.value : {};
+  // Not answered (in time): the last answer stands, and when that is older than one a page may be given anyway, or
+  // CloudWatch refused, nobody can say that no requests fail.
+  const measured = trafficR?.ok ? trafficR.value : trafficRead.get(env.id);
+  const measuredAge = measured ? now - measured.at : Infinity;
+  if (trafficR && !trafficR.ok) notes.push(`failing requests: ${trafficR.error}`);
+  else if (!trafficR && measuredAge > TRAFFIC_MS + CHART_STALE_MS) notes.push("failing requests: CloudWatch hasn't answered yet");
+
+  // The cached list can be older than the health checks and still show the task a deployment has stopped since. A failure is
+  // judged by the tasks there are now, or every restart that stops the old task first would raise an alert.
+  const probed = await Promise.all(probes);
+  const failsNow = (s: RawService, p: (typeof probed)[number]) =>
+    (p.ok && probeFailing({ probe: p.value })) || s.targetGroupArns.some((a) => healthByTg.get(a)?.healthy === 0);
+  const overtaken = svcList.some((s, i) => s.deployments.some((d) => d.rolloutState === "IN_PROGRESS") && failsNow(s, probed[i]));
+  const reread = overtaken ? await settle(servicesNow(env)) : undefined;
+  const newer = new Map(reread?.ok ? reread.value.value.map((s) => [s.name, s]) : []);
+
+  const idle = new Set<string>(); // keys of services a deployment leaves without anything running
+  const deploying = new Set<string>(); // names of services that are starting or being replaced
+  const services: View[] = await Promise.all(
+    svcList.map(async (listed, idx) => {
+      const raw = newer.get(listed.name) ?? listed;
+      const readAt = reread?.ok && raw !== listed ? reread.value.at : svcAt;
       const m = metas.get(raw.name)!;
       const runtime: Fetched<RawService> = { ok: true, value: raw };
-      const probeR = await settle(probeFor(env, m));
+      const probeR = probed[idx];
       const targets = raw.targetGroupArns.length ? raw.targetGroupArns.map((a) => healthByTg.get(a)).filter((x): x is TargetHealthDetail => !!x) : undefined;
       const signals: Signals = {
         runtime,
         probe: !m.healthcheck ? undefined : probeR.ok ? probeR.value : { url: m.healthcheck, pass: false, consecutiveFailures: 1, error: probeR.error },
         targets: th?.ok ? targets : undefined,
         box: raw.launchType === "EC2" ? box : undefined,
-        fetchedAt: svcAt,
+        fetchedAt: readAt,
       };
-      const since = shortfallSince(env, raw, svcAt);
-      let d = deriveState(signals, now, { shortfallSince: since });
-      if (raw.targetGroupArns.length && th && !th.ok) d = { state: d.state === "UP" ? "UNKNOWN" : d.state, reasons: [...d.reasons, `load balancer: ${th.error}`] };
+      const since = shortfallSince(env, raw, readAt);
+      let d = deriveState(signals, now, { shortfallSince: since, startedAt: startedAt(env, raw, readAt) });
+      if (d.state === "UP") starts.delete(`${env.id}/service:${raw.name}`);
+      if (d.state === "DEPLOYING") deploying.add(raw.name);
+      if (d.serving === false) idle.add(`service:${raw.name}`);
+      if (raw.targetGroupArns.length && th && !th.ok) d = { ...d, state: d.state === "UP" ? "UNKNOWN" : d.state, reasons: [...d.reasons, `load balancer: ${th.error}`] };
       const sha = raw.taskDef ? parseImage(raw.taskDef.image).sha : undefined;
-      const [commit, behind] = opts.light ? [undefined, undefined] : await Promise.all([commitFor(m.repo, sha), behindBy(env, m.repo, sha)]);
+      const [commit, behind] = opts.light ? [undefined, undefined] : await Promise.all([within(COMMIT_MS, commitFor(m.repo, sha)), within(COMMIT_MS, behindBy(env, m.repo, sha))]);
+      const mib = raw.launchType === "FARGATE" ? Number(raw.taskDef?.memory) : 0; // on EC2 the percentage is of what the task reserves
       return serviceView(env, runtime, m, d, cat?.routes ?? [], names, {
-        checkedAt: svcAt, probe: signals.probe, targets: signals.targets, commit, behind, spark: sparkOf(`s${idx}`), locked: held(ecsKey(env, raw.name)),
+        checkedAt: readAt, probe: signals.probe, targets: signals.targets, commit, behind, locked: held(ecsKey(env, raw.name)),
+        trends: [...trend("CPU", spark[`s${idx}`], percent), ...trend("Memory", spark[`m${idx}`], (v) => `${percent(v)}${mib ? ` of ${memory(mib)}` : ""}`)],
         autoscaling: raw.scalable ?? (scalR?.ok ? scalR.value.get(raw.name) : undefined), shortfallSince: since, operations: opsR?.ok ? opsR.value.get(raw.name) : undefined,
       });
     }),
@@ -770,14 +942,16 @@ export async function overview(envId: string, opts: OverviewOptions = {}): Promi
     const hostsAt = hostsR?.ok ? hostsR.value.at : now;
     const views = await Promise.all(
       workloads.map(async ([id, w]) => {
-        const p = w.healthcheck ? await settle(probe(w.healthcheck)) : undefined;
+        const p = w.healthcheck ? await settle(probe(w.healthcheck, askTwice(env, id, !!opts.light))) : undefined;
         const result = !p || !w.healthcheck ? undefined : p.ok ? p.value : { url: w.healthcheck, pass: false, consecutiveFailures: 1, error: p.error };
-        return workloadView(env, id, w, deriveWorkloadState(box ?? { ok: true, value: null }, result), result, hostsAt);
+        const d = deriveWorkloadState(box ?? { ok: true, value: null }, result, now);
+        if (d.serving === false) idle.add(`service:${id}`);
+        return workloadView(env, id, w, d, result, hostsAt);
       }),
     );
     services.push(...views);
   }
-  if (!svcsR.ok) services.push({ key: "service:?", kind: "service", env: env.id, id: "?", name: "Services", subtitle: env.cluster, state: "UNKNOWN", reasons: [svcsR.error], checkedAt: now, stats: [], properties: [], actions: [], tabs: ["overview"], readOnly: true });
+  if (!svcsR.ok) services.push(unreadView(env, "service", "Services", env.cluster, svcsR.error, now));
   services.sort((a, b) => Number(!!(metas.get(a.id)?.infra ?? a.infra)) - Number(!!(metas.get(b.id)?.infra ?? b.infra)) || a.name.localeCompare(b.name));
 
   const infra: View[] = [];
@@ -795,68 +969,74 @@ export async function overview(envId: string, opts: OverviewOptions = {}): Promi
     };
   };
   const composeOn: OnHost = { services: services.map((s) => s.key), maybe: [], running: 0, starting: 0, unknown: 0 };
-  hosts.forEach((h, i) => infra.push(hostView(env, h, hostsAt, compose ? composeOn : onHost(h.id), sparkOf(`h${i}`))));
-  if (hostsR && !hostsR.ok) infra.push({ key: "box:?", kind: "box", env: env.id, id: "?", name: "EC2 hosts", subtitle: env.cluster || env.host || "", state: "UNKNOWN", reasons: [hostsR.error], checkedAt: now, stats: [], properties: [], actions: [], tabs: ["overview"], readOnly: true });
-  const dbAt = dbsR?.ok ? dbsR.value.at : now;
-  for (const d of dbs) {
-    const v = dbView(env, d, dbAt, sparkOf(`d${dbs.indexOf(d)}`));
-    const conn = sparkOf(`c${dbs.indexOf(d)}`)?.at(-1);
-    if (conn !== undefined) v.stats = [...v.stats, { label: "conn", value: String(Math.round(conn)) }];
-    if (dbsR && !dbsR.ok) v.reasons = [...v.reasons, `stale: ${dbsR.error}`];
-    infra.push(v);
+  hosts.forEach((h, i) => infra.push(hostView(env, h, hostsAt, compose ? composeOn : onHost(h.id), trend("CPU", spark[`h${i}`], percent))));
+  if (hostsR && !hostsR.ok) infra.push(unreadView(env, "box", "EC2 hosts", env.cluster || env.host || "", hostsR.error, now));
+  // A list that couldn't be read now keeps its tiles from the last discovery, as unknown and with that time; one that
+  // couldn't be read then either is one tile saying so (none may be shown although there are some).
+  const kept = (v: View, r: Fetched<unknown> | undefined): View => (r && !r.ok ? { ...v, state: "UNKNOWN", reasons: [`couldn't be read: ${r.error}`], checkedAt: cat!.at, fetchedAt: cat!.at } : v);
+  const readAt = (r: Fetched<{ at: number }> | undefined) => (r?.ok ? r.value.at : now);
+  dbs.forEach((d, i) => infra.push(kept(dbView(env, d, readAt(dbsR), [...trend("CPU", spark[`d${i}`], percent), ...trend("Connections", spark[`c${i}`], (v) => String(Math.round(v)))]), dbsR)));
+  for (const c of caches) infra.push(kept(cacheView(env, c, readAt(cachesR)), cachesR));
+  for (const [kind, name, why] of [["database", "Databases", cat?.unread.databases], ["cache", "Caches", cat?.unread.caches]] as const) {
+    if (!why) continue;
+    infra.push(unreadView(env, kind, name, env.region, why, cat!.at));
+    notes.push(`${name.toLowerCase()}: ${why}`);
   }
-  for (const c of caches) infra.push(cacheView(env, c, cachesR?.ok ? cachesR.value.at : now));
 
   // Load balancer: target groups rolled up with the desired counts of their services (F01: a parked service's empty
   // group is idle, not down), its listeners from lbConfig per ARN, traffic per own ALB (R22).
   let lb: LbState | null = null;
-  let rates: { services: Record<string, number>; total?: number } = { services: {} };
+  let lbArn: string | undefined;
   if (tgs.length) {
-    const tglbR = await settle(tglbOf(env, tgs));
+    const tglbR = (await tglbP)!;
     const tglb = tglbR.ok ? tglbR.value : {};
     if (!tglbR.ok) notes.push(`load balancer lookup: ${tglbR.error}`);
     if (!th!.ok) {
       lb = { state: "UNKNOWN", reasons: [th!.error], internet: true };
       notes.push(`target health: ${th!.error}`);
     } else {
-      const roll = lbRollup(svcList, th!.value.value);
+      const roll = lbRollup(svcList.map((s) => ({ ...s, deploying: deploying.has(s.name) })), th!.value.value);
       lb = { state: roll.state, reasons: [roll.reason], internet: true };
     }
-    if (!opts.light) rates = await settle(traffic(env, cloud, svcList, tglb)).then((r) => (r.ok ? r.value : { services: {} }));
-    const primary = primaryLb(tglb, tgs);
-    const health = new Map<string, TargetHealthDetail>(healthByTg);
-    let full: RawLb | undefined;
-    let lbAt = now;
-    if (primary) {
-      const cfgR = await settle(lbConfigOf(env, primary));
-      if (cfgR.ok) {
-        const cfg = cfgR.value.value;
-        // Every group on this load balancer is listed: the services' groups are read already, the others once (cached).
-        const extra = cfg.targetGroups.map((g) => g.arn).filter((a) => !healthByTg.has(a));
-        const more = extra.length ? await settle(targetHealthOf(env, extra)) : undefined;
-        for (const h of more?.ok ? more.value.value : []) health.set(h.targetGroupArn, h);
-        full = { ...cfg, targetGroups: cfg.targetGroups.map((g) => ({ ...g, targets: health.get(g.arn)?.targets ?? [] })) };
-        lbAt = cfgR.value.at;
-      } else notes.push(`load balancer: ${cfgR.error}`);
-    }
-    if (full) {
+    const primary = await lbP;
+    lbArn = primary?.arn;
+    if (primary && !primary.cfg.ok) notes.push(`load balancer: ${primary.cfg.error}`);
+    if (primary?.cfg.ok) {
+      const { value: cfg, at: cfgAt } = primary.cfg.value;
+      const health = new Map<string, TargetHealthDetail>(healthByTg);
+      // Every group on this load balancer is listed: the services' groups are read already, the others once (cached).
+      const extra = cfg.targetGroups.map((g) => g.arn).filter((a) => !healthByTg.has(a));
+      const more = extra.length ? await settle(targetHealthOf(env, extra)) : undefined;
+      for (const h of more?.ok ? more.value.value : []) health.set(h.targetGroupArn, h);
+      const full: RawLb = { ...cfg, targetGroups: cfg.targetGroups.map((g) => ({ ...g, targets: health.get(g.arn)?.targets ?? [] })) };
       lb.internet = full.scheme === "internet-facing";
       const svcByTg = new Map(svcList.flatMap((s) => s.targetGroupArns.map((a) => [a, s.name] as [string, string])));
       const desiredByTg = new Map<string, number>();
       for (const s of svcList) for (const a of new Set(s.targetGroupArns)) desiredByTg.set(a, (desiredByTg.get(a) ?? 0) + s.desired);
-      const others = new Set(Object.values(tglb).filter((a) => a && a !== primary)).size;
-      infra.unshift(lbView(env, full, lb, svcByTg, names, health, desiredByTg, rates.total, Math.min(lbAt, th?.ok ? th.value.at : now), others));
+      const others = new Set(Object.values(tglb).filter((a) => a && a !== primary.arn)).size;
+      infra.unshift(lbView(env, full, lb, svcByTg, names, health, desiredByTg, measured?.value?.rates.total, Math.min(cfgAt, th?.ok ? th.value.at : now), others));
     }
   }
 
-  // History: record every state (changes are persisted, after this process restored what an earlier one wrote);
-  // attach uptime to full views.
-  // Read for an AWS connection that has since been switched away from: answered, never recorded.
-  if (generation() === born) {
-    await restoreEnv(env);
-    for (const r of [...services, ...infra]) noteState(env, r.key, r.state, now);
+  // What else says something is wrong: alarms on what they watch, and requests that fail.
+  const home = homeRegion();
+  const account = env.clusterArn?.split(":")[4] ?? "";
+  const refs = new Map<string, string[]>([
+    ...svcList.map((s) => [`service:${s.name}`, [keys.ecsService(env.cluster, s.name, env.region, home)]] as [string, string[]]),
+    ...hosts.map((h) => [`box:${h.id}`, [arnOf.ec2Instance(env.region, account, h.id)]] as [string, string[]]),
+    ...dbs.map((d) => [`database:${d.id}`, [arnOf.rdsDb(env.region, account, d.id), ...(d.aurora ? [arnOf.rdsCluster(env.region, account, d.aurora)] : [])]] as [string, string[]]),
+    ...caches.map((c) => [`cache:${c.id}`, [arnOf.elasticacheRg(env.region, account, c.id), ...[c.id, ...(c.memberClusters ?? [])].map((id) => arnOf.elasticacheCluster(env.region, account, id))]] as [string, string[]]),
+    ...(lbArn ? [["loadbalancer:alb", [lbArn]] as [string, string[]]] : []),
+  ]);
+  const scope: AlarmScope = { accountId: account || undefined, refs, targetGroups: Object.fromEntries(svcAll.flatMap((s) => s.targetGroupArns.map((a) => [a, keys.ecsService(env.cluster, s.name, env.region, home)]))) };
+  const alarms = alarmsR.ok ? firingIn(env, scope, alarmsR.value.value) : [];
+  const faults = measured?.value?.faults;
+  const asOf = measuredAge > TRAFFIC_MS + CHART_STALE_MS ? `, read ${ageText(measuredAge)}` : "";
+  for (const r of [...services, ...infra]) {
+    const fault = r.kind === "service" ? faults?.services[r.id] : r.kind === "loadbalancer" && lbArn ? faults?.lbs[lbArn] : undefined;
+    const signals = [...alarmsOn(scope, r.key, alarms).map(alarmSignal), ...(fault ? [{ source: "requests" as const, text: `${fault.text}${asOf}` }] : []), ...(r.signals ?? [])];
+    if (signals.length) r.signals = signals;
   }
-  if (!opts.light) for (const r of [...services, ...infra]) r.uptime = uptime(`${env.id}/${r.key}`, now);
 
   const summary = emptySummary();
   for (const r of [...services, ...infra]) summary[r.state]++;
@@ -871,7 +1051,7 @@ export async function overview(envId: string, opts: OverviewOptions = {}): Promi
     ...(svcsR.ok ? {} : { error: svcsR.error, refreshFailedAt: now }),
     ...(notes.length ? { notes } : {}),
   };
-  return {
+  const out: EnvOverview = {
     env: env.id,
     region: env.region,
     checkedAt: Math.min(svcAt, now),
@@ -884,18 +1064,34 @@ export async function overview(envId: string, opts: OverviewOptions = {}): Promi
     infra,
     summary,
     source: cloud.kind,
-    topology: topology(cat, services, infra, lb, rates),
+    topology: topology(cat, services, infra, lb, measured?.value?.rates),
     freshness,
   };
+  // Read for an AWS connection that has since been switched away from: answered, never published.
+  if (generation() === born) publish(env, out, now, { idle, alarms: alarmsR.ok ? alarmsR.value : undefined, scope, traffic: trafficR?.ok ? trafficR.value : undefined });
+  if (!opts.light) for (const r of [...services, ...infra]) r.uptime = uptime(`${env.id}/${r.key}`, now);
+  return out;
 }
 
-// ALB requests per minute per service and for the env's load balancers (R22): each target group on its own ALB.
-async function traffic(env: EnvInfo, cloud: Cloud, raw: RawService[], tglb: Record<string, string>) {
+const DECORATION_MS = 1_500; // charts and request rates
+const COMMIT_MS = 300; // commit titles and how far a branch is ahead
+
+// A list that couldn't be read, as one tile: nobody should take its absence for "there are none".
+const unreadView = (env: EnvInfo, kind: View["kind"], name: string, subtitle: string, error: string, at: number): View => ({
+  key: `${kind}:?`, kind, env: env.id, id: "?", name, subtitle, state: "UNKNOWN", reasons: [`couldn't be read: ${error}`], checkedAt: at, stats: [], properties: [], actions: [], tabs: ["overview"], readOnly: true,
+});
+
+// ALB requests per minute per service and for the env's load balancers, each target group on its own ALB, and
+// which of them fail. A page may get numbers some minutes old while newer ones are fetched; the background sync asks.
+type Rates = ReturnType<typeof trafficRates>;
+interface TrafficRead { value?: { rates: Rates; faults: RequestFaults }; at: number } // no value: nothing to measure
+const TRAFFIC_MS = 60_000;
+async function traffic(env: EnvInfo, cloud: Cloud, raw: RawService[], tglb: Record<string, string>, wait: boolean): Promise<TrafficRead> {
   const plan = trafficPlan(raw, tglb);
-  if (!plan.specs.length) return { services: {} };
+  if (!plan.specs.length) return { at: Date.now() };
   const key = plan.specs.map((s) => s.dims.TargetGroup ?? s.dims.LoadBalancer).join(",");
-  const data = (await cached(`rates:${at(env)}:${key}`, 60_000, () => cloud.metrics(plan.specs, lastMinutes(15)))).value;
-  return trafficRates(plan, data);
+  const r = await cached(`rates:${at(env)}:${key}`, TRAFFIC_MS, () => cloud.metrics([...plan.specs, ...errorSpecs(plan)], lastMinutes(15)), wait ? {} : { staleMs: CHART_STALE_MS });
+  return { value: { rates: trafficRates(plan, r.value, r.at), faults: requestFaults(plan, r.value, r.at) }, at: r.at };
 }
 
 export const worstState = (o: EnvOverview): State =>
@@ -908,29 +1104,68 @@ export const worstState = (o: EnvOverview): State =>
 export const SAMPLER_INTERVAL_MS = 30_000;
 const syncMs = () => syncIntervalMs(process.env);
 const SAMPLER_CONCURRENCY = 4;
-const STATE_HISTORY_DAYS = 14;
 
-// How fresh the sampler's view of an env is (R21): /api/envs and /api/issues mark it stale (worst UNKNOWN) when the
-// sampler hasn't read it for samplerStaleIntervals sync intervals — including while it's paused because nobody is using
-// the console: that view is honestly "not synced since …" until the next request wakes it.
+const paused = (st: SamplerState | undefined) => !!st && !st.running && st.nextAt === undefined && st.lastTickAt !== undefined;
+
+// How old the last look at an env is, whoever made it: /api/envs and /api/issues mark it stale (worst UNKNOWN)
+// after samplerStaleIntervals sync intervals without one — including while monitoring is paused because nobody uses the
+// console: that view is honestly "last checked …" until the next request wakes it.
 export function samplerStatus(envId: string, now = Date.now()): { sampledAt?: number; stale: boolean; reason?: string } {
-  // A sampler started by an older copy of this module (before a restart) leaves only its overviews: their checkedAt.
-  const sampledAt = sampled.get(envId) ?? latest.get(envId)?.checkedAt;
-  const startedAt = shared.sampler?.startedAt ?? ((globalThis as { __consoleSampler?: unknown }).__consoleSampler ? sampledAt : undefined);
-  const s = samplerStaleness({ sampledAt, startedAt, now, intervalMs: syncMs(), intervals: LIMITS.samplerStaleIntervals });
+  const sampledAt = sampled.get(envId);
+  const s = samplerStaleness({ sampledAt, startedAt: shared.sampler?.startedAt, now, intervalMs: syncMs(), intervals: LIMITS.samplerStaleIntervals, paused: paused(shared.sampler) });
   return { ...(sampledAt !== undefined ? { sampledAt } : {}), ...s };
 }
 
-export function samplerHealth(): { startedAt?: number; lastTickAt?: number; lastTickMs?: number; running: boolean; nextAt?: number; intervalMs: number; pending: number } {
+// When the background sync last ran and runs next, and the last time nothing was watched. Not how old an environment's
+// state is: an open page reads it in between (samplerStatus).
+export function samplerHealth(): {
+  startedAt?: number; lastTickAt?: number; lastTickMs?: number; running: boolean; nextAt?: number; intervalMs: number; pending: number;
+  paused: boolean; pausedAt?: number; lastPause?: { from: number; to: number };
+} {
   const s = shared.sampler;
-  const base = { intervalMs: syncMs(), pending: s?.pending ?? 0 };
-  return s ? { ...base, startedAt: s.startedAt, lastTickAt: s.lastTickAt, lastTickMs: s.lastTickMs, running: s.running, nextAt: s.nextAt } : { ...base, running: false };
+  const base = { intervalMs: syncMs(), pending: s?.pending ?? 0, paused: paused(s) };
+  return s ? { ...base, startedAt: s.startedAt, lastTickAt: s.lastTickAt, lastTickMs: s.lastTickMs, running: s.running, nextAt: s.nextAt, pausedAt: s.pausedAt, lastPause: s.lastPause } : { ...base, running: false };
 }
 
-// Background sampler: records states so uptime, alerts and "AWS accepted → verified" don't depend on who has a page
-// open. Its pace follows src/lib/sync-rules.ts: every CONSOLE_SYNC_MINUTES while someone uses the console, every 30 s
+// Everything that needs attention right now (GET /api/issues, issues.list). readStale: look at an environment nobody has
+// looked at lately instead of only saying so.
+export async function currentIssues(o: { readStale?: boolean } = {}): Promise<Issue[]> {
+  const envs = await listEnvs();
+  if (o.readStale) await Promise.allSettled(envs.filter((e) => samplerStatus(e.id).stale || !latest.has(e.id)).map((e) => overview(e.id, { light: true })));
+  const now = Date.now();
+  // The alarms are read per region, by whichever environment is looked at: they are matched with every one's resources here.
+  const shown = new Set<string>();
+  const all = new Map<string, FiringAlarm>();
+  const looks = envs.map((env) => {
+    const [o, scope, raw] = [latest.get(env.id), alarmScopes.get(env.id), alarmsRead.get(env.region)?.value];
+    const alarms = scope && raw ? firingIn(env, scope, raw) : [];
+    for (const a of alarms) all.set(a.arn, a);
+    const lit = (r: ResourceView): ResourceView => {
+      const mine = scope ? alarmsOn(scope, r.key, alarms) : [];
+      for (const a of mine) shown.add(a.arn);
+      return { ...r, signals: [...mine.map(alarmSignal), ...(r.signals ?? []).filter((s) => s.source !== "alarm")] };
+    };
+    return { env, status: samplerStatus(env.id, now), overview: o && { services: o.services.map(lit), infra: o.infra.map(lit) } };
+  });
+  // On nothing any environment shows: known once every environment of the region was looked at.
+  const loose = [...all.values()].filter((a) => !shown.has(a.arn) && envs.every((e) => e.region !== a.region || alarmScopes.has(e.id)));
+  const issues = buildIssues(looks, await hostIssues().catch(() => []), loose, (env, key) => {
+    const { since, seenSince } = uptime(`${env}/${key}`, now);
+    return { ...(since !== undefined ? { since } : {}), ...(seenSince !== undefined ? { seenSince } : {}) };
+  });
+  // Regions that have not named their clusters since the console started: nobody knows what is wrong there. One entry.
+  const lost = unreadRegions().filter((x) => !envs.some((e) => e.region === x.region));
+  if (lost.length) {
+    const reasons = lost.map((x) => `the environments in ${x.region} couldn't be listed: ${x.error}`);
+    issues.push({ env: "", envLabel: lost.length === 1 ? "Region" : "Regions", protected: false, key: "regions", kind: "region", name: lost.map((x) => x.region).join(", "), state: "UNKNOWN", source: "state", reasons, href: "/settings/environments" });
+  }
+  return issues;
+}
+
+// Background sampler: reads every environment so uptime, alerts and "AWS accepted → verified" don't depend on who has a
+// page open. Its pace follows src/lib/sync-rules.ts: every CONSOLE_SYNC_MINUTES while someone uses the console, every 30 s
 // while a change waits to be verified, paused otherwise (the proxy's markActive() wakes it). Light mode keeps it to
-// describes and probes (no CloudWatch metrics, no GitHub). One tick at a time, four environments at a time; failures
+// describes, probes and the request counts that tell failing requests (no charts, no GitHub). One tick at a time, four environments at a time; failures
 // are logged, never swallowed. Paused time is "not observed" in uptime, never counted as down.
 export function startSampler() {
   const g = globalThis as { __consoleSampler?: unknown };
@@ -942,7 +1177,7 @@ export function startSampler() {
     if (st.timer) clearTimeout(st.timer);
     st.timer = undefined;
     st.nextAt = delay === null ? undefined : Date.now() + delay;
-    if (delay === null) return;
+    if (delay === null) return void (st.pausedAt ??= Date.now());
     st.timer = setTimeout(() => void tick(), delay);
     st.timer.unref?.();
   };
@@ -950,6 +1185,8 @@ export function startSampler() {
     if (st.current) return st.current; // one at a time: a wake or "Refresh now" joins the sync in progress
     st.running = true;
     const t0 = Date.now();
+    st.lastPause = pauseWorthTelling(st.pausedAt, t0, syncMs()) ?? st.lastPause;
+    st.pausedAt = undefined;
     st.current = (async () => {
       try {
         await sampleOnce(st);
@@ -960,7 +1197,7 @@ export function startSampler() {
         st.current = undefined;
         st.lastTickAt = Date.now();
         st.lastTickMs = st.lastTickAt - t0;
-        arm(nextSyncDelay({ lastActiveAt: lastActiveAt(), pending: st.pending ?? 0, intervalMs: syncMs(), now: Date.now() }));
+        arm(nextSyncDelay({ lastActiveAt: lastActiveAt(), pending: st.pending ?? 0, failed: st.failed ?? 0, intervalMs: syncMs(), now: Date.now() }));
       }
     })();
     return st.current;
@@ -981,7 +1218,7 @@ export function startSampler() {
 // "Refresh now": drop the cached AWS reads and run a full background sync, waiting for it (a sync already running is
 // joined, not repeated). The route rate-limits it.
 export async function syncNow(): Promise<{ syncedAt: number }> {
-  for (const prefix of ["svc:", "hosts:", "dbs:", "caches:", "tgh:", "lb:", "revs:", "events:", "discovery:", "runs:"]) invalidate(prefix);
+  for (const prefix of ["svc:", "hosts:", "dbs:", "caches:", "alarms:", "rates:", "tgh:", "lb:", "revs:", "events:", "discovery:", "runs:"]) invalidate(prefix);
   const st = shared.sampler;
   if (st?.tickNow) await st.tickNow();
   return { syncedAt: st?.lastTickAt ?? Date.now() };
@@ -1002,12 +1239,14 @@ async function sampleOnce(st: SamplerState) {
     return;
   }
   const queue = [...envs];
+  let whole = true;
   await Promise.allSettled(
     Array.from({ length: Math.min(SAMPLER_CONCURRENCY, queue.length) }, async () => {
-      for (let env = queue.shift(); env; env = queue.shift()) await sampleEnv(env);
+      for (let env = queue.shift(); env; env = queue.shift()) if (!(await sampleEnv(env))) whole = false;
     }),
   );
   if (generation() !== born) return; // switched mid-tick: the next tick starts on the new connection
+  st.failed = whole ? 0 : (st.failed ?? 0) + 1;
   // R23: hosts launched for a cluster that never joined it (provision.ts); never allowed to stop the sampler. Imported
   // when needed: provision.ts imports this module.
   try {
@@ -1022,50 +1261,40 @@ async function sampleOnce(st: SamplerState) {
   if (!st.prunedAt || Date.now() - st.prunedAt > 3600_000) {
     st.prunedAt = Date.now();
     await getDb()
-      .then((db) => db.run("DELETE FROM state_changes WHERE at < ?", [Date.now() - STATE_HISTORY_DAYS * 86_400_000]))
+      // The newest row of a resource stays however old it is: it says what state it was last known in, and since when.
+      .then((db) => db.run("DELETE FROM state_changes WHERE at < ? AND at < (SELECT MAX(t.at) FROM state_changes t WHERE t.env = state_changes.env AND t.rkey = state_changes.rkey)", [Date.now() - HISTORY_DAYS * 86_400_000]))
       .catch((e) => log(40, "sampler: could not prune state history", { err: errText(e) }));
   }
 }
 
-async function sampleEnv(env: EnvInfo) {
-  const born = generation();
+// Reads one environment (overview() publishes what it finds); false when a part of it couldn't be read.
+async function sampleEnv(env: EnvInfo): Promise<boolean> {
   try {
     const o = await overview(env.id, { light: true });
-    if (generation() !== born) return;
-    const t = Date.now();
-    const prev = latest.get(env.id);
-    latest.set(env.id, o);
-    sampled.set(env.id, t);
-    observed(env.id, t);
-    if (!prev) return;
-    for (const r of [...o.services, ...o.infra]) {
-      const was = [...prev.services, ...prev.infra].find((x) => x.key === r.key)?.state;
-      if (!was || was === r.state) continue;
-      for (const f of shared.transitions) {
-        try {
-          f({ env, r, previous: was });
-        } catch {
-          // listeners never break the sampler
-        }
-      }
-    }
+    // What ECS forgets (events, finished deployments) is kept from here. Imported when needed: changes.ts imports this module.
+    await import("./changes.ts").then((c) => c.recordEnv(env)).catch((e) => log(40, "sampler: ECS events not kept", { env: env.id, err: errText(e) }));
+    return o.freshness?.completeness === "complete";
   } catch (e) {
     log(40, "sampler: env overview failed", { env: env.id, err: errText(e) });
+    return false;
   }
 }
 
-// The spans during which the sampler observed an env, persisted so a restart can tell observed time from downtime.
-function observed(envId: string, t: number) {
-  const next = extendSpans(spans.get(envId) ?? [], t, LIMITS.samplerStaleIntervals * syncMs());
+// The spans during which an env was watched, persisted so a restart can tell watched time from downtime: at most once a
+// minute, because an open page reads every 10 seconds.
+function watched(envId: string, t: number) {
+  const next = extendSpans(spans.get(envId) ?? [], t, sampleCapMs());
   spans.set(envId, next);
+  if (t - (spansSaved.get(envId) ?? 0) < 60_000) return;
+  spansSaved.set(envId, t);
   void getDb()
     .then((db) => db.run("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [`observed:${envId}`, JSON.stringify(next)]))
     .catch((e) => log(40, "state history: could not persist observed spans", { env: envId, err: errText(e) }));
 }
 
-// After a restart: rebuild the last two hours of an env's resource histories from state_changes and the spans the
-// sampler observed it, once per process and before this process records anything for it (so its first sample isn't
-// mistaken for a change).
+// After a restart: rebuild an env's resource histories, last known states and open incidents from state_changes and the
+// spans it was watched, once per process and before this process publishes anything for it (so its first look isn't
+// mistaken for a change, and one that is a change is reported).
 function restoreEnv(env: EnvInfo): Promise<void> {
   let p = restoring.get(env.id);
   if (!p) {
@@ -1075,26 +1304,35 @@ function restoreEnv(env: EnvInfo): Promise<void> {
   return p;
 }
 
+interface StateRow { rkey: string; state: State; at: number; exact: number | null; serving: number | null }
+const transitionOf = (r: StateRow): Transition => ({ at: Number(r.at), state: r.state, exact: Number(r.exact) === 1, ...(r.serving !== null && Number(r.serving) === 0 ? { serving: false } : {}) });
+
 async function restoreHistory(env: EnvInfo) {
   const born = generation();
   const db = await getDb();
   const now = Date.now();
-  const start = now - WINDOW_MS;
   const saved = parseJson<Span[]>((await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", [`observed:${env.id}`]))?.value);
   const envSpans = Array.isArray(saved) ? saved.filter((s) => Array.isArray(s) && s.length === 2 && s.every((n) => typeof n === "number")) : [];
+  const rows = await db.all<StateRow>("SELECT rkey, state, at, exact, serving FROM state_changes WHERE env = ? ORDER BY at", [env.id]);
   if (generation() !== born) return; // the AWS connection changed meanwhile: these rows may be the previous account's
   if (envSpans.length && !spans.has(env.id)) spans.set(env.id, envSpans);
-  const rows = await db.all<{ rkey: string; state: State; at: number }>(
-    `SELECT s.rkey, s.state, s.at FROM state_changes s WHERE s.env = ? AND (s.at >= ? OR s.at = (SELECT MAX(t.at) FROM state_changes t WHERE t.env = s.env AND t.rkey = s.rkey AND t.at < ?)) ORDER BY s.at`,
-    [env.id, start, start],
-  );
-  if (generation() !== born) return;
-  const byKey = new Map<string, Transition[]>();
-  for (const r of rows) byKey.set(r.rkey, [...(byKey.get(r.rkey) ?? []), [Number(r.at), r.state]]);
-  for (const [rkey, list] of byKey) {
-    const last = list[list.length - 1];
-    restore(`${env.id}/${rkey}`, rebuild(list, envSpans, now), [last[1], last[0]]);
+  for (const [rkey, list] of groupBy(rows, (r) => r.rkey)) {
+    const k = `${env.id}/${rkey}`;
+    const changes = list.map(transitionOf);
+    restore(k, rebuild(changes, envSpans, now), sinceIn(changes), changes.at(-1));
+    const last = seenIn(changes);
+    if (last && !seen.has(k)) seen.set(k, last);
   }
+}
+
+// One resource's state over the last hours (GET /api/overview/history): the share of the watched time it was good, and
+// every change with whether the console saw it happen.
+export async function stateHistory(envId: string, key: string, hours: number) {
+  const env = await envInfo(envId);
+  await restoreEnv(env); // the watched spans
+  const rows = await (await getDb()).all<StateRow>("SELECT rkey, state, at, exact, serving FROM state_changes WHERE env = ? AND rkey = ? ORDER BY at", [env.id, key]);
+  if (!rows.length) throw new HttpError(404, `nothing is known about "${key}" in ${env.id}`);
+  return historyOf(rows.map(transitionOf), spans.get(env.id) ?? [], Date.now(), hours * 3600_000);
 }
 
 // "AWS accepted" → verified (REVIEW): ECS operations of the last hour whose service is steady on the new state are
@@ -1103,20 +1341,20 @@ async function restoreHistory(env: EnvInfo) {
 async function verifyOperations(envs: EnvInfo[]): Promise<number> {
   const now = Date.now();
   const rows = await (await getDb()).all<OpRow>(
-    `SELECT id, action, actor, env, region, targets, params, state, verify, error, created_at FROM operations WHERE state = 'succeeded' AND verify IS NULL AND created_at > ? AND ${VERIFIED_ACTION_SQL} ORDER BY created_at LIMIT 100`,
+    `SELECT id, action, actor, env, region, targets, params, result, state, verify, error, created_at FROM operations WHERE state = 'succeeded' AND verify IS NULL AND created_at > ? AND ${VERIFIED_ACTION_SQL} ORDER BY created_at LIMIT 100`,
     // Not before the current AWS account (or home region) took over: an earlier one's same-named services aren't these.
     [Math.max(now - 3600_000, connectionState().scope?.since ?? 0)],
   );
   let waiting = 0;
   for (const r of rows) {
     if (!VERIFIED_ACTION.test(r.action)) continue;
-    const target = ecsServicesOf(parseJson<{ keys?: unknown }>(r.targets)?.keys)[0];
+    const target = serviceOfOp(r.action, parseJson(r.targets), envs.find((e) => e.id === r.env)?.cluster);
     const env = target && envs.find((e) => e.region === target.region && e.cluster === target.cluster);
     if (!target || !env) continue; // nothing this console can check: never holds the 30-second pace
     waiting++;
     const list = await settle(servicesRaw(env));
     const svc = list.ok ? list.value.value.find((s) => s.name === target.service) : null;
-    const v = verifyOutcome({ action: r.action, createdAt: Number(r.created_at), params: parseJson<Record<string, unknown>>(r.params) }, svc, now);
+    const v = verifyOutcome({ action: r.action, createdAt: Number(r.created_at), params: parseJson<Record<string, unknown>>(r.params), result: parseJson<Record<string, unknown>>(r.result) }, svc, now);
     if (v.result === "verified") await markVerified(r.id, true);
     else if (v.result === "failed") await markVerified(r.id, false, v.detail);
     if (v.result === "verified" || v.result === "failed") waiting--;
@@ -1152,23 +1390,36 @@ const essentials = (r: RawRevision, main?: string) => {
   return list.length ? list : [{ name: main ?? "main", image: r.image }];
 };
 
-// Does a container's image exist (R24)? Only ECR can be asked: one DescribeImages per image ref (cached 60 s). An image
-// in another account's registry isn't checked.
-async function checkImage(env: EnvInfo, cloud: Cloud, c: { name: string; image: string }, revArn: string): Promise<ContainerCheck> {
-  const p = parseImageRef(c.image);
-  const ref = { container: c.name, image: c.image, ecr: p.ecr, repository: p.repository, tag: p.tag, digest: p.digest };
-  if (!p.ecr) return { ref, found: null };
-  const account = p.registry.split(".")[0];
-  const own = parseArn(revArn)?.account;
-  if (own && account !== own) return { ref, error: `registry of account ${account}, not checked` };
-  try {
-    const what = p.digest ? { digest: p.digest } : { tag: p.tag ?? "latest" };
-    // Registry-qualified, so the repository is read in its own registry's region.
-    const found = (await cached(`img:${p.registry}/${p.repository}:${p.digest ?? p.tag}`, 60_000, () => cloud.imageExists(`${p.registry}/${p.repository}`, what))).value;
-    return { ref, found };
-  } catch (e) {
-    return { ref, error: errText(e) };
-  }
+// Do these revisions' images still exist? One question to ECR per repository for all of them, kept 5 min; a switch
+// asks again. Only ECR can be asked, and an image in another account's registry isn't checked.
+async function imageChecks(cloud: Cloud, revs: { arn: string; containers: { name: string; image: string }[] }[]): Promise<ContainerCheck[][]> {
+  const refs = revs.map((r) =>
+    r.containers.map((c) => {
+      const p = parseImageRef(c.image);
+      return { p, own: parseArn(r.arn)?.account, ref: { container: c.name, image: c.image, ecr: p.ecr, repository: p.repository, tag: p.tag, digest: p.digest } };
+    }),
+  );
+  const foreign = (x: (typeof refs)[number][number]) => !!x.own && x.p.registry.split(".")[0] !== x.own;
+  const what = (x: (typeof refs)[number][number]) => x.p.digest ?? x.p.tag ?? "latest";
+  // Registry-qualified, so a repository is read in its own registry's region.
+  const byRepo = groupBy(refs.flat().filter((x) => x.p.ecr && !foreign(x)), (x) => `${x.p.registry}/${x.p.repository}`);
+  const found = new Map(
+    await Promise.all(
+      [...byRepo].map(async ([repo, list]) => {
+        const wanted = [...new Map(list.map((x) => [what(x), x.p.digest ? { digest: x.p.digest } : { tag: x.p.tag ?? "latest" }])).entries()];
+        const r = await settle(cached(`img:${repo}:${wanted.map(([k]) => k).join(",")}`, 5 * 60_000, () => cloud.imagesExist(repo, wanted.map(([, ref]) => ref))));
+        return [repo, r.ok ? { ok: true as const, value: new Map(wanted.map(([k], i) => [k, r.value.value[i]])) } : r] as const;
+      }),
+    ),
+  );
+  return refs.map((list) =>
+    list.map((x): ContainerCheck => {
+      if (!x.p.ecr) return { ref: x.ref, found: null };
+      if (foreign(x)) return { ref: x.ref, error: `registry of account ${x.p.registry.split(".")[0]}, not checked` };
+      const r = found.get(`${x.p.registry}/${x.p.repository}`)!;
+      return r.ok ? { ref: x.ref, found: r.value.get(what(x)) ?? null } : { ref: x.ref, error: r.error };
+    }),
+  );
 }
 
 // The digest each container of the live revision actually runs (most running tasks agree), from DescribeTasks (F68).
@@ -1210,11 +1461,19 @@ async function revisionFacts(env: EnvInfo, live: RawService): Promise<RevisionVi
   const liveSha = liveRev ? parseImage(liveRev.image).sha : undefined;
   const liveMain = liveRev ? (essentials(liveRev, main).find((c) => c.name === main) ?? essentials(liveRev, main)[0]) : undefined;
   const digests = liveDigests(live);
+  const needs = revs.map((r) => essentials(r, main));
+  const checked = await imageChecks(cloud, revs.map((r, i) => ({ arn: r.arn, containers: needs[i] })));
+  // Values are compared here and stay here: only the names of what differs go out.
+  const parts = await Promise.all(revs.map(async (r) => {
+    const env = await settle(cloud.containerEnv(r.arn));
+    return { ...r, env: env.ok ? env.value : undefined };
+  }));
+  const liveParts = parts.find((r) => r.arn === liveArn);
   return Promise.all(
-    revs.map(async (r): Promise<RevisionView> => {
+    revs.map(async (r, i): Promise<RevisionView> => {
       const img = parseImage(r.image);
-      const containers = essentials(r, main);
-      const checks = await Promise.all(containers.map((c) => checkImage(env, cloud, c, r.arn)));
+      const containers = needs[i];
+      const checks = checked[i];
       const verdict = imageVerdict(checks);
       const mainC = containers.find((c) => c.name === main) ?? containers[0];
       const mainRef = parseImageRef(mainC.image);
@@ -1222,6 +1481,7 @@ async function revisionFacts(env: EnvInfo, live: RawService): Promise<RevisionVi
       const mt = mutableTag({
         tag: mainRef.tag, digestPinned: !!mainRef.digest, current: mainCheck?.found?.digest, live: digests.get(mainC.name),
         isLive: r.arn === liveArn, sameRefAsLive: !!liveMain && liveMain.image === mainC.image,
+        pushedAt: mainCheck?.found?.pushedAt, registeredAt: r.registeredAt,
       });
       // Only a service with a repository and migration paths can be checked; there, a revision whose commit can't be
       // told (a tag without a git sha, on either side) is "unknown" — never a silent "no migrations" (R25).
@@ -1241,6 +1501,8 @@ async function revisionFacts(env: EnvInfo, live: RawService): Promise<RevisionVi
         commit: await commitFor(m.repo, img.sha),
         ...(mig.migrations !== undefined ? { migrations: mig.migrations } : {}),
         ...(mig.why ? { migrationsWhy: mig.why } : {}),
+        ...(liveParts && r.arn !== liveArn ? { diff: revisionDiff(parts[i], liveParts, main) } : {}),
+        ...(r.older ? { older: true } : {}),
       };
     }),
   );
@@ -1254,7 +1516,7 @@ export async function revisions(envId: string, service: string): Promise<Revisio
   const repo = (await metaOf(env, live)).repo;
   if (repo && env.branch) {
     try {
-      const runs = (await cached(`runs:${repo}:${env.branch}`, 15_000, async () => (await getCi()).runs(repo, env.branch, 50))).value;
+      const runs = await recentRuns(repo, env.branch, BRANCH_RUNS);
       for (const r of out) {
         const mine = runs.filter((x) => x.sha === r.sha && !/deploy/i.test(x.workflow));
         if (!mine.length) continue;
@@ -1274,59 +1536,6 @@ export async function events(envId: string, service: string) {
   if (live?.events) return live.events;
   const cloud = await cloudFor(env);
   return (await cached(`events:${at(env)}:${service}`, 5_000, () => cloud.events(env.cluster, service))).value;
-}
-
-// Minutes as the metrics routes and operations take them: whole minutes, 15 min to 7 days (F28: one cache key each).
-// Above a day every series is read at 3600 s (periodFor), at most 168 points.
-export const metricMinutes = (v: unknown) => Math.round(Math.min(Math.max(Number(v) || 60, 15), 7 * 24 * 60));
-
-export async function metrics(envId: string, key: string, minutesIn: number): Promise<MetricSeries[]> {
-  const env = await envInfo(envId);
-  const cloud = await cloudFor(env);
-  const minutes = metricMinutes(minutesIn);
-  const [kind, ...rest] = key.split(":");
-  const id = rest.join(":");
-  let specs: (MetricSpec & { label: string; unit: string; scale?: number })[] = [];
-  // Only resources this env owns — never an arbitrary name from the query string.
-  if (kind === "service") {
-    await liveService(env, id);
-    specs = [
-      { id: "cpu", label: "CPU", unit: "%", namespace: "AWS/ECS", metric: "CPUUtilization", dims: { ClusterName: env.cluster, ServiceName: id }, stat: "Average" },
-      { id: "mem", label: "Memory", unit: "%", namespace: "AWS/ECS", metric: "MemoryUtilization", dims: { ClusterName: env.cluster, ServiceName: id }, stat: "Average" },
-    ];
-  } else if (kind === "box") {
-    if (!(await hostsRaw(env)).value.some((h) => h.id === id)) throw new HttpError(404, `no host "${id}" in ${env.id}`);
-    specs = [
-      { id: "cpu", label: "CPU", unit: "%", namespace: "AWS/EC2", metric: "CPUUtilization", dims: { InstanceId: id }, stat: "Average" },
-      { id: "credits", label: "CPU credit balance", unit: "credits", namespace: "AWS/EC2", metric: "CPUCreditBalance", dims: { InstanceId: id }, stat: "Average" },
-    ];
-  } else if (kind === "loadbalancer") {
-    const tgs = [...new Set((await servicesRaw(env)).value.flatMap((s) => s.targetGroupArns))];
-    const lbArn = tgs.length ? primaryLb(await tglbOf(env, tgs), tgs) : undefined;
-    const LoadBalancer = lbArn ? lbDim(lbArn) : undefined;
-    if (!LoadBalancer) return [];
-    const d = { LoadBalancer };
-    const period = periodFor(minutes);
-    specs = [
-      { id: "rps", label: "Requests per second", unit: "rps", namespace: "AWS/ApplicationELB", metric: "RequestCount", dims: d, stat: "Sum", scale: 1 / period },
-      { id: "p50", label: "Latency p50", unit: "ms", namespace: "AWS/ApplicationELB", metric: "TargetResponseTime", dims: d, stat: "p50", scale: 1000 },
-      { id: "p90", label: "Latency p90", unit: "ms", namespace: "AWS/ApplicationELB", metric: "TargetResponseTime", dims: d, stat: "p90", scale: 1000 },
-      { id: "p99", label: "Latency p99", unit: "ms", namespace: "AWS/ApplicationELB", metric: "TargetResponseTime", dims: d, stat: "p99", scale: 1000 },
-      { id: "t5xx", label: "Target 5xx", unit: "", namespace: "AWS/ApplicationELB", metric: "HTTPCode_Target_5XX_Count", dims: d, stat: "Sum" },
-      { id: "e5xx", label: "Load balancer 5xx", unit: "", namespace: "AWS/ApplicationELB", metric: "HTTPCode_ELB_5XX_Count", dims: d, stat: "Sum" },
-      { id: "conn", label: "Active connections", unit: "", namespace: "AWS/ApplicationELB", metric: "ActiveConnectionCount", dims: d, stat: "Sum" },
-    ];
-  } else if (kind === "database") {
-    if (!(await catalog(env.id)).databases.some((d) => d.id === id)) throw new HttpError(404, `no database "${id}" in ${env.id}`);
-    specs = [
-      { id: "cpu", label: "CPU", unit: "%", namespace: "AWS/RDS", metric: "CPUUtilization", dims: { DBInstanceIdentifier: id }, stat: "Average" },
-      { id: "conn", label: "Connections", unit: "", namespace: "AWS/RDS", metric: "DatabaseConnections", dims: { DBInstanceIdentifier: id }, stat: "Average" },
-      { id: "free", label: "Free storage", unit: "GiB", namespace: "AWS/RDS", metric: "FreeStorageSpace", dims: { DBInstanceIdentifier: id }, stat: "Minimum", scale: 1 / GIB },
-    ];
-  } else throw new HttpError(400, "unknown resource kind");
-  const data = (await cached(`metrics:${env.id}:${key}:${minutes}`, 60_000, () => cloud.metrics(specs, lastMinutes(minutes)))).value;
-  // Three significant digits, so a quiet load balancer's 0.04 rps doesn't round to 0 (F09).
-  return specs.map((s) => ({ id: s.id, label: s.label, unit: s.unit, points: (data[s.id] ?? []).map(([t, v]) => [t, sig3(v * (s.scale ?? 1))] as [number, number]) }));
 }
 
 // ---------- actions (every one through the mutation coordinator, R04) ----------
@@ -1355,6 +1564,7 @@ export async function act(envId: string, service: string, body: unknown, who: Wh
         let facts: RevisionFact[] | undefined;
         if (req.action === "switch") {
           if (m.family) invalidate(`revs:${inRegion(m.family, env.region)}`);
+          invalidate("img:"); // whether the image is still there is asked now, not a minute ago
           facts = (await revisionFacts(env, live)).map((r) => ({ arn: r.arn, imagePresent: r.imagePresent, sha: r.sha, migrations: r.migrations, migrationsWhy: r.migrationsWhy }));
         }
         const ctx: ActionContext = {
@@ -1424,8 +1634,9 @@ export async function powerAct(envId: string, kind: unknown, id: unknown, action
 
 // The audit log, with each verified-kind change's outcome (ECS changes, image deploys, scale and delete): one read of
 // their operation rows per page. verify null = AWS accepted it and the sampler is still verifying.
-export async function auditLog(limit: number, env?: string): Promise<AuditEntry[]> {
-  const rows = await readAudit(limit, env);
+export const auditLog = async (limit: number, env?: string): Promise<AuditEntry[]> => withVerification(await readAudit(limit, env));
+
+export async function withVerification(rows: AuditEntry[]): Promise<AuditEntry[]> {
   const ids = [...new Set(rows.filter((r) => r.phase === "result" && r.result === "ok" && r.operationId && VERIFIED_ACTION.test(r.action)).map((r) => r.operationId!))];
   if (!ids.length) return rows;
   const ops = await (await getDb())

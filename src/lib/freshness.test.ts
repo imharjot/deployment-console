@@ -31,6 +31,9 @@ test("describeFreshness: time in UTC, age, completeness and failures", () => {
     describeFreshness(f({ error: "ThrottlingException: Rate exceeded", refreshFailedAt: NOW - 30_000 }), NOW),
     "as of 14:02 UTC (3m ago) · last refresh failed just now: ThrottlingException: Rate exceeded",
   );
+  const failed = f({ error: "HTTP 502", refreshFailedAt: NOW });
+  assert.equal(describeFreshness(failed, NOW, undefined, true), "as of 14:02 UTC (3m ago) · HTTP 502", "after its headline it doesn't say twice that the refresh failed");
+  assert.equal(describeFreshness({ ...failed, observedAt: NOW - 20 * 60_000 }, NOW, undefined, true), "as of 13:45 UTC (20m ago) · HTTP 502");
   // Another day carries the date.
   assert.equal(describeFreshness(f({ observedAt: NOW - 26 * 3600_000, staleAfterMs: 7 * 24 * 3600_000 }), NOW), "as of 2026-10-04 12:05 UTC (1d ago)");
 });

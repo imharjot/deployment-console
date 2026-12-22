@@ -9,7 +9,7 @@
 import { placement } from "../discover.ts";
 import { envFileVars, parseEnvFile } from "../envvars.ts";
 import type { ChartMetricSpec } from "../metric-specs.ts";
-import { targetGroupsHealth, tgHealthToResource, type TgInput } from "../status.ts";
+import { cacheState, rdsState, stateHealth, targetGroupsHealth, tgHealthToResource, type TgInput } from "../status.ts";
 import type { RawCache, RawDb, RawLbTarget, RawSecurityGroup, RawService } from "../types.ts";
 import { arnOf } from "./arn.ts";
 import { keys, type Facts, type Health, type Link, type Mention, type Prop, type Resource, type ResourceDetail } from "./types.ts";
@@ -433,13 +433,6 @@ export function kmsRef(id: string | undefined, region: string, account?: string)
 }
 const kmsShort = (id: string) => id.replace(/^arn:[^:]+:kms:[^:]*:\d*:/, "");
 
-export function dbHealth(status: string): { health: Health; healthReason?: string } {
-  if (status === "available") return { health: "ok" };
-  if (status === "stopped") return { health: "stopped", healthReason: "stopped" };
-  if (/^(failed|incompatible|inaccessible|storage-full|restore-error)/.test(status)) return { health: "error", healthReason: `status ${status}` };
-  return { health: "warning", healthReason: `status ${status}` };
-}
-
 const backupsText = (days?: number, window?: string) =>
   days === undefined ? undefined : days === 0 ? "off" : `${plural(days, "day")}${window ? ` · window ${window} UTC` : ""}`;
 const onOff = (v?: boolean) => (v === undefined ? undefined : v ? "on" : "off");
@@ -451,7 +444,7 @@ export function rdsResource(d: RawDb, o: { region: string; home: string; account
   const links: Link[] = kms ? [{ from: kms, to: key, kind: "encrypts", label: "storage", evidence: "RDS storage encryption key (KmsKeyId)" }] : [];
   const resource: Resource = {
     key, kind: "rds", provider: "rds", name: d.id, region: o.region, tags: { ...d.tags },
-    ...dbHealth(d.status),
+    ...stateHealth(rdsState(d.status)),
     props: [
       ...prop("Engine", `${d.engine} ${d.engineVersion}`.trim()),
       ...prop("Class", d.instanceClass),
@@ -480,12 +473,6 @@ export function rdsResource(d: RawDb, o: { region: string; home: string; account
   return { resource, links };
 }
 
-export function cacheHealth(status: string): { health: Health; healthReason?: string } {
-  if (status === "available") return { health: "ok" };
-  if (/failed|incompatible/.test(status)) return { health: "error", healthReason: `status ${status}` };
-  return { health: "warning", healthReason: `status ${status}` };
-}
-
 // The ARN of a cache: its own, else built from its id (a replication group when it has member clusters).
 export const cacheArn = (c: RawCache, region: string, account?: string): string | undefined =>
   c.arn ?? (account ? (c.memberClusters?.length ? arnOf.elasticacheRg(region, account, c.id) : arnOf.elasticacheCluster(region, account, c.id)) : undefined);
@@ -503,7 +490,7 @@ export function cacheResource(
   const resource: Resource = {
     key, kind: "elasticache", provider: "elasticache", name: c.id, region: o.region, tags: { ...(o.tags ?? {}) },
     ...(o.tags === undefined ? { tagsUnread: true } : {}),
-    ...cacheHealth(c.status),
+    ...stateHealth(cacheState(c.status)),
     props: [
       ...prop("Engine", `${c.engine}${c.engineVersion ? ` ${c.engineVersion}` : ""}`),
       ...prop("Node type", c.nodeType),

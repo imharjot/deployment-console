@@ -62,19 +62,20 @@ function clock(at: number, now: number): string {
   return `${day ? "" : `${iso.slice(0, 10)} `}${iso.slice(11, 16)} UTC`;
 }
 
-// "as of 14:02 UTC (3m ago) · partial: 2 sources denied". `at` writes the time, in the viewer's zone in the UI.
-export function describeFreshness(f: Freshness, now: number = Date.now(), at: (ms: number, now: number) => string = clock): string {
+// "as of 14:02 UTC (3m ago) · partial: 2 sources denied". `at` writes the time, in the viewer's zone in the UI. `headed`:
+// it stands right after the headline, so it leaves out what that already said ("stale", "partial", "last refresh failed").
+export function describeFreshness(f: Freshness, now: number = Date.now(), at: (ms: number, now: number) => string = clock, headed = false): string {
   const parts: string[] = [];
   if (!knownAge(f)) parts.push("age unknown");
   else {
     const stale = isStale(f, now);
-    parts.push(`${stale ? "stale — " : ""}as of ${at(f.observedAt!, now)} (${ago(now - f.observedAt!)})`);
+    parts.push(`${stale && !headed ? "stale — " : ""}as of ${at(f.observedAt!, now)} (${ago(now - f.observedAt!)})`);
   }
   const notes = (f.notes ?? []).filter(Boolean);
   if (f.completeness === "partial") parts.push(notes.length ? `partial: ${notes.join(", ")}` : "partial");
   else if (f.completeness === "unknown") parts.push(notes.length ? `completeness unknown: ${notes.join(", ")}` : "completeness unknown");
   else if (notes.length) parts.push(notes.join(", "));
-  if (f.error) parts.push(`last refresh failed${f.refreshFailedAt ? ` ${ago(now - f.refreshFailedAt)}` : ""}: ${f.error}`);
+  if (f.error) parts.push(headed ? f.error : `last refresh failed${f.refreshFailedAt ? ` ${ago(now - f.refreshFailedAt)}` : ""}: ${f.error}`);
   return parts.join(" · ");
 }
 

@@ -2,8 +2,9 @@ import { latestOverview, samplerStatus, worstState } from "@/lib/server/console"
 import { listEnvs } from "@/lib/server/discovery";
 import { handle, json, userOf } from "@/lib/server/http";
 
-// Discovered environments, each with its worst current state from the background sampler (no extra AWS calls). An env
-// the sampler hasn't read for three intervals is stale: worst UNKNOWN with the reason, never its last good state (R21).
+// Discovered environments, each with its worst state in the newest look at it, an open page's or the background sync's (no
+// extra AWS calls). sampledAt is when that look began. One nobody has looked at for three sync intervals is stale: worst
+// UNKNOWN with the reason, never its last good state. unread: what that look couldn't read.
 export const GET = handle(async (req) => {
   userOf(req);
   const envs = await listEnvs();
@@ -17,6 +18,7 @@ export const GET = handle(async (req) => {
       summary: o?.summary,
       sampledAt: s.sampledAt,
       stale: s.stale,
+      ...(!s.stale && o?.freshness?.notes?.length ? { unread: o.freshness.notes } : {}),
       ...(s.reason ? { staleReason: s.reason } : {}),
     };
   }));
