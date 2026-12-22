@@ -8,13 +8,13 @@ import { AnimatePresence, motion } from "motion/react";
 import {
   AlertTriangle, ArrowLeft, Cable, Check as CheckIcon, CopyPlus, Layers, Loader2, Lock, Minus, PackagePlus, Plus, Server, ServerCog, Shield, SquareTerminal, Trash2, X, type LucideIcon,
 } from "lucide-react";
-import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import { postJson } from "@/lib/client/api";
 import { useEnvInfo, useEnvList } from "@/lib/client/env";
 import { openResource } from "@/lib/client/open-resource";
 import { useRegions } from "@/lib/client/region";
+import { useLeavingRouter } from "@/lib/client/unsaved";
 import { usd } from "@/lib/costs";
 import {
   DEFAULT_SIZE, FARGATE_CPU, addHostCheck, cloneCheck, commandProblem, createCheck, deleteServiceCheck, fargateMemoryFor, fargateSizeProblem, imageProblem,
@@ -22,12 +22,15 @@ import {
   type ProvisionPlan, type ServiceFacts,
 } from "@/lib/provision";
 import type { ResourceView } from "@/lib/types";
+import { useFollowVerification } from "../confirm";
+import { EditButton } from "./edit-button";
+import { useRefreshWith } from "./refresh-with";
 import { Modal, Portal, enter, exit, popover, swap, usePhone } from "../motion";
 import { useToast } from "../toast";
 import { Button, Segmented, Skeleton, TimeAgo, cx } from "../ui";
 import { Select } from "@/components/select";
 
-type Kind = "create" | "clone" | "scale" | "run-task" | "add-host" | "delete-service" | "delete-security-group" | "terminate-host";
+export type Kind = "create" | "clone" | "scale" | "run-task" | "add-host" | "delete-service" | "delete-security-group" | "terminate-host";
 export interface Flow {
   kind: Kind;
   env: string;
@@ -53,13 +56,11 @@ const FIELD = `w-full ${FIELD_BOX}`;
 const OK: Check = { ok: true };
 const INSTANCE_TYPES = ["t3a.small", "t3a.medium", "t3a.large", "t3.medium", "t4g.medium", "m7g.large", "m6i.large", "c7g.large", "r7g.large"];
 
-// `poll`: refresh every 15 s while shown (the panel's buttons). The overview's New menu loads once and refreshes
-// when it opens instead (F48): it sits on every overview, and a 15 s poll there was a request nobody looked at. Only
-// the New menu asks for `groups` (security groups left behind), which costs two more AWS reads.
-export function useProvisionInfo(env: string, sources = false, poll = true, groups = false) {
-  return useSWR<ProvisionInfo>(env ? `/api/provision?env=${env}${sources ? "&sources=1" : ""}${groups ? "&groups=1" : ""}` : null, {
-    refreshInterval: poll ? 15_000 : 0, keepPreviousData: true, revalidateOnFocus: false,
-  });
+// Never polled: it is read when a menu, a dialog or a service's panel opens, after a change made here, and when the
+// overview (which is polled) shows the service in another state. Only the New menu asks for `groups` (security groups
+// left behind), which costs two more AWS reads.
+export function useProvisionInfo(env: string, sources = false, groups = false) {
+  return useSWR<ProvisionInfo>(env ? `/api/provision?env=${env}${sources ? "&sources=1" : ""}${groups ? "&groups=1" : ""}` : null, { keepPreviousData: true, revalidateOnFocus: false });
 }
 
 const factsOf = (s: ProvisionInfo["services"][number]): ServiceFacts => ({ desired: s.desired, inProgress: s.inProgress, isSelf: s.self, created: s.created, hasTaskDef: s.hasTaskDef });
@@ -89,7 +90,8 @@ const hostTotal = (info: ProvisionInfo) => info.hostCount?.total ?? info.hosts.f
 
 function serviceItems(info: ProvisionInfo, name: string): Item[] {
   const s = info.services.find((x) => x.name === name);
-  if (!s || s.self) return []; // the console's own service: nothing to offer, like its other actions
+  // The console's own service: nothing to offer, like its other actions. Nor for one that is being deleted (DRAINING).
+  if (!s || s.self || s.status !== "ACTIVE") return [];
   const f = factsOf(s);
   const list = [
     item(info, "scale", "Scale", "provision", scaleCheck(f, info.limits)),
@@ -111,14 +113,15 @@ function hostItems(info: ProvisionInfo, id: string): Item[] {
 // ---------- entry points ----------
 
 // Resource panel: inline buttons from `sm`; phones get one button that opens a sheet (disabled entries still say why).
-// A service also gets Connect to…, which opens it on the cloud map with the connect dialog (map/connect.tsx).
-export function ProvisionActions({ r }: { r: ResourceView }) {
+// A service also gets Connect to…, which opens it on the cloud map with the connect dialog (map/connect.tsx). The panel
+// holds which dialog is open: "change" beside the desired count opens Scale too (ScaleEdit).
+export function ProvisionActions({ r, open, onOpen }: { r: ResourceView; open: Kind | null; onOpen(k: Kind | null): void }) {
   const phone = usePhone();
-  const router = useRouter();
-  const { data: info } = useProvisionInfo(r.kind === "service" || r.kind === "box" ? r.env : "");
+  const router = useLeavingRouter();
+  const { data: info, mutate: refresh } = useProvisionInfo(r.kind === "service" || r.kind === "box" ? r.env : "");
+  useRefreshWith(r, refresh); // the count and the rollout decide these buttons
   const env = useEnvInfo(r.env);
   const home = useRegions().data?.home;
-  const [flow, setFlow] = useState<Flow | null>(null);
   const [sheet, setSheet] = useState(false);
   if (!info) return null;
   const items = r.kind === "service" ? serviceItems(info, r.id) : r.kind === "box" ? hostItems(info, r.id) : [];
@@ -127,8 +130,9 @@ export function ProvisionActions({ r }: { r: ResourceView }) {
   const connect = r.kind === "service" && key ? { href: `/map?r=${encodeURIComponent(key)}&connect=1`, why: info.can.provision ? undefined : `needs ${info.can.provisionRole} role` } : undefined;
   const start = (k: Kind) => {
     setSheet(false);
-    setFlow(r.kind === "box" ? { kind: k, env: r.env, host: r.id } : { kind: k, env: r.env, service: r.id });
+    onOpen(k);
   };
+  const flow: Flow | null = open && (r.kind === "box" ? { kind: open, env: r.env, host: r.id } : { kind: open, env: r.env, service: r.id });
   const icon = (k: Kind) => {
     const I = k === "add-host" ? Plus : KIND[k].icon;
     return <I className="size-3.5" strokeWidth={1.75} />;
@@ -189,16 +193,27 @@ export function ProvisionActions({ r }: { r: ResourceView }) {
           </Modal>
         )}
       </AnimatePresence>
-      <AnimatePresence>{flow && <ProvisionDialog key={`${flow.kind}:${flow.service ?? flow.host}`} flow={flow} onClose={() => setFlow(null)} />}</AnimatePresence>
+      <AnimatePresence>{flow && <ProvisionDialog key={`${flow.kind}:${flow.service ?? flow.host}`} flow={flow} onClose={() => onOpen(null)} />}</AnimatePresence>
     </>
   );
+}
+
+// The panel's "change" beside the desired count: opens Scale, or says why the count can't be changed now.
+export function ScaleEdit({ r, onOpen }: { r: ResourceView; onOpen(): void }) {
+  const { data: info } = useProvisionInfo(r.env);
+  const scale = info && serviceItems(info, r.id).find((i) => i.kind === "scale");
+  return scale ? <EditButton label="Change desired count" why={scale.why} onClick={onOpen}>change</EditButton> : null;
 }
 
 // Overview header: "New" → a new service / copy a service / add an EC2 host, plus a list of what the console created
 // here (and security groups deleted services left behind, to delete).
 export function NewResourceMenu({ env }: { env: string }) {
   const phone = usePhone();
-  const { data: info, mutate: reload } = useProvisionInfo(env, false, false, true);
+  // Read when someone reaches for the button (pointer or keyboard), not with every overview.
+  const [wanted, setWanted] = useState(false);
+  const { data, error, mutate: reload } = useProvisionInfo(wanted ? env : "", false, true);
+  const info = data?.env === env ? data : undefined; // keepPreviousData: another environment's until this one loads
+  const compose = useEnvInfo(env)?.kind === "compose"; // docker compose: nothing to copy into or add a host to
   const [pos, setPos] = useState<CSSProperties | null>(null);
   const [flow, setFlow] = useState<Flow | null>(null);
   const trigger = useRef<HTMLSpanElement>(null); // wraps the button: it is where the menu anchors
@@ -221,22 +236,74 @@ export function NewResourceMenu({ env }: { env: string }) {
       window.addEventListener("pointerdown", onDown);
       window.addEventListener("resize", close);
     }
-    menu.current?.querySelector<HTMLElement>("[role=menuitem]:not(:disabled)")?.focus();
     return () => {
       window.removeEventListener("pointerdown", onDown);
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("resize", close);
     };
   }, [pos, phone, close]);
+  // The first entry takes the focus when the menu opens, or once its entries are there.
+  const ready = !!pos && !!info;
+  useEffect(() => {
+    if (ready) menu.current?.querySelector<HTMLElement>("[role=menuitem]:not(:disabled)")?.focus();
+  }, [ready]);
 
-  if (!info) {
-    return (
-      <Button size="sm" disabled>
-        <Plus className="size-3.5" /> New
-      </Button>
-    );
-  }
-  if (info.kind === "compose") return null; // docker compose: nothing to copy into or add a host to
+  if (compose) return null;
+  const body = info ? (
+    <NewMenuEntries env={env} info={info} close={close} onFlow={setFlow} />
+  ) : error ? (
+    <div className="space-y-2 p-2.5 text-[13px] text-fg-2">
+      <p role="alert" className="[overflow-wrap:anywhere]">Couldn&apos;t check what can be created: {(error as Error).message}</p>
+      <Button size="sm" onClick={() => void reload()}>Try again</Button>
+    </div>
+  ) : (
+    <div aria-label="Loading" className="space-y-1.5 p-1">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-12" />)}</div>
+  );
+  const toggle = () => {
+    if (pos) return close();
+    setWanted(true);
+    if (info) void reload(); // fresh guards and "created by the console" each time the menu opens
+    // Right-aligned with the button, kept inside the window when the header wraps it to the left.
+    const b = trigger.current!.getBoundingClientRect();
+    const width = Math.min(320, window.innerWidth - 16);
+    const left = Math.max(8, Math.min(b.right, window.innerWidth - 8) - width);
+    setPos({ top: b.bottom + 8, left, width, transformOrigin: `${Math.round(Math.min(width, Math.max(0, b.right - left)))}px 0` });
+  };
+  return (
+    <>
+      <span ref={trigger} className="inline-flex" onPointerEnter={() => setWanted(true)} onFocus={() => setWanted(true)}>
+        <Button size="sm" onClick={toggle} aria-haspopup="menu" aria-expanded={!!pos} title="Create a service or add capacity">
+          <Plus className="size-3.5" /> New
+        </Button>
+      </span>
+      {phone ? (
+        <AnimatePresence>
+          {pos && (
+            <Modal onClose={close} z="z-[80]" aria-label="New">
+              <div ref={menu} role="menu" className="p-2 pb-3">
+                {body}
+              </div>
+            </Modal>
+          )}
+        </AnimatePresence>
+      ) : (
+        <Portal>
+          <AnimatePresence>
+            {pos && (
+              <motion.div ref={menu} {...popover} role="menu" aria-label="New" style={pos} className="fixed z-[80] rounded-xl border border-line bg-panel p-1.5 text-left shadow-float">
+                {body}
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </Portal>
+      )}
+      <AnimatePresence>{flow && <ProvisionDialog key={`${flow.kind}:${flow.group ?? ""}`} flow={flow} onClose={() => setFlow(null)} />}</AnimatePresence>
+    </>
+  );
+}
+
+// The New menu's entries: what can be created here, then what the console created.
+function NewMenuEntries({ env, info, close, onFlow }: { env: string; info: ProvisionInfo; close(): void; onFlow(f: Flow): void }) {
   const ec2 = info.kind === "ec2" || info.kind === "mixed";
   const existing = hostTotal(info);
   const hostCheck = info.hosts.map((h) => addHostCheck(h, info.limits, existing, undefined, info.hostCountDetail)).find((c) => c.ok) ?? (info.hosts[0] ? addHostCheck(info.hosts[0], info.limits, existing, undefined, info.hostCountDetail) : { ok: false as const, status: 409, error: "no EC2 host to copy" });
@@ -250,10 +317,10 @@ export function NewResourceMenu({ env }: { env: string }) {
     ...info.services.filter((s) => s.created).map((s) => ({ key: `service:${s.name}`, label: s.display, sub: `service · ${s.desired} task${s.desired === 1 ? "" : "s"}`, icon: Layers, open: () => openResource(`service:${s.name}`) })),
     ...info.hosts.filter((h) => h.created).map((h) => ({ key: `box:${h.id}`, label: h.name, sub: `${h.type} · ${h.state}`, icon: Server, open: () => openResource(`box:${h.id}`) })),
     // Left by a deleted service: nothing opens them, so the row starts their delete.
-    ...(info.groups ?? []).map((g) => ({ key: `sg:${g.id}`, label: g.name, sub: "security group · not used", icon: Shield, open: () => setFlow({ kind: "delete-security-group", env, group: g.id }) })),
+    ...(info.groups ?? []).map((g) => ({ key: `sg:${g.id}`, label: g.name, sub: "security group · not used", icon: Shield, open: () => onFlow({ kind: "delete-security-group", env, group: g.id }) })),
   ];
   const row = "press flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left text-[14px] text-fg-2 enabled:hover:bg-panel-3 enabled:hover:text-fg disabled:opacity-45 pointer-coarse:py-3";
-  const body = (
+  return (
     <>
       {items.map((a) => {
         const I = KIND[a.kind].icon;
@@ -265,7 +332,7 @@ export function NewResourceMenu({ env }: { env: string }) {
             title={a.why}
             onClick={() => {
               close();
-              setFlow({ kind: a.kind, env });
+              onFlow({ kind: a.kind, env });
             }}
             className={row}
           >
@@ -300,46 +367,6 @@ export function NewResourceMenu({ env }: { env: string }) {
       )}
     </>
   );
-  const toggle = () => {
-    if (pos) return close();
-    void reload(); // fresh guards and "created by the console" each time the menu opens
-    // Right-aligned with the button, kept inside the window when the header wraps it to the left.
-    const b = trigger.current!.getBoundingClientRect();
-    const width = Math.min(320, window.innerWidth - 16);
-    const left = Math.max(8, Math.min(b.right, window.innerWidth - 8) - width);
-    setPos({ top: b.bottom + 8, left, width, transformOrigin: `${Math.round(Math.min(width, Math.max(0, b.right - left)))}px 0` });
-  };
-  return (
-    <>
-      <span ref={trigger} className="inline-flex">
-        <Button size="sm" onClick={toggle} aria-haspopup="menu" aria-expanded={!!pos} title="Create a service or add capacity">
-          <Plus className="size-3.5" /> New
-        </Button>
-      </span>
-      {phone ? (
-        <AnimatePresence>
-          {pos && (
-            <Modal onClose={close} z="z-[80]" aria-label="New">
-              <div ref={menu} role="menu" className="p-2 pb-3">
-                {body}
-              </div>
-            </Modal>
-          )}
-        </AnimatePresence>
-      ) : (
-        <Portal>
-          <AnimatePresence>
-            {pos && (
-              <motion.div ref={menu} {...popover} role="menu" aria-label="New" style={pos} className="fixed z-[80] rounded-xl border border-line bg-panel p-1.5 text-left shadow-float">
-                {body}
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </Portal>
-      )}
-      <AnimatePresence>{flow && <ProvisionDialog key={`${flow.kind}:${flow.group ?? ""}`} flow={flow} onClose={() => setFlow(null)} />}</AnimatePresence>
-    </>
-  );
 }
 
 // The cloud map's "New service": the same dialog, in the environment the map shows (or the console's own choice).
@@ -370,6 +397,7 @@ function ProvisionDialog({ flow: opened, onClose, onCreated }: { flow: Flow; onC
   const ready = info?.env === env ? info : undefined; // keepPreviousData: the last environment's until this one loads
   const envInfo = useEnvInfo(env);
   const toast = useToast();
+  const follow = useFollowVerification();
   const { mutate } = useSWRConfig();
   const [step, setStep] = useState<"form" | "review">(k.form ? "form" : "review");
   const [body, setBody] = useState<Record<string, unknown> | null>(null);
@@ -444,7 +472,8 @@ function ProvisionDialog({ flow: opened, onClose, onCreated }: { flow: Flow; onC
       if (onCreated) onCreated(f.env, name);
       else if (here) openResource(`service:${name}`);
     } else if (f.kind === "delete-security-group") toast.push({ tone: "ok", title: `Deleted security group ${f.group}`, body: f.env });
-    else if (f.kind === "scale") toast.push({ tone: "ok", title: `Scaling ${f.service} to ${b.desired}`, body: `${f.env}. Tasks start or stop over the next minute.` });
+    else if (f.kind === "scale")
+      follow({ env: f.env, service: f.service!, operationId: String(res.operationId), verb: `Scale to ${b.desired}`, display: ready?.services.find((s) => s.name === f.service)?.display ?? f.service! });
     else if (f.kind === "run-task") {
       const logs = res.logs as { group: string; stream?: string } | undefined;
       toast.push(
@@ -458,6 +487,7 @@ function ProvisionDialog({ flow: opened, onClose, onCreated }: { flow: Flow; onC
         { tone: "ok", title: `Deleting ${f.service}`, body: `${f.env}. Its tasks stop within a minute.${left.length ? ` AWS kept its security group ${left.join(", ")} while they stop: delete it from New → Created by the console in a minute.` : ""}` },
         left.length ? 12_000 : undefined,
       );
+      openResource(null); // its panel has nothing left to show
     }
     else toast.push({ tone: "ok", title: `Terminating ${f.host}`, body: `${f.env}. ECS drops it from the cluster once it is gone.` });
   };

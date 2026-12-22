@@ -21,7 +21,7 @@ export function FreshnessBanner({ f, onRetry, compact, now: at, className }: {
   if (!f || !now) return null;
   const headline = freshnessHeadline(f, now);
   if (!headline) return null;
-  const detail = describeFreshness(f, now, (t, n) => asOf(t, n, zone));
+  const detail = describeFreshness(f, now, (t, n) => asOf(t, n, zone), !compact);
   if (compact) {
     return (
       <span role="status" title={detail} className={cx("inline-flex min-w-0 items-center gap-1 text-[12.5px] text-degraded", className)}>

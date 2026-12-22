@@ -1,13 +1,12 @@
 "use client";
 import { motion } from "motion/react";
-import { Box, Container, Database, GitCommitHorizontal, Globe, Network, Server } from "lucide-react";
+import { Box, Container, Database, Globe, Network, Server } from "lucide-react";
 import { memo } from "react";
-import { capacityText, opsOf, shortSha, verificationText } from "@/lib/client/format";
+import { capacityText, opsOf, verificationText } from "@/lib/client/format";
 import type { ResourceView } from "@/lib/types";
-import { Sparkline } from "../charts";
 import { AnimatedNumber, spring } from "../motion";
-import { STATE, StateBadge, UptimeBars, stateStyle } from "../state";
-import { Chip, cx } from "../ui";
+import { StateBadge, UptimeBars, stateStyle } from "../state";
+import { Chip, TimeAgo, cx } from "../ui";
 
 export const KIND_ICON = { service: Container, box: Server, database: Database, cache: Box, loadbalancer: Network, external: Globe } as const;
 
@@ -22,15 +21,15 @@ export function preloadPanel() {
   void import("../panel/provision");
 }
 
-// memo: SWR keeps unchanged objects referentially equal between polls, so untouched cards never re-render.
-export const ResourceCard = memo(function ResourceCard({ r, onOpen, compact }: { r: ResourceView; onOpen: (key: string) => void; compact?: boolean }) {
+// A service on the host whose panel lists what runs there. memo: SWR keeps unchanged objects referentially equal between
+// polls, so untouched cards never re-render.
+export const ResourceCard = memo(function ResourceCard({ r, onOpen }: { r: ResourceView; onOpen: (key: string) => void }) {
   const Icon = KIND_ICON[r.kind];
   const alert = r.state !== "UP";
   const short = r.state === "UNKNOWN" ? undefined : capacityText(r.capacity);
   // The newest change on this service while AWS has only accepted it, or when it didn't settle.
   const op = opsOf(r).find((o) => o.verification === "accepted" || o.verification === "failed");
   return (
-    // No layoutId: a shared id made cards fly between the grid and the panel's Containers tab.
     // The press dip is CSS `scale`, so it composes with motion's transform. Nothing depends on hover.
     <motion.button
       layout="position"
@@ -60,22 +59,6 @@ export const ResourceCard = memo(function ResourceCard({ r, onOpen, compact }: {
         <StateBadge state={r.state} />
       </div>
 
-      {!compact && (
-        <>
-          <div className="min-h-[34px] text-xs leading-snug text-fg-2">
-            {r.commit ? (
-              <span className="line-clamp-2">
-                <GitCommitHorizontal className="-mt-0.5 mr-1 inline size-3.5 text-fg-3" />
-                <span className="font-mono text-fg-3">{shortSha(r.sha)}</span> {r.commit.title}
-              </span>
-            ) : (
-              <span className={cx("line-clamp-2", alert && "text-[var(--dot)]")}>{r.reasons[0]}</span>
-            )}
-          </div>
-          {/* Neutral while healthy; the state's colour when something is off. */}
-          <Sparkline values={r.spark} color={alert ? STATE[r.state].color : "var(--text-3)"} />
-        </>
-      )}
       {r.uptime && <UptimeBars u={r.uptime} />}
 
       {(short || op) && (
@@ -91,6 +74,7 @@ export const ResourceCard = memo(function ResourceCard({ r, onOpen, compact }: {
             <span className="text-fg-2">{/^\d+$/.test(s.value) ? <AnimatedNumber value={Number(s.value)} /> : s.value}</span> {s.label}
           </span>
         ))}
+        {r.deployedAt && <span>deployed <TimeAgo at={r.deployedAt} /></span>}
         {r.behindBy ? <span className="ml-auto rounded-md border border-degraded/25 px-1.5 text-degraded">{r.behindBy} behind</span> : null}
       </div>
     </motion.button>

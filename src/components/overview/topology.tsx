@@ -5,6 +5,7 @@
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { ChevronDown, Maximize2, Minus, Plus, Undo2, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { clock } from "@/lib/client/format";
 import type { EdgeKind, EnvOverview, ResourceView, State, TopoEdge, TopoNode } from "@/lib/types";
 import { EASE, enter, exit, popover, useMediaQuery } from "../motion";
 import { STATE, StateDot, stateStyle } from "../state";
@@ -416,7 +417,7 @@ export const Topology = memo(function Topology({ o, onOpen }: { o: EnvOverview; 
               <div className="mt-1.5 flex flex-wrap gap-x-2.5 font-mono text-[11.5px] text-fg-3">
                 <span>{KIND_LABEL[tip.kind]}</span>
                 <span className={edgeStatus(byId.get(tip.from), byId.get(tip.to)) === "broken" ? "text-down" : undefined}>{STATUS_TEXT[edgeStatus(byId.get(tip.from), byId.get(tip.to))]}</span>
-                <span>{tip.rate ? `${tip.rate.value.toLocaleString()} ${tip.rate.unit}` : "no traffic metric"}</span>
+                <span>{tip.rate ? `${tip.rate.value.toLocaleString()} ${tip.rate.unit}, average of ${clock(tip.rate.from).slice(0, 5)}–${clock(tip.rate.to).slice(0, 5)}` : "no traffic metric"}</span>
               </div>
               <div className="mt-1 text-[11px] text-fg-3">documented in {tip.source}</div>
             </motion.div>

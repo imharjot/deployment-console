@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  autoscalingNote, ecsServicesOf, imageVerdict, lbRollup, migrationsWhy, mutableTag, outsideRange, rateStat, samplerStaleness, sig3,
+  autoscalingNote, ecsServicesOf, errorSpecs, imageVerdict, lbRollup, migrationsWhy, mutableTag, outsideRange, rateStat, rateWindow, requestFaults, samplerStaleness, serviceOfOp, sig3,
   targetGroupItem, tgInputs, trafficPlan, trafficRates, VERIFIED_ACTION, verificationOf, verifyOutcome, withCapability, type ImageRefInfo,
 } from "./overview-rules.ts";
 import type { ActionSpec, RawDeployment, RawService, RawTargetHealth } from "./types.ts";
@@ -82,15 +82,16 @@ test("R22: traffic per target group on its own ALB, totals per distinct ALB", ()
   assert.ok(plan.specs.every((s) => s.metric === "RequestCount" && s.stat === "Sum"), "never RequestCountPerTarget");
   assert.equal(Object.keys(plan.lbs).length, 2);
   assert.equal(plan.services.orphan, undefined, "a target group without a load balancer has no metric");
-  const pts = (v: number) => [[1, v], [2, v]] as [number, number][];
+  const w = rateWindow(NOW);
+  const pts = (v: number) => Array.from({ length: 5 }, (_, i) => [w.from + i * MIN, v] as [number, number]);
   const data = {
     [plan.services.api[0]]: pts(100), [plan.services.api[1]]: pts(20), [plan.services.web[0]]: pts(30), [plan.services.admin[0]]: pts(5),
     [plan.lbs[`${LB}/public/aaa`]]: pts(160), [plan.lbs[`${LB}/internal/bbb`]]: pts(5),
   };
-  const r = trafficRates(plan, data);
+  const r = trafficRates(plan, data, NOW);
   assert.deepEqual(r.services, { api: 120, web: 30, admin: 5 });
   assert.equal(r.total, 165, "each ALB once, including requests that reach no service (redirects, fixed responses)");
-  assert.equal(trafficRates(plan, {}).total, undefined);
+  assert.equal(trafficRates(plan, {}, NOW).total, undefined);
 });
 
 // R24 — every essential container; the semantic-version tag that used to pass as present.
@@ -126,6 +127,12 @@ test("F68: a tag shared with the live revision, or one that moved, is flagged wi
   assert.match(mutableTag({ tag: "production", digestPinned: false, current: D2, live: D1, isLive: true, sameRefAsLive: true }).why!, /a restart would start the new image/);
   assert.equal(mutableTag({ tag: "production", digestPinned: false, current: D1, live: D1, isLive: true, sameRefAsLive: true }).mutable, false);
   assert.equal(mutableTag({ tag: "staging-abc1234", digestPinned: false, current: D2, live: D1, isLive: false, sameRefAsLive: false }).mutable, false, "a different tag is a different image");
+  // Pushed before the revision was registered: nothing says that the tag has moved since.
+  const same = { tag: "0ff9f91", digestPinned: false, current: D1, live: D1, isLive: false, sameRefAsLive: true, registeredAt: 1_000 };
+  assert.equal(mutableTag({ ...same, pushedAt: 900 }).mutable, false);
+  assert.equal(mutableTag({ ...same, pushedAt: 1_100 }).mutable, true, "pushed later: it ran another image then");
+  assert.equal(mutableTag(same).mutable, true, "unknown");
+  assert.equal(mutableTag({ ...same, current: D2, pushedAt: 900 }).mutable, true, "the running tasks prove that it moved");
   assert.equal(mutableTag({ tag: "x", digestPinned: true, current: D2, live: D1, isLive: false, sameRefAsLive: true }).mutable, false, "digest references can't move");
 });
 
@@ -161,9 +168,10 @@ test("R21: an env is stale after three sampler intervals, and before its first s
   assert.deepEqual(samplerStaleness({ ...o, sampledAt: NOW - 90_000 }), { stale: false });
   const s = samplerStaleness({ ...o, sampledAt: NOW - 4 * MIN });
   assert.equal(s.stale, true);
-  assert.match(s.reason!, /^not sampled since \d\d:\d\d UTC \(4m ago\)$/);
+  assert.equal(s.reason, "last checked 4m ago", "when exactly is sampledAt, for the reader's own clock");
+  assert.equal(samplerStaleness({ ...o, sampledAt: NOW - 90 * MIN, paused: true }).reason, "monitoring is paused because nobody uses the console: last checked 1h ago");
   assert.deepEqual(samplerStaleness({ ...o, startedAt: NOW - 30_000 }), { stale: false });
-  assert.match(samplerStaleness({ ...o, startedAt: NOW - 5 * MIN }).reason!, /^not sampled yet/);
+  assert.match(samplerStaleness({ ...o, startedAt: NOW - 5 * MIN }).reason!, /^not checked yet/);
   assert.equal(samplerStaleness({ ...o }).reason, "the background sampler is not running");
 });
 
@@ -214,8 +222,73 @@ test("verify: helpers", () => {
   assert.deepEqual(ecsServicesOf(["ecs-service:us-east-1/acme-staging/api", "ec2:us-east-1/i-1", 7]), [{ region: "us-east-1", cluster: "acme-staging", service: "api" }]);
   assert.deepEqual(ecsServicesOf("nope"), []);
   // The actions the sampler verifies: console, map and image-deploy changes, and provisioning's scale and delete.
-  for (const a of ["services.restart", "ecs.scale", "ecs-image.deploy-image", "provision.scale", "provision.delete-service"]) assert.ok(VERIFIED_ACTION.test(a), a);
-  for (const a of ["provision.run-task", "provision.clone", "vars.edit", "ci.rerun", "hosts.stop", "services"]) assert.ok(!VERIFIED_ACTION.test(a), a);
+  for (const a of ["services.restart", "ecs.scale", "ecs-image.deploy-image", "provision.scale", "provision.delete-service", "env.update"]) assert.ok(VERIFIED_ACTION.test(a), a);
+  for (const a of ["provision.run-task", "provision.clone", "env.reveal", "ci.rerun", "hosts.stop", "services"]) assert.ok(!VERIFIED_ACTION.test(a), a);
+});
+
+test("verify: saved variables are done when the revision they registered runs, or a newer deployment for a restart", () => {
+  const save = (params: Record<string, unknown>, result?: Record<string, unknown>) => ({ ...op("env.update", 3, { from: "td:4", ...params }), result });
+  const deploys = save({ deploys: true }, { to: "td:5" });
+  assert.equal(verifyOutcome(deploys, svc(), NOW).result, "verified");
+  const old = svc({ deployments: [dep({ id: "d0", taskDefinition: "td:4", createdAt: NOW - 60 * MIN })] });
+  assert.equal(verifyOutcome(deploys, old, NOW).result, "pending", "steady, but on the old revision");
+  assert.equal(verifyOutcome(deploys, svc({ deployments: [dep({ taskDefinition: "td:6" })] }), NOW).result, "pending", "someone else's revision");
+  assert.equal(verifyOutcome(save({ deploys: true }), svc({ deployments: [dep({ taskDefinition: "td:4" })] }), NOW).result, "pending", "its own revision isn't known, but it isn't the old one");
+  assert.equal(verifyOutcome(save({ deploys: false }), svc({ deployments: [dep({ taskDefinition: "td:4" })] }), NOW).result, "verified", "a secret changed: a new deployment of the same revision");
+  assert.equal(verifyOutcome(save({ deploys: false }), old, NOW).result, "pending", "not restarted yet");
+  const events = [["d0", "completed", 1], ["d2", "failed: tasks failed to start", 2]].map(([id, what, ago]) => ({ id: String(id), at: NOW - Number(ago) * MIN, message: `(service api) (deployment ${id}) deployment ${what}.` }));
+  const rolledBack = { ...old, events: [events[0], { id: "b", at: NOW - 1.9 * MIN, message: "(service api) rolling back to deployment d0." }, events[1]] };
+  assert.deepEqual(verifyOutcome(deploys, rolledBack, NOW), { result: "failed", detail: "rollout failed and was rolled back: tasks failed to start" });
+});
+
+test("verify: a saved variable is followed on the service it was made on, not on the others that read the same secret", () => {
+  const keys = ["ecs-service:us-east-1/acme-production/api", "ecs-service:us-east-1/acme-staging/admin", "ecs-service:us-east-1/acme-staging/api", "secret:x"];
+  assert.deepEqual(serviceOfOp("env.update", { target: "api", keys }, "acme-staging"), { region: "us-east-1", cluster: "acme-staging", service: "api" });
+  assert.equal(serviceOfOp("env.update", { target: "gone", keys }), undefined);
+  assert.equal(serviceOfOp("services.restart", { target: "api", keys: keys.slice(1) })?.service, "admin");
+  assert.equal(serviceOfOp("services.restart", null), undefined);
+});
+
+// ---------- what the load balancer measured ----------
+
+const one = trafficPlan([{ name: "api", targetGroupArns: [`${TG}/api/1`] }], { [`${TG}/api/1`]: `${LB}/public/aaa` });
+const at1330 = NOW - (NOW % MIN) + 25_000;
+
+test("request rates: five whole minutes that ended two minutes before the read; a silent minute is 0", () => {
+  const w = rateWindow(at1330);
+  assert.deepEqual([w.to - w.from, at1330 - w.to], [5 * MIN, 2 * MIN + 25_000]);
+  const minutes = (vals: number[], end: number) => vals.map((v, i) => [end - (vals.length - i) * MIN, v] as [number, number]);
+  // [30,40,20,35,54] are whole; the 1 and 7 after them are still being counted.
+  const r = trafficRates(one, { t0: minutes([900, 30, 40, 20, 35, 54, 1, 7], w.to + 2 * MIN), l0: [[w.from, 50]] }, at1330);
+  assert.deepEqual([r.services.api, r.total, r.from, r.to], [35.8, 10, w.from, w.to]);
+  assert.deepEqual(trafficRates(one, { t0: [], l0: [] }, at1330).services, { api: 0 }, "asked, and nothing came in");
+  assert.deepEqual(trafficRates(one, {}, at1330).services, {}, "not answered: no number");
+});
+
+const faults: [name: string, counts: { n: number; e5?: number; elb?: number; rejected?: number }, service: RegExp | undefined, lb: RegExp | undefined][] = [
+  ["one error in a quiet hour", { n: 4, e5: 1 }, undefined, undefined],
+  ["few errors among many", { n: 4_000, e5: 40 }, undefined, undefined],
+  ["a tenth of the requests", { n: 340, e5: 41 }, /^12% of 340 requests answered 5xx \(5 min\)$/, undefined],
+  ["the load balancer has nowhere to send them", { n: 0, elb: 80, rejected: 5 }, undefined, /^100% of 85 requests failed at the load balancer/],
+];
+for (const [name, c, service, lb] of faults) {
+  test(`failing requests: ${name}`, () => {
+    const p = (v = 0): [number, number][] => [[rateWindow(NOW).from, v]];
+    const f = requestFaults(one, { t0: p(c.n), l0: p(c.n), et0: p(c.e5), el0: p(c.elb), rl0: p(c.rejected) }, NOW);
+    const check = (got: string | undefined, want: RegExp | undefined) => (want ? assert.match(got ?? "", want) : assert.equal(got, undefined));
+    check(f.services.api?.text, service);
+    check(f.lbs[`${LB}/public/aaa`]?.text, lb);
+  });
+}
+test("failing requests: asked about with the request counts they belong to", () => {
+  assert.deepEqual(errorSpecs(one).map((s) => [s.id, s.metric, Object.keys(s.dims).length]), [["et0", "HTTPCode_Target_5XX_Count", 2], ["el0", "HTTPCode_ELB_5XX_Count", 1], ["rl0", "RejectedConnectionCount", 1]]);
+});
+
+test("the load balancer isn't degraded by a service that is between two tasks", () => {
+  const services = [{ desired: 1, targetGroupArns: [`${TG}/api/1`], deploying: true }, { desired: 1, targetGroupArns: [`${TG}/web/1`] }];
+  assert.equal(lbRollup(services, [th("api", 1, 1), th("web", 1)]).state, "DEPLOYING", "the new target doesn't pass yet, the old one serves");
+  assert.equal(lbRollup(services, [th("api", 0, 0, { draining: 1 }), th("web", 1)]).state, "DEPLOYING");
+  assert.equal(lbRollup([{ ...services[0], deploying: undefined }, services[1]], [th("api", 0), th("web", 1)]).state, "DEGRADED");
 });
 
 // ---------- the server side, end to end on the simulated account ----------
@@ -268,7 +341,7 @@ const opCount = async () => Number((await db.get("SELECT COUNT(*) AS n FROM oper
 // What a previous console process left behind: a database's state changes and the span the sampler observed.
 const now = Date.now();
 await db.run("INSERT INTO settings (key, value) VALUES (?, ?)", ["observed:production", JSON.stringify([[now - 100 * 60_000, now - 30 * 60_000]])]);
-for (const [ago, state] of [[90, "UP"], [60, "DOWN"], [50, "UP"]]) await db.run("INSERT INTO state_changes (id, env, rkey, state, at) VALUES (?, ?, ?, ?, ?)", [crypto.randomUUID(), "production", "database:acme-production-pg", state, now - ago * 60_000]);
+for (const [ago, state] of [[90, "UP"], [60, "DOWN"], [50, "UP"]]) await db.run("INSERT INTO state_changes (id, env, rkey, state, at, exact) VALUES (?, ?, ?, ?, ?, 1)", [crypto.randomUUID(), "production", "database:acme-production-pg", state, now - ago * 60_000]);
 
 // R04: a console action is one operation under the service's canonical key.
 out.restart = await run(C.act("staging", "api", { action: "restart", confirm: "yes" }, { display: "dev@acme.example", kind: "person", userId: "u-dev" }, "198.51.100.7"));
@@ -323,7 +396,7 @@ S.tgs[billing.targetGroupArns[0]] = { healthy: 0, unhealthy: 0, initial: 0, drai
 S.services[prod.cluster + "/worker"] = { desired: 5, running: 1, pending: 4 };
 invalidate("svc:"); invalidate("tgh:");
 const ov1 = await C.overview("production");
-globalThis.__consoleShared.shortfall.set("production/worker", Date.now() - 7 * 60_000);
+globalThis.__consoleShared.short.set("production/worker", { since: Date.now() - 7 * 60_000, desired: 5, at: Date.now() - 60_000 });
 const ov2 = await C.overview("production", { light: true });
 const tile = (o, id) => o.services.find((s) => s.id === id);
 const lb = ov1.infra.find((r) => r.kind === "loadbalancer");
@@ -352,8 +425,6 @@ S.untag = undefined;
 invalidate("revs:");
 out.caddyRevs = (await C.revisions("staging", "caddy")).map((r) => [r.imageCheck, r.imageCheckWhy ?? null]);
 out.hasEvents = (await C.events("staging", "api")).length > 0;
-out.lbMetrics = (await C.metrics("production", "loadbalancer:alb", 60.4)).map((s) => s.id);
-out.minutes = [C.metricMinutes(60.4), C.metricMinutes("x"), C.metricMinutes(5), C.metricMinutes(99999)];
 
 // One sampler tick after a "previous process": state history restored from state_changes + observed spans,
 // sampledAt per env, operations verified.
@@ -374,7 +445,7 @@ out.sampled = C.samplerStatus("production");
 out.verify = await db.all("SELECT id, verify, error FROM operations WHERE id IN ('v-scale', 'v-old', 'v-other') ORDER BY id");
 out.restartVerify = (await db.get("SELECT verify FROM operations WHERE id = ?", [out.restart.operationId])).verify;
 // The audit log carries each verified-kind change's outcome; other changes carry none.
-for (const [id, action] of [["v-old", "services.restart"], ["v-scale", "provision.scale"], ["v-other", "env.update"]])
+for (const [id, action] of [["v-old", "services.restart"], ["v-scale", "provision.scale"], ["v-other", "env.reveal"]])
   await db.run("INSERT INTO audit (id, at, phase, env, target, action, actor, ip, reason, params, result, detail, operation_id) VALUES (?, ?, 'result', 'production', 'api', ?, 'x', NULL, NULL, '{}', 'ok', NULL, ?)", ["a-" + id, now - 60_000, action, id]);
 out.auditVerify = (await C.auditLog(500)).filter((r) => ["v-old", "v-scale", "v-other", out.restart.operationId].includes(r.operationId) && r.phase === "result")
   .map((r) => [r.operationId === out.restart.operationId ? "restart" : r.operationId, r.verify === undefined ? "absent" : r.verify, r.verifyDetail ?? null]).sort((a, b) => a[0].localeCompare(b[0]));
@@ -458,14 +529,12 @@ test("overview: parked target group is idle (F01), capacity starting then short 
   assert.deepEqual(o.stagingOps[0], ["services.restart", "accepted", true]);
 });
 
-test("revisions: every image checked (R24), metrics minutes snapped (F28)", () => {
+test("revisions: every image checked", () => {
   assert.equal(o.revs.filter((r: unknown[]) => r[0]).length, 1);
   assert.ok(o.revs.some((r: unknown[]) => r[1] === "missing" && r[2] === false), "the expired image is missing and blocks the switch");
   assert.ok(o.revs.filter((r: unknown[]) => r[1] !== "missing").every((r: unknown[]) => r[1] === "present"));
   assert.deepEqual(o.untagged, [[null, "unknown", "the revision's image tag carries no git sha"]]);
   assert.ok(o.caddyRevs.every((r: unknown[]) => r[0] === "unknown" && /not an ECR image/.test(String(r[1]))));
-  assert.deepEqual(o.lbMetrics, ["rps", "p50", "p90", "p99", "t5xx", "e5xx", "conn"]);
-  assert.deepEqual(o.minutes, [60, 60, 15, 10080]);
 });
 
 test("sampler tick: sampledAt per env, history restored and persisted, operations verified or failed", () => {
@@ -474,7 +543,7 @@ test("sampler tick: sampledAt per env, history restored and persisted, operation
   assert.ok(o.sampled.sampledAt > 0);
   assert.deepEqual(o.verify, [
     { id: "v-old", verify: "failed", error: "did not stabilise in 15 min" },
-    { id: "v-other", verify: null, error: null },
+    { id: "v-other", verify: "failed", error: "did not stabilise in 15 min" },
     { id: "v-scale", verify: "verified", error: null },
   ]);
   assert.equal(o.restartVerify, null, "the staging restart is still rolling out");

@@ -2,34 +2,43 @@
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowUpRight, Check, Copy, ExternalLink, MoreHorizontal, Pencil, Play, Power, RotateCcw, Square, TriangleAlert, X, type LucideIcon } from "lucide-react";
-import { useDeferredValue, useEffect, useState } from "react";
+import { ArrowUpRight, Check, Copy, ExternalLink, MoreHorizontal, Play, Power, RotateCcw, Square, TriangleAlert, X, type LucideIcon } from "lucide-react";
+import { useDeferredValue, useState, type ReactNode } from "react";
 import useSWR from "swr";
 import { capacityText, opsOf, repoName, revisionGuard, shortSha, stamp, verificationText } from "@/lib/client/format";
-import { loadedAt, trackedJson, useEnvList } from "@/lib/client/env";
+import { trackedJson, useEnvList } from "@/lib/client/env";
 import { useOpenResource } from "@/lib/client/open-resource";
 import { useRegions } from "@/lib/client/region";
 import { useUrlState } from "@/lib/client/url-state";
+import { draftDirty, type VarsDraft } from "@/lib/envvars";
 import { ecsNoteTarget } from "@/lib/notes";
-import type { EnvOverview, MetricSeries, PropertyItem, RawEvent, ResourceView, RevisionView } from "@/lib/types";
-import { MetricChart } from "../charts";
+import { diffText, settingsChanged } from "@/lib/revision-diff";
+import type { EnvOverview, PropertyItem, RawEvent, ResourceView, RevisionView } from "@/lib/types";
 import { AskAbout, ecsSubject } from "../assistant/status";
-import { useBoxAction, useServiceAction } from "../confirm";
-import { Modal, Row, Sheet, Swap, enter, swap, useFresh, usePhone } from "../motion";
-import { Notes, useNoteCount } from "../notes";
+import { useBoxAction, useServiceAction, useUnsaved } from "../confirm";
+import { SignalText } from "../issues";
+import { Loaded } from "../loaded";
+import { Modal, Row, Sheet, enter, swap, useFresh, usePhone } from "../motion";
+import { Notes, useNoteCount, useNoteDrafts } from "../notes";
 import { PinButton } from "../pin-button";
 import { ResourceCard } from "../overview/card";
+import { StateHistory } from "../overview/state-history";
 import { StateBadge, UptimeBars, stateStyle } from "../state";
 import { CreateTicketButton, resourceTicket } from "../ticket-button";
-import { Button, Chip, Empty, IconButton, RegionBadge, Segmented, Skeleton, Tabs, TimeAgo, Tip, copy, cx } from "../ui";
+import { Button, Chip, Empty, IconButton, RegionBadge, Skeleton, Tabs, TimeAgo, Tip, copy, cx } from "../ui";
+import { EditButton } from "./edit-button";
+import type { Draft } from "./env-vars";
+import { MetricsTab } from "./metrics-tab";
+import type { Kind } from "./provision";
 
 // The heavy tabs load when first opened (F53); cards start loading them on hover or focus (preloadPanel).
-const LogViewer = dynamic(() => import("../logs/log-viewer").then((m) => m.LogViewer), { ssr: false, loading: () => <Skeleton className="h-full min-h-60 rounded-xl" /> });
+const ServiceLogs = dynamic(() => import("../logs/service-logs").then((m) => m.ServiceLogs), { ssr: false, loading: () => <Skeleton className="h-full min-h-60 rounded-xl" /> });
 const EnvVars = dynamic(() => import("./env-vars").then((m) => m.EnvVars), {
   ssr: false,
   loading: () => <div className="space-y-2">{Array.from({ length: 6 }, (_, i) => <Skeleton key={i} className="h-11" />)}</div>,
 });
 const ProvisionActions = dynamic(() => import("./provision").then((m) => m.ProvisionActions), { ssr: false, loading: () => null });
+const ScaleEdit = dynamic(() => import("./provision").then((m) => m.ScaleEdit), { ssr: false, loading: () => null });
 
 type Tab = ResourceView["tabs"][number] | "notes";
 const TAB_LABEL: Record<Tab, string> = { overview: "Overview", revisions: "Revisions", variables: "Variables", events: "Events", logs: "Logs", metrics: "Metrics", containers: "Containers", notes: "Notes" };
@@ -65,13 +74,13 @@ export function ResourcePanel({ r, overview, onClose, onOpen }: { r: ResourceVie
   // The assistant: "Explain this" for any resource, "Why is this unhealthy?" when it isn't ok — scoped to its inventory key.
   const asked = ecsSubject(r, noted?.key, envInfo?.label);
 
-  useEffect(() => {
-    const k = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !document.querySelector("[role=dialog][aria-modal]") && !document.activeElement?.closest("aside")) onClose();
-    };
-    window.addEventListener("keydown", k);
-    return () => window.removeEventListener("keydown", k);
-  }, [onClose]);
+  // Drafts belong to the panel, so looking at another tab keeps them; whatever would close it asks first. They hold
+  // revealed values: closing the panel is what clears them.
+  const [varsDraft, setVarsDraft] = useState<VarsDraft<Draft> | null>(null);
+  const noteDrafts = useNoteDrafts();
+  const unsaved = { variables: draftDirty(varsDraft), notes: noteDrafts.unsaved };
+  useUnsaved([unsaved.variables && "your variable changes", unsaved.notes && "the note you are writing"].filter(Boolean).join(" and ") || undefined);
+  const [provision, setProvision] = useState<Kind | null>(null); // which create & scale dialog is open
 
   const runAction = (name: Action["name"]) => {
     const warning = r.actions.find((a) => a.name === name)?.warning;
@@ -105,21 +114,25 @@ export function ResourcePanel({ r, overview, onClose, onOpen }: { r: ResourceVie
               <span>
                 checked <TimeAgo at={r.checkedAt} />
               </span>
-              {r.uptime?.since && (
+              {(r.uptime?.since ?? r.uptime?.seenSince) && (
                 <span>
-                  {r.state.toLowerCase().replace("_", " ")} since <TimeAgo at={r.uptime.since} />
+                  {r.state.toLowerCase().replace("_", " ")} {r.uptime!.since ? "" : "at least "}since <TimeAgo at={r.uptime!.since ?? r.uptime!.seenSince} />
                 </span>
               )}
+              {r.runningSince && <span>running since <TimeAgo at={r.runningSince} /></span>}
+              {r.deployedAt && <span>deployed <TimeAgo at={r.deployedAt} /></span>}
             </div>
             {r.uptime && <UptimeBars u={r.uptime} verbose className="mt-2.5 max-w-md" />}
-            {(short || op || scaling) && (
+            {r.uptime && <StateHistory r={r} />}
+            {(short || op || scaling || r.signals) && (
               <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                {r.signals?.map((s) => <Chip key={s.text} tone="warn"><SignalText s={s} /></Chip>)}
                 {short && <Chip tone="warn">{short}</Chip>}
                 {scaling && <Chip tone="muted" className="font-mono">autoscaling min {scaling.min} · max {scaling.max}</Chip>}
                 {op && (
                   <span title={`${op.action} by ${op.actor} · ${stamp(op.at)}${op.detail ? ` · ${op.detail}` : ""}`}>
                     <Chip tone={verificationText(op).tone}>
-                      {op.action.split(".").pop()}: {verificationText(op).text}
+                      {op.action === "env.update" ? "variables" : op.action.split(".").pop()}: {verificationText(op).text}
                     </Chip>
                   </span>
                 )}
@@ -142,7 +155,7 @@ export function ResourcePanel({ r, overview, onClose, onOpen }: { r: ResourceVie
           </ul>
           <div className="flex flex-wrap items-center gap-2 max-sm:w-full">
             <Actions r={r} run={runAction} />
-            <ProvisionActions r={r} />
+            <ProvisionActions r={r} open={provision} onOpen={setProvision} />
           </div>
         </div>
 
@@ -153,7 +166,12 @@ export function ResourcePanel({ r, overview, onClose, onOpen }: { r: ResourceVie
           tabs={[...r.tabs, ...(noted ? (["notes"] as const) : [])].map((t) => ({
             value: t,
             label: TAB_LABEL[t],
-            badge: t === "notes" && noteCount > 0 ? <span className="rounded-full bg-panel-3 px-1.5 text-[11px] leading-4 tabular-nums text-fg-2">{noteCount}</span> : undefined,
+            badge: (
+              <>
+                {t === "notes" && noteCount > 0 && <span className="rounded-full bg-panel-3 px-1.5 text-[11px] leading-4 tabular-nums text-fg-2">{noteCount}</span>}
+                {(t === "variables" || t === "notes") && unsaved[t] && <span className="size-1.5 rounded-full bg-accent" role="img" aria-label="unsaved" title="Unsaved changes" />}
+              </>
+            ),
           }))}
         />
       </header>
@@ -164,19 +182,19 @@ export function ResourcePanel({ r, overview, onClose, onOpen }: { r: ResourceVie
         <AnimatePresence initial={false}>
           {bodyReady && (
             <motion.div key={tab} {...swap} className={cx("absolute inset-0 pb-[env(safe-area-inset-bottom)]", tab === "logs" ? "flex flex-col p-3 sm:p-4" : "overflow-y-auto overscroll-contain p-4 sm:p-7")}>
-              {tab === "overview" && <Properties r={r} onEdit={(k) => (k === "revision" ? setTab("revisions") : k === "desired" ? runAction(r.actions.find((a) => a.name === "start")?.enabled ? "start" : "stop") : runAction(r.actions.find((a) => a.name === "boxStart")?.enabled ? "boxStart" : "boxStop"))} />}
+              {tab === "overview" && <Properties r={r} onRevisions={() => setTab("revisions")} onScale={() => setProvision("scale")} onPower={runAction} />}
               {tab === "revisions" && <Revisions r={r} />}
-              {tab === "variables" && <EnvVars r={r} />}
+              {tab === "variables" && <EnvVars r={r} draft={varsDraft} setDraft={setVarsDraft} />}
               {tab === "events" && <Events r={r} />}
-              {tab === "metrics" && <Metrics r={r} />}
-              {tab === "logs" && <LogViewer env={r.env} services={[r.id]} compact />}
-              {tab === "notes" && noted && <Notes resourceKey={noted.key} resourceName={noted.name} env={r.env} />}
+              {tab === "metrics" && <MetricsTab r={r} />}
+              {tab === "logs" && <ServiceLogs env={r.env} id={r.id} name={r.name} />}
+              {tab === "notes" && noted && <Notes resourceKey={noted.key} resourceName={noted.name} env={r.env} drafts={noteDrafts} />}
               {tab === "containers" && (
                 <div className="grid gap-5">
                   {placedHere.length ? (
                     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                       {placedHere.map((s) => (
-                        <ResourceCard key={s.key} r={s} onOpen={onOpen} compact />
+                        <ResourceCard key={s.key} r={s} onOpen={onOpen} />
                       ))}
                     </div>
                   ) : (
@@ -187,7 +205,7 @@ export function ResourcePanel({ r, overview, onClose, onOpen }: { r: ResourceVie
                       <h3 className="eyebrow">Placement not read — may run here</h3>
                       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                         {maybeHere.map((s) => (
-                          <ResourceCard key={s.key} r={s} onOpen={onOpen} compact />
+                          <ResourceCard key={s.key} r={s} onOpen={onOpen} />
                         ))}
                       </div>
                     </section>
@@ -286,7 +304,7 @@ function Value({ it }: { it: PropertyItem }) {
   );
   return (
     <span className={cx("group/v inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]", it.mono && "font-mono text-[13px]", tone)}>
-      {inner}
+      <span>{inner}{it.at && <>{it.value && " "}<TimeAgo at={it.at} /></>}</span>
       {it.copy && (
         <button
           className="rounded opacity-0 transition-opacity duration-150 focus-visible:opacity-100 group-hover/v:opacity-100 pointer-coarse:-m-3 pointer-coarse:p-3 pointer-coarse:opacity-100"
@@ -304,7 +322,16 @@ function Value({ it }: { it: PropertyItem }) {
   );
 }
 
-function Properties({ r, onEdit }: { r: ResourceView; onEdit(kind: NonNullable<PropertyItem["edit"]>): void }) {
+function Properties({ r, onRevisions, onScale, onPower }: { r: ResourceView; onRevisions(): void; onScale(): void; onPower(name: Action["name"]): void }) {
+  const edit = (it: PropertyItem): ReactNode => {
+    if (!it.edit || r.readOnly) return null;
+    if (it.edit === "desired") return <ScaleEdit r={r} onOpen={onScale} />;
+    if (it.edit === "revision") return <EditButton label={`Change ${it.label.toLowerCase()}`} onClick={onRevisions}>change</EditButton>;
+    // Power: the one of Start and Stop that is possible now, by its name.
+    const power = r.actions.filter((a) => a.name === "boxStart" || a.name === "boxStop");
+    const a = power.find((x) => x.enabled) ?? power.find((x) => x.name === (r.state === "UP" ? "boxStop" : "boxStart"));
+    return a && <EditButton label={a.label} why={a.enabled ? undefined : a.why} onClick={() => onPower(a.name)}>{a.name === "boxStart" ? "start" : "stop"}</EditButton>;
+  };
   if (!r.properties.length) return <Empty title="No properties available" hint={r.reasons[0]} />;
   return (
     <div className="grid gap-4 lg:grid-cols-2">
@@ -325,13 +352,7 @@ function Properties({ r, onEdit }: { r: ResourceView; onEdit(kind: NonNullable<P
                 <dd className="min-w-0 max-sm:order-last max-sm:col-span-2">
                   <Value it={it} />
                 </dd>
-                {it.edit && !r.readOnly ? (
-                  <button onClick={() => onEdit(it.edit!)} className="press inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-accent hover:bg-accent-soft pointer-coarse:min-h-10 pointer-coarse:px-3" aria-label={`Change ${it.label}`}>
-                    <Pencil className="size-3" /> change
-                  </button>
-                ) : (
-                  <span />
-                )}
+                {edit(it) ?? <span />}
               </div>
             ))}
           </dl>
@@ -342,20 +363,25 @@ function Properties({ r, onEdit }: { r: ResourceView; onEdit(kind: NonNullable<P
 }
 
 function Revisions({ r }: { r: ResourceView }) {
-  const { data, error, isLoading } = useSWR<RevisionView[]>(`/api/services/${r.env}/${r.id}/revisions`, { refreshInterval: 15_000 });
+  const url = `/api/services/${r.env}/${r.id}/revisions`;
+  // Revisions come and go with deployments: a slow poll, a closer one while there is one.
+  const swr = useSWR<RevisionView[]>(url, trackedJson, { refreshInterval: r.state === "DEPLOYING" ? 15_000 : 60_000 });
+  const { data } = swr;
   const act = useServiceAction();
   const { fresh } = useFresh(data?.map((v) => v.arn));
   const liveIdx = data?.findIndex((x) => x.live) ?? -1;
   const live = liveIdx >= 0 ? data?.[liveIdx] : undefined;
   return (
-    <Swap id={isLoading ? "loading" : error ? "error" : data?.length ? "list" : "empty"}>
-      {isLoading ? (
-        <div className="space-y-2">{Array.from({ length: 6 }, (_, i) => <Skeleton key={i} className="h-14" />)}</div>
-      ) : error ? (
-        <Empty title="Could not load revisions" hint={(error as Error).message} />
-      ) : !data?.length ? (
-        <Empty title="No revisions registered" />
-      ) : (
+    <Loaded
+      swr={swr}
+      url={url}
+      source="revisions"
+      title="Could not load revisions"
+      loading={<div className="space-y-2">{Array.from({ length: 6 }, (_, i) => <Skeleton key={i} className="h-14" />)}</div>}
+      empty={<Empty title="No revisions registered" />}
+    >
+      {(data) => (
+        <>
         <ol className="relative space-y-1.5 before:absolute before:bottom-3 before:left-[19px] before:top-3 before:w-px before:bg-line">
           <AnimatePresence>
             {data.map((v, i) => {
@@ -397,6 +423,7 @@ function Revisions({ r }: { r: ResourceView }) {
                         </Link>
                       )}
                     </div>
+                    {v.diff && <p className={cx("mt-0.5 text-[12.5px] [overflow-wrap:anywhere]", settingsChanged(v.diff).length ? "text-fg-2" : "text-fg-3")}>{diffText(v.diff)}</p>}
                   </div>
                   <Button
                     size="sm"
@@ -413,23 +440,27 @@ function Revisions({ r }: { r: ResourceView }) {
             })}
           </AnimatePresence>
         </ol>
+        {data.at(-1)?.older && <p className="mt-3 px-3 text-[12.5px] text-fg-3">Only the newest {data.length} revisions are listed.</p>}
+        </>
       )}
-    </Swap>
+    </Loaded>
   );
 }
 
 function Events({ r }: { r: ResourceView }) {
-  const { data, error, isLoading } = useSWR<RawEvent[]>(`/api/services/${r.env}/${r.id}/events`, { refreshInterval: 5_000 });
-  const { fresh } = useFresh(data?.map((e) => e.id));
+  const url = `/api/services/${r.env}/${r.id}/events`;
+  const swr = useSWR<RawEvent[]>(url, trackedJson, { refreshInterval: 5_000 });
+  const { fresh } = useFresh(swr.data?.map((e) => e.id));
   return (
-    <Swap id={isLoading ? "loading" : error ? "error" : data?.length ? "list" : "empty"}>
-      {isLoading ? (
-        <div className="space-y-2">{Array.from({ length: 8 }, (_, i) => <Skeleton key={i} className="h-9" />)}</div>
-      ) : error ? (
-        <Empty title="Could not load events" hint={(error as Error).message} />
-      ) : !data?.length ? (
-        <Empty title="No recent ECS events" />
-      ) : (
+    <Loaded
+      swr={swr}
+      url={url}
+      source="ECS events"
+      title="Could not load events"
+      loading={<div className="space-y-2">{Array.from({ length: 8 }, (_, i) => <Skeleton key={i} className="h-9" />)}</div>}
+      empty={<Empty title="No recent ECS events" />}
+    >
+      {(data) => (
         <ul className="divide-y divide-line overflow-hidden rounded-2xl border border-line">
           <AnimatePresence>
             {data.map((e) => {
@@ -445,33 +476,6 @@ function Events({ r }: { r: ResourceView }) {
           </AnimatePresence>
         </ul>
       )}
-    </Swap>
-  );
-}
-
-function Metrics({ r }: { r: ResourceView }) {
-  const [minutes, setMinutes] = useState("60");
-  const url = `/api/metrics?env=${r.env}&key=${encodeURIComponent(r.key)}&minutes=${minutes}`;
-  const { data, error, isLoading } = useSWR<MetricSeries[]>(url, trackedJson, { refreshInterval: 60_000, keepPreviousData: true });
-  // The x axis spans the window that was asked for, ending when the data was read (F13): an hour-old last point
-  // reads "as of", never "now".
-  const end = loadedAt(url);
-  const range: [number, number] | undefined = end ? [end - Number(minutes) * 60_000, end] : undefined;
-  return (
-    <div className="space-y-4">
-      <Segmented id={`mins-${r.key}`} size="sm" value={minutes} onChange={setMinutes} options={[{ value: "60", label: "1h" }, { value: "360", label: "6h" }, { value: "1440", label: "24h" }]} />
-      {isLoading && !data ? (
-        <div className="grid gap-4 lg:grid-cols-2">{[0, 1].map((i) => <Skeleton key={i} className="h-52" />)}</div>
-      ) : error ? (
-        <Empty title="Could not load metrics" hint={(error as Error).message} />
-      ) : (
-        <div className="grid gap-4 lg:grid-cols-2">
-          {data?.map((s) => (
-            // Neutral grey whatever the service's state: a CPU line in red reads as an error (F36).
-            <MetricChart key={s.id} series={s} range={range} />
-          ))}
-        </div>
-      )}
-    </div>
+    </Loaded>
   );
 }
