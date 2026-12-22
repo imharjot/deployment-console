@@ -1,7 +1,8 @@
 # Log filters
 
-What you type in the filter on the Logs page, and in a saved log query. The same filter runs on the lines in your browser
-(Live) and in CloudWatch Logs Insights (a time range), and selects the same lines in both.
+What you type in the filter on the Logs page, and in a saved log query. The same filter runs on the lines in your
+browser (Live) and in CloudWatch Logs Insights (a time range), and selects the same lines in both. `where` in an
+[advanced query](logs.md#your-own-logs-insights-queries) takes it too.
 
 | Type | Finds lines |
 | --- | --- |
@@ -25,9 +26,9 @@ What you type in the filter on the Logs page, and in a saved log query. The same
 `/api/users`, `localhost:5432`, `http://api.example.com/x`, `orders.ts:42` and `handler(ctx, req)` are text and find the
 lines that contain them. A `/…/` is a regular expression only when the second slash ends the term.
 
-`key:value` reads the field called `key`, from JSON or from `key=value`. A line without that field matches when it contains the
-text `key:value`. `key:=value` is the field only, taken exactly as typed: that is what a click on a facet adds, so it
-selects the lines the facet counted.
+`key:value` reads the field called `key`, from JSON or from `key=value`. A line without that field matches when it
+contains the text `key:value`. `key:=value` is the field only, taken exactly as typed: that is what a click on a
+common value or a field adds, so it selects the lines that were counted.
 
 A path matches with or without its query string. `msg:` finds any part of the message; every other value has to match
 whole, or use `*`.

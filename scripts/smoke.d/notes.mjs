@@ -47,8 +47,8 @@ export default async function notesSmoke({ get, post, call, check }) {
   check("notes: delete twice is 404", (await call("DELETE", `/api/notes/${note.id}`)).status === 404);
   if (opAdd.json.result?.note?.id) await call("DELETE", `/api/notes/${opAdd.json.result.note.id}`);
 
-  const audit = (await get("/api/audit?limit=200")).json;
-  const rows = Array.isArray(audit) ? audit.filter((e) => e.action?.startsWith("note.") && e.params?.note === note.id) : [];
+  const audit = (await get("/api/audit?limit=200")).json.rows.flatMap((o) => o.entries);
+  const rows = audit.filter((e) => e.action?.startsWith("note.") && e.params?.note === note.id);
   check("notes: create, edit and delete are audited", ["note.create", "note.update", "note.delete"].every((a) => rows.some((e) => e.action === a && e.phase === "intent") && rows.some((e) => e.action === a && e.result === "ok")), rows.map((e) => `${e.action}:${e.phase}`).join(" "));
   check("notes: the audit log never holds the body", !JSON.stringify(audit).includes(marker));
 }

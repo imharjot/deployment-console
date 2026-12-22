@@ -13,7 +13,7 @@ Storage → External**. Which services are listed, and the IAM permissions each 
 
 ## Using the map
 
-Open **Cloud map** in the sidebar (or press `g`), the **Cloud map** link on an environment's overview, or ⌘K.
+Open **Resources → Map** (or press `g` twice), the **Cloud map** link beside an environment's own map on the Overview, or ⌘K.
 
 - **Layers.** The flow (edge & DNS, compute, messaging, data, storage, external) is always drawn. Support layers —
   Network, Security & identity, Monitoring & logs, Build & delivery, Other services — are switched on in **Layers**
@@ -31,9 +31,9 @@ Open **Cloud map** in the sidebar (or press `g`), the **Cloud map** link on an e
 - **Folding.** Resources that belong to another (subnets to their VPC, a NAT gateway to its subnet, Aurora members to
   their cluster) fold into it ("+3 inside"); the panel's Relationships section shows them and *Show the N inside on
   the map* unfolds them (a chip on the map folds them back).
-- **Lines.** Solid: read from AWS configuration, or confirmed (a setting names the resource and a security group lets it
-  through). Dashed: possible (a rule allows it, nothing says it's used). Dotted: only a setting names it. The dot marks the receiving end. Hover or focus a resource to trace its paths; click a line to see how the
-  console knows it.
+- **Lines.** Solid: read from AWS configuration, or confirmed (a setting names the resource and a security group lets
+  it through). Dashed: possible (a rule allows it, nothing says it's used). Dotted: only a setting names it. The dot
+  marks the receiving end. Hover or focus a resource to trace its paths; click a line to see how the console knows it.
 - **Connections.** Filters lines by how sure the console is (config, confirmed, possible, mentioned); it never hides
   resources. A
   Cloud Map service, VPC endpoint, NAT gateway or RDS proxy between two resources on the map is drawn as a label on the
@@ -56,10 +56,11 @@ Open **Cloud map** in the sidebar (or press `g`), the **Cloud map** link on an e
   fits, `/` searches, Esc closes.
 - **Resource panel.** On desktop the panel sits beside the live map: click another resource to switch, Escape closes
   it. Overview, Connections, Details (for S3: browse folders; files download through an audited 5-minute link, people
-  only), Actions, Notes. It shows pins, facts (shared self-referencing security groups, idle evidence…), what wasn't read
-  (tags not read count as protected), relationships, *Open metrics* (RDS, load balancers, ElastiCache), *Open logs* (ECS
-  services, Lambda functions, CodeBuild projects and log groups: the Logs page on the group they write to; one link per
-  group when there are several), a *Coverage* link to Settings → AWS permissions, and for each action its summary, how to undo it and when it counts as done (IAM
+  only), Actions, Notes. It shows pins, facts (shared self-referencing security groups, idle evidence…), what wasn't
+  read (tags not read count as protected), relationships, *Open metrics* (ECS services, RDS, load balancers,
+  ElastiCache: the Metrics page narrowed to it), *Open logs* (ECS services, Lambda functions, CodeBuild projects and
+  log groups: the Logs page on the group they write to; one link per group when there are several), a *Coverage* link
+  to Settings → AWS permissions, and for each action its summary, how to undo it and when it counts as done (IAM
   actions under Details). ECS services link to their full service panel. Details draws the last six hours of what an
   incident needs: a load balancer's requests, latency and 5xx (its targets' and its own), a function's invocations,
   errors, throttles and p95 duration, an instance's CPU (average and maximum), a database's or cache's load. The daily
@@ -251,12 +252,12 @@ Two resources in the same VPC are connected as **possible** when an inbound rule
 other's security group — the same rule the environment pages use. Into a database, cache or search domain the rule
 must also admit a port it listens on (a group admitting 5432 says nothing about OpenSearch on 443 in the same group);
 when that port isn't known, any rule counts. A rule confirms a setting only when it opens the port the setting names
-(`http://10.0.0.9:8080`, or the scheme's own port): a group that opens only 22 leaves that line **mentioned**. File systems are only ever the receiving end. ECS services on `host` or
-`bridge` networking share their instance's groups, so a rule can't say which service on the host is meant; the map
-leaves those out rather than guess. A security group that admits itself (members may reach each other) draws no
-connections between services — the panel lists it under the resource's facts. When the two resources are already
-connected (a listener rule, a connection string), the rule only adds its evidence to that line, and confirms it when a
-setting was all there was.
+(`http://10.0.0.9:8080`, or the scheme's own port): a group that opens only 22 leaves that line **mentioned**. File
+systems are only ever the receiving end. ECS services on `host` or `bridge` networking share their instance's groups,
+so a rule can't say which service on the host is meant; the map leaves those out rather than guess. A security group
+that admits itself (members may reach each other) draws no connections between services — the panel lists it under the
+resource's facts. When the two resources are already connected (a listener rule, a connection string), the rule only
+adds its evidence to that line, and confirms it when a setting was all there was.
 
 ### DNS, origins and outside systems
 

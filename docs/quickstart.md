@@ -89,16 +89,16 @@ The simulated account belongs to **Acme**, a fictional online shop, with two env
 
 Things to try:
 
-1. **Switch environments** with the picker at the top. The map shows services, data stores and external systems,
-   with arrows for dependencies. Choose **Grid** for a list view.
+1. **Switch environments** with the picker at the top. The Overview lists every service on one line, what is wrong
+   first. Choose **Map** for the services, data stores and external systems with arrows for dependencies.
 2. **Click a service** to open its panel: status and why, tasks, revisions, events, logs, metrics and the
    **Variables** tab.
 3. **Restart a staging service.** It takes one click. Now try a production service: you'll need to type the
    service's name and give a reason, because production is protected.
 4. **Open the issues drawer** (the warning badge at the top, when there is something to show) to see what's
    degraded or down across environments, and why.
-5. Visit **Logs** for a live tail across services, **Metrics**, **CI**, **Releases** and **Costs**.
-6. Open **Audit** to see every action you just took, with who, when and why.
+5. Visit **Logs** for a live tail across services, **Metrics**, **Changes** (what happened, releases, CI) and **Costs**.
+6. Open **Changes → Audit** to see every action you just took, with who, when and why.
 7. Under **Automation → API tokens**, create a token and follow [Agents & API](automation.md) to call the console
    from `curl`, from Claude Code over MCP, or with the example agent.
 

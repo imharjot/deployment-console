@@ -86,6 +86,7 @@ capacity providers the target cluster doesn't have; more than `provisioning.maxT
 
 ## Scale
 
+Open it with **Scale**, or with **change** beside *Desired count* in the service's Overview.
 Sets a running service's desired count to 1…`provisioning.maxTasks` (default 10) without a new deployment. Stop and
 start stay in the regular [actions](actions.md) (a stopped service is refused: start it first). Refused during a
 rollout and for the console's own service. The plan warns when host networking limits placement (each task binds the

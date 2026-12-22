@@ -242,7 +242,7 @@ curl -N "$CONSOLE_URL/api/events?after=1234" -H "Authorization: Bearer $CONSOLE_
 | Event | Data |
 |---|---|
 | `ready` | `{ at, via, cursor }` — sent once, when the stream opens |
-| `state` | `{ env, key, kind, name, state, previous, reasons, at }` — a resource changed state (from the background sampler) |
+| `state` | `{ env, key, kind, name, state, previous, reasons, at }` — a resource changed state (noticed by an open page or the background sync; a failed read counts once a second one fails too) |
 | `action` | `{ env, target, action, user, result, reason?, detail?, at }` — an action finished |
 | `approval` | `{ event: "created" \| "decided" \| "done", id, op, status, env, tokenId, runId, at }` — a request was created, decided or ran |
 | `run` | `{ id, kind, state, previous?, error?, at }` — an agent run changed state |

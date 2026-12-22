@@ -172,6 +172,7 @@ Every URL that someone configures — integration URLs (Slack, webhooks, a Jira 
 | Agents' approval inputs (may contain variable values) | the console's database | sealed the same way; secret inputs shown as `(hidden)` |
 | Environment variable values | not stored | read from AWS only on an explicit, role-checked, audited reveal or edit; discovery reads plain values on the server only to find hostnames |
 | SSO subject of each account | the console's database | the provider's `sub`, used only to check sign-ins; never shown or returned by an API |
+| ECS service events and deployments | the console's database | kept for 180 days; readable by every signed-in person |
 | Audit log | the console's database | kept until you delete it; readable by every signed-in person |
 
 ## Audit log
@@ -182,7 +183,8 @@ the reason, and parameters as names, ids and counts — never variable values or
 is recorded in full (up to 2,000 characters), so don't put secrets in commands. It also records
 reveals (which names), sign-ins and failed sign-ins, user and token management, integration changes, tickets, and
 approval decisions: `approval.approve` is written before the approved operation runs (if it can't be, the approval is
-refused), `approval.reject` for rejections. Open it under **Audit**, or with the `audit.recent` operation.
+refused), `approval.reject` for rejections. Open it under **Changes → Audit**, where the two rows of a change are one line
+([What changed](changes.md#audit)), or with the `audit.recent` operation, which lists the rows.
 
 Integration changes and tickets follow the same rule: saving or deleting an integration, and filing a ticket, write
 their intent before the change is saved or the tracker is called. A ticket's result is *ok* (the tracker answered with

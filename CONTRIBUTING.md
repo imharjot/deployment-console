@@ -95,9 +95,9 @@ CI runs `npm ci` on Ubuntu, so it catches this in the pull request.
 ### The smoke suite
 
 `scripts/smoke.mjs` calls every API route and every server-side guard of a running console in the demo
-(`BASE=http://localhost:3200` by default; `BASE=http://localhost:3300 npm run smoke` for another port). Mutating calls only touch staging, and only restart a service that is running
-(it comes back by itself); every production mutation must be refused. It runs every check and exits non-zero if any
-failed. It refuses to start (exit 2) unless the console reports the simulated account `123456789012`, so it can never
+(`BASE=http://localhost:3200` by default; `BASE=http://localhost:3300 npm run smoke` for another port). Mutating calls
+only touch staging, and only restart a service that is running (it comes back by itself); every production mutation must be
+refused. It waits for real rollouts, so it takes a few minutes. It runs every check and exits non-zero if any failed. It refuses to start (exit 2) unless the console reports the simulated account `123456789012`, so it can never
 act on a console connected to real AWS. When you change the simulated account (`src/lib/server/mock.ts`), update the script's expectations in the
 same change — and restart `npm run dev` first: the background sampler keeps the module it started with.
 
@@ -112,7 +112,9 @@ src/lib/server/               server-only code (imports "server-only")
   mock.ts                     the simulated Acme account (CONSOLE_SOURCE=mock)
   discovery.ts                clusters → environments, region-wide inventory, per-env catalog (cached 60 s)
   console.ts                  views (overview, revisions, metrics), guarded + audited actions, background sampler
-  logs.ts · observe.ts        logs; metrics, request performance, activity, releases
+  logs.ts · log-insights.ts   log readers (live, history, range, context); the Logs Insights queries they and people run
+  observe.ts · resource-metrics.ts   the Metrics page; every series of one resource
+  changes.ts                  deployments, activity, releases, chart markers; keeps the ECS events ECS forgets
   db.ts · secrets.ts · audit.ts  the console's own database, sealed secrets, audit log
   auth/                       sessions, users, invites, OIDC flow, bootstrap
   events.ts · notify.ts       notification delivery and what triggers it
@@ -123,13 +125,19 @@ src/lib/server/               server-only code (imports "server-only")
 src/lib/*.ts                  pure logic shared by server and UI, unit-tested next to the file (*.test.ts)
   discover.ts                 discovery rules: env naming, image parsing, connection inference, attribution
   status.ts · actions.ts      state precedence table; action and power guards (the UI's buttons use the same functions)
-  logpaging.ts · logstore.ts · logquery.ts   log cursors and merging; the browser's log buffer; the query language
+  observation.ts · issues.ts  what one more look at a resource means (a change, an alert); the list of what needs attention
+  deployments.ts · incident.ts   what a deployment is and how it ended, from ECS's events; what an issue's block says
+  timerange.ts · metric-window.ts   the ranges people pick; the whole buckets CloudWatch is asked for
+  logpaging.ts · log-live.ts · log-range.ts · log-targets.ts   log pages and cursors; following; range queries; whose lines
+  logstore.ts · logquery.ts   the browser's log buffer; the query language
   loglevel.ts · logfields.ts · logplan.ts    a line's level and fields; the same query for CloudWatch Logs Insights
+  insights-text.ts · logjson.ts              the commands of a typed Insights query; JSON lines without rounding long numbers
   console-config.ts           console.config.json parser (lenient: keeps valid parts, reports the rest)
   rbac.ts · authn.ts · oidc.ts · auth.ts     roles; session/token helpers; OIDC; ALB header verification
   plugins/                    integrations (Slack, webhook, GitHub Issues, Jira, Linear, ClickUp, Asana)
   costs.ts · spend.ts         list-price estimates; spend analysis (forecast, spikes, tag → env mapping)
   ops-schema.ts · automation.ts · mcp.ts   input validation + tool definitions; token modes and gate; MCP JSON-RPC
+  nav.ts                      every page once: address, title, shortcut, place in the menu
 src/app/**/page.tsx, src/components/   the UI (Next.js App Router, React 19, Tailwind 4)
 docs/                         user documentation, also rendered in-app at /docs
 infra/                        IAM policies and an ECS task definition for running the console

@@ -19,6 +19,9 @@ Values are **masked** by default and never part of normal page data. **Reveal va
 which is written to the audit log (who revealed which names — never the values). If that audit row can't be written,
 no values are returned.
 
+Revealed values are shown only for the rollout they were read in. When the service deploys or restarts, whoever started
+it, they are hidden again with a line saying so: reveal again to see what it runs with now.
+
 | Role | Non-protected environment | Protected environment |
 |---|---|---|
 | viewer | names and sources only | names and sources only |
@@ -38,10 +41,22 @@ named, before anyone types a confirmation.
 
 1. **Edit** loads the current values into a draft (this counts as a reveal).
 2. Change values, **Add variable** (to the task definition or an env file), remove variables, or use **Edit as .env**
-   to paste `NAME=value` lines for the main container's plain variables.
+   to paste `NAME=value` lines for the main container's plain variables. A name is saved exactly as you type it:
+   `log_level` and `LOG_LEVEL` are two variables.
 3. **Review & save** shows the plan — names grouped by where they change (the task definition, each env file, SSM
    parameters, Secrets Manager), never values — and asks for the usual confirmation: one click on non-protected
    environments; the service name and a reason on protected ones.
+4. The toast follows the rollout: AWS accepting the change isn't the end. It says when the service is steady on the new
+   revision, or that it did not stabilise (the circuit breaker went back to the old one, say) and why.
+
+**Your draft stays while the panel is open**, also when you look at another tab (a dot on **Variables** marks it).
+**Cancel**, closing the panel, opening another resource, following a link, Back and reloading ask before it is lost, and
+**Back to list** asks before it drops text you didn't apply. Nothing of it is
+stored anywhere: closing the panel clears the draft and every revealed value.
+
+**Values with several lines** (a certificate, formatted JSON) are edited in a larger field that keeps every line, also
+when you paste one. **Edit as .env** holds one variable per line, so it leaves such a value out, names it, and doesn't
+touch it.
 
 The server enforces these rules:
 
@@ -51,8 +66,8 @@ The server enforces these rules:
 - A value can be at most 32,768 characters, and one save at most about 500 KB.
 - One save lists each container's plain variables, each env file and each secret once (the API and `variables.update`
   refuse duplicates with `400`).
-- If the service changed since you opened the editor (a deploy, someone else's edit), the save is refused: reload and
-  edit again.
+- If the service changed since you started editing (a deploy, someone else's edit), the save is refused, however long ago
+  you started and whichever tab you were on: the editor says so as soon as it knows. Cancel and edit again.
 - Not during a rollout, and never on the console's own service.
 - One change at a time per service **and** per parameter, secret or env file: a save locks the service and everything it
   writes, and a second save, action or deploy touching any of them is refused with `409` until the first finishes.
@@ -103,7 +118,7 @@ ECS reads env files with Docker's rules, and the console shows and keeps values 
 - A value containing a line break is refused: it would slip extra variables into the file that the plan never showed.
 
 **Edit as .env** reads pasted lines the same way: quotes are part of the value, and an `export` line is reported as a
-problem.
+problem. Applied without a change, the text changes nothing.
 
 ## What it cannot do
 

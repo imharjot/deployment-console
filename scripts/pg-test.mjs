@@ -21,7 +21,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const IMAGE = "postgres:16";
 // The agent worker suite (wave C) joins as soon as it exists.
 const WORKER = "src/lib/server/agents/worker.test.ts";
-const SUITES = ["src/lib/db-core.test.ts", "src/lib/mutation-core.test.ts", ...(existsSync(path.join(root, WORKER)) ? [WORKER] : []), ...process.argv.slice(2)];
+const SUITES = ["src/lib/db-core.test.ts", "src/lib/mutation-core.test.ts", "src/lib/audit-rules.test.ts", "src/lib/server/changes.test.ts", ...(existsSync(path.join(root, WORKER)) ? [WORKER] : []), ...process.argv.slice(2)];
 
 const runSuites = (url) =>
   new Promise((resolve) => {

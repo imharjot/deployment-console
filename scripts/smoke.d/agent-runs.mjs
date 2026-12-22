@@ -45,7 +45,7 @@ export default async function agentRunsSmoke({ get, post, check, atRest }) {
   if (!id) return;
   // waiting_approval comes as soon as the request exists; the model's final turn (the answer) may still be running.
   let run = await until(id, (r) => (r?.state === "waiting_approval" && r?.outcome?.ai !== "pending") || FINAL.includes(r?.state), 60_000);
-  check("agent run: reaches waiting_approval", run?.state === "waiting_approval", run?.state);
+  check("agent run: reaches waiting_approval", run?.state === "waiting_approval", [run?.state, run?.error].filter(Boolean).join(": "));
   check("agent run: acts for you, paid by the demo connection, scoped to the resource", run?.kind === "assistant" && run?.connection?.id === "scripted:demo" && run?.mode === "propose" && run?.resourceKey === resourceKey, JSON.stringify({ kind: run?.kind, connection: run?.connection, mode: run?.mode, resourceKey: run?.resourceKey }));
   const tools = (run?.steps ?? []).filter((s) => s.kind === "tool" && s.state === "succeeded");
   check("agent run: the model's reads ran as tool steps, each one cited evidence", tools.length >= 3 && (run?.evidence ?? []).length >= 3 && run.evidence.every((e) => /^E\d+$/.test(e.id)), `${tools.length} tool steps, ${(run?.evidence ?? []).length} evidence`);

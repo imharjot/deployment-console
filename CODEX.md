@@ -138,35 +138,74 @@ first. License: Apache-2.0 (LICENSE).
   picker's `problem`, which says so.
 - A view on one polled request goes through `Loaded` (`src/components/loaded.tsx`): placeholder, error only when there
   is nothing to keep, else the data, under a banner when the last refresh failed. Testing `error` before `data` wipes a
-  panel on one failed poll.
-- Views, guarded actions and the background sampler: `src/lib/server/console.ts` (paced by `src/lib/sync-rules.ts`: every
-  `CONSOLE_SYNC_MINUTES` while a person used the console in the last 15 min — `markActive()` in `proxy.ts` via
-  `src/lib/server/presence.ts`, which also wakes it — every 30 s while an operation awaits verification, paused
-  otherwise; `syncNow()` behind `POST /api/sync`; the CI watcher in `events.ts` follows the same pace); the guards themselves are pure
-  (`src/lib/actions.ts`, `src/lib/status.ts`, view rules in `src/lib/overview-rules.ts`) and shared with the UI so
-  buttons and server never disagree. Console actions answer "AWS accepted" with an operation id; the sampler marks ECS
-  operations verified (or "did not stabilise" after 15 min), shown on the cards, `services.get` and the audit log.
+  panel on one failed poll. A failed request is asked again after 5, 10, then every 15 s (`src/lib/client/retry.ts`, set once
+  for all of SWR in `providers.tsx`): SWR's own waits grow to minutes, and it stops polling while the last answer is an error.
+- One look per environment: every `overview()`, an open page's or the sampler's light one, ends in `publish()`
+  (`src/lib/server/console.ts`), which waits for nothing: it keeps the look if it began after the published one,
+  records history and compares each resource with the last state that counted (`observe()` in
+  `src/lib/observation.ts`: a failed read is held back until a second one, an incident stays open until UP or a
+  deliberate stop). `/api/issues` (`src/lib/issues.ts`, also `issues.list`), `/api/envs`, transitions and alerts read
+  only that. States come from `src/lib/status.ts`: what serves is judged before the rollout, `serving: false` marks a
+  stop-then-start gap (3 min of grace, not good uptime, and no fault of the load balancer), the last rollout's outcome
+  comes from ECS events (`src/lib/deployments.ts`) because ECS drops failed deployments within minutes, and
+  `rdsState()` / `cacheState()` are shared with the cloud map. A failed rollout that is over is no state: `failedRollout()`
+  makes it a signal beside the state (`signals`, source `rollout`; firing alarms and failing requests are the other two), and
+  each signal is an issue. `minHealthyPercent` (ECS's `minimumHealthyPercent`) at 0 means ECS may stop every old task first, so
+  the old one can still be listed while its address fails. A region that stops answering keeps its environments, unread;
+  `unreadRegions()` names those that never answered. `state_changes.exact` = the console saw it happen; the
+  oldest row of a resource never counts as a change. Charts and commit titles have a time budget;
+  nothing a state depends on does. A health check that fails during a rollout is judged by a service list read after it:
+  the cached one can still show the task a stop-then-start deployment has stopped, and would alert on every restart.
+- Views, guarded actions and the background sampler: `src/lib/server/console.ts` (paced by `src/lib/sync-rules.ts`:
+  every `CONSOLE_SYNC_MINUTES` while a person used the console in the last 15 min — `markActive()` in `proxy.ts` via
+  `src/lib/server/presence.ts`, which also wakes it — every 30 s while an operation awaits verification and, up to
+  three times, after a sync with an unreadable part; paused otherwise; `syncNow()` behind `POST /api/sync`; the CI
+  watcher in `events.ts` follows the same pace); the guards themselves are pure (`src/lib/actions.ts`,
+  `src/lib/status.ts`, view rules in `src/lib/overview-rules.ts`) and shared with the UI so buttons and server never
+  disagree. What a switch of revision changes besides the code is `src/lib/revision-diff.ts`: values are compared on the server
+  and only names leave it. Console actions answer "AWS accepted" with an operation id; the sampler marks ECS operations (and saved
+  variables, on the service they were made on) verified (or "did not stabilise" after 15 min), shown on the cards,
+  `services.get` and the audit log.
 - Variables: `src/lib/server/envvars.ts` over the pure rules in `src/lib/envvars.ts`. Saves run on `mutate()` with the
   ECS key, every backing object (`ssm:`, `secret:`, `s3:`) and other readers' ECS keys; shared references follow their
   strongest reader (the `vars:refs` index, which includes the console's own service even when its cluster isn't an
   environment — `selfOutsideEnvs`). `variables.update` declares `protectedOf` (`varsProtected()`), so an API token's
   save that changes a reference a protected service reads becomes an approval. Value fingerprints use
   `derivedKey("var-fingerprint")` (`secrets.ts`).
-- Logs: `src/lib/server/logs.ts` over the pure rules in `src/lib/logpaging.ts` (cursors, merge, stream cap
-  `pickStreams`, idle backoff in the client cursor, a process-wide GetLogEvents `TokenBucket` on
-  `globalThis.__consoleLogLimits`, the search loop `scanPages` with `LIMITS.logSearchBudgetMs`); Insights ownership and
-  rate limits on `globalThis.__consoleInsights`. The browser keeps a mutable `LogStore` (`src/lib/logstore.ts`, bounded
-  by lines and bytes; lines have stable ids, pages merge by stream, time and text) and filters with `src/lib/logquery.ts`.
-  One query, two engines: `src/lib/logplan.ts` compiles the same tree to Logs Insights from the same patterns
-  (`loglevel.ts`, `logfields.ts`, `duration.ts`), and what it can't say exactly it refuses, so a change to one side needs
-  the other. Insights runs Java's regex engine; `src/lib/logregex.ts` rewrites what it reads differently. Learnt there: a loop over
-  alternatives (`(?:a|b)*`) on a long line never finishes unless it is possessive, a pattern parsed twice doesn't compile,
-  a pattern that ends in an escaped backslash swallows its closing slash,
-  `ispresent()` takes a field only, `=` finds the texts "10" and "10.0" equal, and `filter true` matches nothing.
-  Metrics rules are pure in `src/lib/observe-rules.ts` /
-  `src/lib/perf.ts` (per-minute scaling, own-ALB attribution, markers); CI deployment binding (`ci.deployments`, the
-  `console:deploy-workflow` tag) and migration checks in `src/lib/ci-rules.ts`; `rerunCiRun()` (`server/ci.ts`) is the
-  only re-run path.
+- Logs: `src/lib/server/logs.ts` reads, over pure rules: `log-targets.ts` (every awslogs container of a service is a
+  `Target`; hidden services; the Insights scope), `logpaging.ts` (`scan` one place, `merge` several at one common cut,
+  cursors), `log-live.ts` (one `LiveFeed` per group and prefix, read when a viewer asks, on
+  `globalThis.__consoleLogReads`), `log-range.ts` (query texts and rows). A page always holds whole milliseconds and
+  is continued by time, not by token. Unfiltered and at most `LIMITS.logDirectMaxMs`: FilterLogEvents. Else Logs
+  Insights (`log-insights.ts`: identical queries shared, followed to their end in the background, on
+  `globalThis.__consoleLogQueries`), with the last two minutes read directly. An answer with `pending` is asked again
+  with the page's `window` (`client/logs.ts` does). `kept` names the services whose retention ends inside the range. Never start
+  a FilterLogEvents read before what the group keeps: it then leaves out lines some ten minutes old. A person's own query
+  goes through `scopedQuery()`, which refuses `SOURCE` and `join`, because they name log groups of their own. FilterLogEvents quota: 5/s in five regions, 10/s in the others.
+  The browser keeps a mutable `LogStore` (`src/lib/logstore.ts`, bounded by lines and bytes; lines have stable ids,
+  pages merge by stream, time and text) and filters with `src/lib/logquery.ts`. One query, two engines:
+  `src/lib/logplan.ts` compiles the same tree to Logs Insights from the same patterns (`loglevel.ts`, `logfields.ts`,
+  `duration.ts`), and what it can't say exactly it refuses, so a change to one side needs the other. Insights runs
+  Java's regex engine; `src/lib/logregex.ts` rewrites what it reads differently. Learnt there: a loop over
+  alternatives (`(?:a|b)*`) on a long line never finishes unless it is possessive, a pattern parsed twice doesn't
+  compile, a pattern that ends in an escaped backslash swallows its closing slash, `ispresent()` takes a field only,
+  `=` finds the texts "10" and "10.0" equal, and `filter true` matches nothing. Metrics rules are pure in
+  `src/lib/observe-rules.ts` / `src/lib/perf.ts` (per-minute scaling, own-ALB attribution, one request target per
+  container and port); `src/lib/server/resource-metrics.ts` builds one resource's series from the same specs, so a
+  panel, a dashboard chart and the Metrics page can't disagree. Every route that takes a range reads it with `askedRange()`
+  (`src/lib/server/asked-range.ts`): a range nobody can answer is a 400, never another one; metric routes make whole
+  buckets of it with `metricRange()`. A
+  percentile of the window is a second GetMetricData read with the window as the period (CloudWatch accepts 30 days in
+  one bucket): never combine bucket percentiles. The load balancer's own 5xx have no TargetGroup dimension. Average
+  gauges carry `peak`, their Maximum. CI deployment binding (`ci.deployments`, the `console:deploy-workflow` tag) and
+  migration checks in `src/lib/ci-rules.ts`; `rerunCiRun()` (`server/ci.ts`) is the only re-run path.
+- What changed: `src/lib/deployments.ts` is the only rule for what a deployment is. It folds ECS's service events and the
+  deployments DescribeServices lists into one row each; the activity feed, Releases and the chart markers
+  (`src/lib/server/changes.ts`) are all made from those rows, so never derive a deployment from events elsewhere. ECS keeps
+  100 events per service, so the sampler and the pages copy them to `ecs_events` and `ecs_deployments` (180 days, keyed by
+  cluster ARN, so they survive a switch of account). Rows are computed from the stored events on each read, never stored.
+  The audit pages read one line per action (`src/lib/audit-rules.ts`, `auditPage()` in `server/audit.ts`): pages follow
+  `(at, id)` of an action's first row, so a page boundary can't separate a result from its intent.
 - Console DB: SQLite built into Node 24 by default, Postgres with `DATABASE_URL`. Holds users, sessions, one-time
   links, audit, integrations (secrets sealed by `secrets.ts`), deliveries, settings (incl. remembered desired counts),
   operations, leases, host reservations, inventory runs and the workspace/agent tables (schema v7: migrations 4–7, which
@@ -197,7 +236,9 @@ first. License: Apache-2.0 (LICENSE).
   `totp_secret` (sealed), `totp_last_step` (replay guard, compare-and-set), `totp_recovery` (hashes, compare-and-set)
   from migration 8. Admin reset (`resetUser`) clears them. SSO and ALB sign-ins skip it.
 - Integrations: one file per plugin in `src/lib/plugins/` + a line in `registry.ts`; `emit()` in
-  `src/lib/server/events.ts` (5 s timeout, one retry, 60 s dedupe, deliveries kept 14 days); `src/lib/server/notify.ts`
+  `src/lib/server/events.ts` (5 s timeout, one retry, deliveries kept 14 days; `createGate()` in `src/lib/plugins/events.ts`
+  decides per integration: the same news once a minute, a problem once unless it gets worse, a recovery only to who heard of
+  the problem); `src/lib/server/notify.ts`
   turns sampler transitions and actions into events; the CI watcher starts from `src/instrumentation.ts`. Outbound URLs
   go through `safeFetch` / `checkTarget` in `src/lib/plugins/http.ts`: the host is resolved once, every address is
   checked and pinned for the socket (the TLS name is kept), the signal bounds the DNS lookup, link-local is refused in
@@ -404,50 +445,52 @@ first. License: Apache-2.0 (LICENSE).
 - Cloud map: every AWS service (and Cloudflare, and declared workloads) is a **provider** in
   `src/lib/server/providers/*.ts` (contract in `providers/types.ts`, groups `ecs.ts`, `compute.ts`, `serverless.ts`,
   `edge.ts`, simulated data under `providers/mock/`, names in `mock-names.ts`). `src/lib/server/inventory.ts` plans
-  provider × region runs (pure rules in `src/lib/inventory/schedule.ts`: scopes, two phases — home + global first, other
-  regions merged within 120 s — deadlines with checkpoints, completeness), persists each run (`inventory-store.ts`,
-  encoding in `src/lib/inventory/snapshot.ts`, mentions sealed) and after a restart serves the persisted map, labelled
-  stale, read from the same AWS account only. It runs them,
+  provider × region runs (pure rules in `src/lib/inventory/schedule.ts`: scopes, two phases — home + global first,
+  other regions merged within 120 s — deadlines with checkpoints, completeness), persists each run
+  (`inventory-store.ts`, encoding in `src/lib/inventory/snapshot.ts`, mentions sealed) and after a restart serves the
+  persisted map, labelled stale, read from the same AWS account only. It runs them,
   `src/lib/inventory/{infer,assign,idle,propagate}.ts` merge, link, place, apply the cross-resource health rules
   (R1–R9; R10 hides an untouched default VPC with its subnets, internet gateway and default security group — nothing
-  else in it, no network interface on that group) and mark idle (pure, tested), the UI is `/map` (`src/components/map/*`, layout in
-  `src/lib/inventory/layout.ts`); `/resources` is the All-resources table (`components/map/table.tsx`, rules in
-  `table-rules.ts`). Pan and zoom live outside React in `components/map/viewport.ts` (frames move the plane through
-  refs; React renders when a gesture ends); filters, pass-through edges and the URL are pure in
-  `components/map/filter.ts` — its `inScope()` and `passes()` also filter the table, so a search, idle, problems or picked kinds
-  give one count on both pages (the table has no layers). Every provider action runs through `src/lib/server/inventory-actions.ts` (validate → role
-  × protection → self/when → capability → plan → typed confirmation → `mutate()` with the resource's canonical keys →
-  live tag read (`authoritative()`, else a forced re-discovery; refused when unread) → protection/self re-decided →
-  intent → run; rules pure in `src/lib/inventory/action-rules.ts`). A plan may carry `echo` — fields the confirmation
-  sends back in `input` (ecs-image's `expectedRevision`); a schema field marked `"x-echo": true` is filled from it, never
-  typed (`title`, `x-group` / `x-groups` are form hints, in `JsonSchema`). Per-run reconciliation (resources pending
+  else in it, no network interface on that group) and mark idle (pure, tested), the UI is `/map`
+  (`src/components/map/*`, layout in `src/lib/inventory/layout.ts`); `/resources` is the All-resources table
+  (`components/map/table.tsx`, rules in `table-rules.ts`). Pan and zoom live outside React in
+  `components/map/viewport.ts` (frames move the plane through refs; React renders when a gesture ends); filters,
+  pass-through edges and the URL are pure in `components/map/filter.ts` — its `inScope()` and `passes()` also filter
+  the table, so a search, idle, problems or picked kinds give one count on both pages (the table has no layers). Every
+  provider action runs through `src/lib/server/inventory-actions.ts` (validate → role × protection → self/when →
+  capability → plan → typed confirmation → `mutate()` with the resource's canonical keys → live tag read
+  (`authoritative()`, else a forced re-discovery; refused when unread) → protection/self re-decided → intent → run;
+  rules pure in `src/lib/inventory/action-rules.ts`). A plan may carry `echo` — fields the confirmation sends back in
+  `input` (ecs-image's `expectedRevision`); a schema field marked `"x-echo": true` is filled from it, never typed
+  (`title`, `x-group` / `x-groups` are form hints, in `JsonSchema`). Per-run reconciliation (resources pending
   deletion confirmation), slim rows, the ETag and coverage freshness are pure in `src/lib/inventory/vanish.ts`; idle
-  evidence (R20) and the hourly activity budget (`CONSOLE_ACTIVITY_BUDGET`) in `src/lib/inventory/idle.ts`. Provider groups run in this order: `ecs`, `compute`, `serverless`, `edge`, `network`, `security`,
-  `observability`, `delivery`, `databases`, `platforms`, `ml`, then `catchall.ts` last. A provider declares `kinds`,
-  `scope` (`regional` | `global` + `homeRegion` | `home`) and `covers` — Resource Explorer types, checked against
+  evidence and the hourly activity budget (`CONSOLE_ACTIVITY_BUDGET`) in `src/lib/inventory/idle.ts`. Provider
+  groups run in this order: `ecs`, `compute`, `serverless`, `edge`, `network`, `security`, `observability`,
+  `delivery`, `databases`, `platforms`, `ml`, then `catchall.ts` last. A provider declares `kinds`, `scope`
+  (`regional` | `global` + `homeRegion` | `home`) and `covers` — Resource Explorer types, checked against
   `src/lib/inventory/aws-resource-types.json`. Keys of the coverage kinds are ARNs from `arnOf`
-  (`src/lib/inventory/arn.ts`; the global builders take the home partition); the console keys (`ecs:service/…`, `elb:`,
-  `rds:`, `elasticache:`, `ec2:`) get `@<region>` outside the home region (the bare EC2 key and the ARN are aliases; EKS
-  workload keys get `@<region>` too). Environment ids renamed for a region (`production-eu-west-1`) also catch that
-  region's resources whose tags or names say `production` (`regionalEnv` in `assign.ts`). Security-group "allowed"
-  edges into data stores are port-aware (`ruleReaches` in `discover.ts`; `listenPorts` in `infer.ts`). ECS services
-  alias their task-definition family ARN, which EventBridge Scheduler and Pipes targets name. A catch-all row of a type
-  its provider covers that matched nothing is a stale Resource Explorer entry when other rows of that type and region
-  did match (left out with a note); when none matched it stays hidden and flagged as a key-format bug (`foldGenerics`
-  in `infer.ts`). Systems Manager managed-instance rows fold into their EC2 instance (their ARN becomes one of its
-  aliases). Rule 4 of `assign.ts` (stage words in an id) never reads a `default…` name: AWS gives those to what it creates
-  in every region (`default.memorydb-redis7.search.preview` made a "sandbox" environment). Several listener rules into
-  one target group share one label, the first rule's hosts plus `+N` (`lbLinks`). Generic resources take labels, categories
-  and map visibility from `src/lib/inventory/aws-services.ts` (UI code uses `categoryOf` / `kindLabelOf` / `serviceOf`
-  and `iconOf` / `shortOf`, never `KIND_INFO[r.kind]` for a resource). Mock names for every provider live in
-  `mock-names.ts` (frozen). Registered-but-unbuilt providers answer `NOT_IMPLEMENTED` (`src/lib/permissions.ts`) and
-  show as "coming soon", outside the counts. IAM statements for providers are generated (`npm run iam:policy`; also
-  `-- --print … --regions --set --principal`); the test fails when a provider calls an undeclared AWS action or the
-  policy files are stale. `infra/iam-policy.json` also denies the console's own SSM parameters, secrets and env file
-  (placeholders `CONSOLE_PARAM_PREFIX`, `CONSOLE_SECRET_PREFIX`, `CONSOLE_ENV_FILE`; F34). `forRegions()` widens
-  `REGION` to `*` for a multi-region console (the CLI and Settings → AWS permissions), and `withPrincipal()` names the
-  role `SimulateOwnPermissions` may simulate (`--principal`; the Policy builder's ROLE field).
-  `src/lib/inventory/covers.test.ts` checks provider covers against the snapshot. `npm run parity`
+  (`src/lib/inventory/arn.ts`; the global builders take the home partition); the console keys (`ecs:service/…`,
+  `elb:`, `rds:`, `elasticache:`, `ec2:`) get `@<region>` outside the home region (the bare EC2 key and the ARN are
+  aliases; EKS workload keys get `@<region>` too). Environment ids renamed for a region (`production-eu-west-1`) also
+  catch that region's resources whose tags or names say `production` (`regionalEnv` in `assign.ts`). Security-group
+  "allowed" edges into data stores are port-aware (`ruleReaches` in `discover.ts`; `listenPorts` in `infer.ts`). ECS
+  services alias their task-definition family ARN, which EventBridge Scheduler and Pipes targets name. A catch-all row
+  of a type its provider covers that matched nothing is a stale Resource Explorer entry when other rows of that type
+  and region did match (left out with a note); when none matched it stays hidden and flagged as a key-format bug
+  (`foldGenerics` in `infer.ts`). Systems Manager managed-instance rows fold into their EC2 instance (their ARN
+  becomes one of its aliases). Rule 4 of `assign.ts` (stage words in an id) never reads a `default…` name: AWS gives
+  those to what it creates in every region (`default.memorydb-redis7.search.preview` made a "sandbox" environment).
+  Several listener rules into one target group share one label, the first rule's hosts plus `+N` (`lbLinks`). Generic
+  resources take labels, categories and map visibility from `src/lib/inventory/aws-services.ts` (UI code uses
+  `categoryOf` / `kindLabelOf` / `serviceOf` and `iconOf` / `shortOf`, never `KIND_INFO[r.kind]` for a resource). Mock
+  names for every provider live in `mock-names.ts` (frozen). Registered-but-unbuilt providers answer `NOT_IMPLEMENTED`
+  (`src/lib/permissions.ts`) and show as "coming soon", outside the counts. IAM statements for providers are generated
+  (`npm run iam:policy`; also `-- --print … --regions --set --principal`); the test fails when a provider calls an
+  undeclared AWS action or the policy files are stale. `infra/iam-policy.json` also denies the console's own SSM
+  parameters, secrets and env file (placeholders `CONSOLE_PARAM_PREFIX`, `CONSOLE_SECRET_PREFIX`, `CONSOLE_ENV_FILE`).
+  `forRegions()` widens `REGION` to `*` for a multi-region console (the CLI and Settings → AWS permissions), and
+  `withPrincipal()` names the role `SimulateOwnPermissions` may simulate (`--principal`; the Policy builder's ROLE
+  field). `src/lib/inventory/covers.test.ts` checks provider covers against the snapshot. `npm run parity`
   (`scripts/parity.mjs`) compares a running console's inventory with Resource Explorer and an expectations file
   (read-only AWS CLI calls); where the two disagree, either way, the service's own list call settles it.
 - Docs: `docs/*.md`, rendered in-app at `/docs`.
@@ -482,7 +525,8 @@ real-account agent run has been made.
   history, the sampler's latest overviews and listeners — must live on `globalThis`, or routes see empty state. The
   flip side: in `next dev`, the sampler keeps the module versions it started with, so after editing `mock.ts` restart
   the dev server before trusting `/api/envs`, the issues list or `npm run smoke` (Re-scan now only refreshes discovery
-  until the stale sampler's next pass writes the shared cache again).
+  until the stale sampler's next pass writes the shared cache again). The same after editing an operation's description: the
+  worker keeps the old tool list, and every agent run stops with "tool definitions changed during the run".
 - A connection string outranks a security-group rule for the same pair; host-network services share the host's SGs,
   so SG-only edges from them are dropped for display but still used for attribution.
 - Route `RouteContext` types are generated: `npm run typecheck` runs `next typegen` before `tsc`.
@@ -508,7 +552,8 @@ real-account agent run has been made.
 - Uptime history is persisted (`state_changes` transitions + `settings` `observed:<env>` spans) and restored per env
   before the first record. The sampler re-arms with `setTimeout`, samples 4 envs at a time and verifies ECS operations,
   filtered in SQL (`VERIFIED_ACTION_SQL`) so other operations can't crowd them out. Probe flap-guard counts live on
-  `globalThis.__consoleProbeFailures` (`{ n, at }`, reset after 60 s).
+  `globalThis.__consoleProbeFailures` (`{ n, at }`): one failure is forgotten after 60 s, a second makes the URL failing until
+  it passes.
 - Never call `mutate()` inside `db.tx()` (refused), and never await another request's DB work inside a `tx()` callback
   (SQLite would wait for your own transaction). Coordinator state (key mutexes, draining flag, boot id, process
   heartbeats, the mutation-context AsyncLocalStorage, listeners) lives on `globalThis.__consoleMutations`.
@@ -591,11 +636,23 @@ real-account agent run has been made.
   arrays when `signature.ts` says nothing shown changed (F51), so memos keyed on `view.resources` stay stable across
   polls while `generatedAt`, providers and completeness come from the newest build. Anything else reading
   `INVENTORY_KEY` through SWR (the command palette) uses the same fetcher.
+- The menu is one table, `src/lib/nav.ts`: every page's address, title, "g" key, palette name, group and whether the
+  header's environment switch belongs on it. The sidebar, the phone menu, `SectionTabs`, the palette, the shortcuts' help
+  and `document.title` read it; `nav.test.ts` fails for a page that isn't in it and for a changed address or key. A page
+  with an environment filter of its own (`ownEnvFilter()`) has no switch, so "all" can't become the console's environment.
+  Pages that fill the window subtract `--section-bar`, the height of the tabs above them.
+- The Overview's table (`src/components/overview/tables.tsx`, rules in `src/lib/overview-table.ts`) takes requests, 5xx and
+  p99 from `overviewRequests()`: one window per 5 minutes and environment whoever asks, because it is the landing page.
+  Don't point it at `/api/performance`: that window moves every minute.
 - The URL decides what a page shows. The environment is settled from `?env=` while `EnvProvider` renders
   (`src/lib/env-choice.ts`), so a page never asks the server for the previous one: just link to `?env=`, never call
   `setEnv` first. A page that shows one environment calls `useEnvInUrl()`, which adds a missing `?env=`. Other state:
   `useUrlState` / `writeSearch` (`src/lib/client/url-state.ts`), the open panel: `openResource` / `useOpenResource`.
   `history.replaceState(window.history.state, …)` is invisible to `useSearchParams` (Next takes it for its own write):
   pass `null`, or use `writeSearch`.
+- Unsaved work in a panel: `useUnsaved(what)` (`components/confirm.tsx`) asks before it is lost. It hears links, Back and
+  reloads by itself; code that navigates goes through `openResource`, `setEnv` or `useLeavingRouter().push`
+  (`src/lib/client/unsaved.ts`), never a bare `router.push` where a panel can be open. The draft lives in the panel, not
+  in a tab (only the active tab is mounted). A variables draft carries the task-definition revision it was read from.
 - The region filter lives in the URL and localStorage; every `useRegionFilter()` instance follows a change made
   anywhere (`setRegion` dispatches `REGION_EVENT` = `console:region`; each instance re-reads on it and on `popstate`).

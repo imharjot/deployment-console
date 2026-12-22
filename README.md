@@ -15,7 +15,7 @@ safe, audited changes, without giving everyone access to the AWS console.
 
 [**Try the demo**](#try-it-in-60-seconds) · [Connect AWS](#point-it-at-your-aws-account) · [Docs](docs/index.md) · [Deploy for your team](docs/deploy.md) · [Roadmap](#roadmap)
 
-<img src="docs/images/overview.png" alt="An environment's overview: services, data stores, external systems and how they connect" width="100%" />
+<img src="docs/images/overview.png" alt="An environment's overview: the open issues, then every service on one line with its state, requests, errors, latency, load and version" width="100%" />
 
 </div>
 
@@ -90,13 +90,13 @@ AWS CLI commands for exactly the services you want. [Connect AWS](docs/connect-a
 
 | | |
 |---|---|
-| **Overview** | A live map of each environment, with services, databases, caches, load balancers and external systems connected by what they actually reach. Uptime bars, an issues drawer and a ⌘K palette. |
+| **Overview** | What is wrong now, and every service of an environment on one line: state and reason, tasks, requests, 5xx, p99, CPU and memory, version, last deployment, with Logs and Restart beside it. A live map of the environment is one click away, with services, databases, caches, load balancers and external systems connected by what they actually reach. Uptime bars, an issues drawer and a ⌘K palette. |
 | **Cloud map** | The whole account on one map: ECS, EC2, EKS, Lambda, SQS, SNS, EventBridge, S3, CloudFront, Route 53, Cloudflare and 50+ more services, with connections, idle resources and planned actions (deploy a Lambda, purge a queue, invalidate a CDN path). |
-| **Logs** | Live tail across services, a query language, a histogram you can drag to zoom, facets, CloudWatch filter patterns, Logs Insights and view-in-context. |
-| **Metrics** | Requests per second, p50 / p90 / p99 latency and error rate from the load balancer, plus CPU, memory, database and host metrics with deploy markers. |
-| **Actions** | Restart, stop and start, roll back to any revision, start and stop EC2 hosts and RDS databases. Each one is guarded, confirmed and audited. |
+| **Logs** | Every line of every task and container, live or over any range up to 30 days, in one filter language. Counts by level you can drag to zoom, the lines around a line, all lines of a request, links to one line, and your own Logs Insights queries. |
+| **Metrics** | Requests, latency percentiles and errors per service, with the load balancer's own 502, 503 and 504 explained; CPU and memory with their peaks; databases, caches and hosts; deploy markers. Any window up to 30 days. |
+| **Actions** | Restart, stop and start, roll back to a recent revision, start and stop EC2 hosts and RDS databases. Each one is guarded, confirmed and audited. |
 | **Variables** | Every environment variable of a service (plain, SSM, Secrets Manager or S3 env file), masked until revealed and edited through a review. |
-| **CI & releases** | GitHub Actions runs with steps, test results and logs, re-runs, and what each environment runs compared with the next. |
+| **Changes** | Every deployment, rollback, problem and action on one timeline, also without GitHub; which version each environment runs; GitHub Actions runs with steps, test results, logs and re-runs. |
 | **Create & scale** | Copy a service, scale it, run one-off tasks and add EC2 hosts, with a plan and a monthly cost estimate first. |
 | **Costs** | Month to date, forecast, spend by service and environment, and anomalies from Cost Explorer. |
 | **Teams** | Password or OIDC single sign-on, four roles (viewer → admin), invites and an audit log. |
@@ -111,9 +111,9 @@ it works on a phone.
 
 | Cloud map | Logs |
 |---|---|
-| ![The cloud map: every resource in the account by environment and category, with connections](docs/images/cloud-map.png) | ![Live log tail with a histogram, level facets and a query language](docs/images/logs.png) |
+| ![The cloud map: every resource in the account by environment and category, with connections](docs/images/cloud-map.png) | ![Live logs of several services with a filter and counts by level](docs/images/logs.png) |
 | **Metrics** | **Settings → AWS permissions** |
-| ![Request rate, latency percentiles and error rate with deploy markers](docs/images/metrics.png) | ![What each AWS service needs, with filters, coverage and a policy builder](docs/images/settings.png) |
+| ![Requests, errors and latency percentiles of six hours, with deploy markers](docs/images/metrics.png) | ![What each AWS service needs, with filters, coverage and a policy builder](docs/images/settings.png) |
 
 </details>
 

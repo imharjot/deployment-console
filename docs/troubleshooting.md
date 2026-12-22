@@ -54,13 +54,17 @@ server log (your terminal, `docker compose logs console`, or the `/ecs/deploymen
 | The CI page says *Connect GitHub to see runs* | no GitHub token (the API answers 503 `not_configured`) | set `GITHUB_TOKEN` (CI only works with `CONSOLE_SOURCE=aws`; the demo simulates it) |
 | A database sits under "Not attributed to any environment" | no tag, name or connection places it | tag it `console:env=<id>` or list it in the config file |
 | A missing arrow | the dependency isn't visible (endpoint in Secrets Manager, external SaaS) | add it under `connections` in the config file |
-| Request performance: "no request data" | no load balancer, and no reverse proxy with Caddy JSON access logs | put the services behind an ALB, or enable `log { format json }` in Caddy |
-| A service is DEGRADED although it works | a failing `console:healthcheck` probe (it must answer HTTP 200 without redirects) or an unhealthy load-balancer target | open the service's panel: the reasons say which signal failed |
+| Metrics: requests "not measured" | no load balancer, and no reverse proxy with Caddy JSON access logs | put the services behind an ALB, or enable `log { format json }` in Caddy |
+| A service is DEGRADED although it works | a failing `console:healthcheck` probe (it must answer HTTP 200 without redirects) or an unhealthy load-balancer target; or its last rollout failed and rollback is off, which stands until another one completes | open the service's panel: the reasons say which signal failed |
 | "console:healthcheck tag … — not probed" under Settings | the tag isn't an `http://` or `https://` URL, has spaces or a password in it, or is longer than 2,048 characters | fix the tag; the console probes nothing else |
-| Logs: "following 24 of N log streams" | the console tails at most 24 streams (the newest per service) and polls quiet streams every 10 s, to stay under CloudWatch's 25-per-second GetLogEvents quota | pick fewer services |
-| Search: "No matches in the part scanned so far" | the search reads the range in time-bounded steps | **Continue scanning**, or use Logs Insights for wide ranges |
+| Logs: a service "is missing", with a reason | CloudWatch refused or didn't answer for that service; the others are complete | the reason names the permission or the log group; a busy CloudWatch is asked again by itself, and older lines when you scroll up |
+| Logs: "Not read: 14:02 to 14:05" | the page was away, or the service wrote more than could be caught up on | **Read it** opens those minutes as a time range |
+| Logs: "None of the 2,000 lines … pass the filters" | Live filters the lines it has loaded | **Search the last 24 hours**, or choose a time range: CloudWatch then searches all of it |
+| Logs: "This filter is too long to run over a time range" | a filter that compares many fields passes CloudWatch's limit | compare fewer fields, or search for text |
+| Logs: "Waiting for other searches to finish" | eight searches over a time range are running already | it starts by itself when one of them ends |
 | Logs Insights answers 429 | at most 10 queries per person per 5 minutes, 5 running at once | wait for running queries to finish |
-| UNKNOWN everywhere and an amber banner | the browser couldn't refresh the data for longer than it stays fresh | the banner names the time of the data and the error; **Retry** tries again. Nothing is shown as healthy from old data |
+| "The console didn't answer" | the console is restarting, a proxy in front of it gave up, or your network is down | nothing to do: the page tries again every few seconds. "Can't reach AWS" is the other case: the console answered, with the reason |
+| UNKNOWN everywhere and an amber banner | the browser couldn't refresh the data for longer than it stays fresh | the banner names the time of the data and the error; the page asks again within 15 seconds, **Retry** at once. Nothing is shown as healthy from old data |
 
 ## Environment variables
 
