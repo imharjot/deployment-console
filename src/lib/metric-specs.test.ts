@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { albSpecs, elasticacheSpecs, perMinuteScale, periodFor, rdsSpecs } from "./metric-specs.ts";
+import { albSpecs, elasticacheSpecs, elbErrorSpecs, perMinuteScale, periodFor, rdsSpecs, withMaximum } from "./metric-specs.ts";
 
 test("rdsSpecs: CPU, connections, latency in ms, IOPS, memory in MiB and storage in GiB (F70)", () => {
   const s = rdsSpecs("acme-db");
@@ -61,4 +61,17 @@ test("perMinuteScale normalises Sum buckets; periodFor matches Cloud.metrics()",
   // 600 requests in a 5-minute bucket = 120 /min.
   assert.equal(600 * perMinuteScale(periodFor(360)), 120);
   assert.deepEqual([periodFor(60), periodFor(180), periodFor(181), periodFor(1440), periodFor(1441)], [60, 60, 300, 300, 3600]);
+});
+
+test("elbErrorSpecs: every code the load balancer answers itself, per load balancer", () => {
+  const s = elbErrorSpecs("app/acme-public/def");
+  assert.deepEqual(s.map((x) => x.metric), ["500", "502", "503", "504", "5XX", "4XX"].map((c) => `HTTPCode_ELB_${c}_Count`));
+  assert.ok(s.every((x) => x.stat === "Sum" && Object.keys(x.dims).join() === "LoadBalancer"), "none of them has a TargetGroup dimension");
+});
+
+test("withMaximum: an averaged gauge gets its maximum beside it; sums, minimums and percentiles stay as they are", () => {
+  const s = withMaximum([...rdsSpecs("acme-db"), ...albSpecs("tg", "lb")]);
+  assert.deepEqual(s.filter((x) => x.metric === "CPUUtilization").map((x) => [x.label, x.stat, x.chart]), [["CPU", "Average", "dbcpu"], ["CPU max", "Maximum", "dbcpu"]]);
+  assert.deepEqual(s.filter((x) => x.metric === "FreeableMemory" || x.metric === "RequestCount").map((x) => x.stat), ["Minimum", "Sum"]);
+  assert.equal(s.find((x) => x.label === "Read max")?.scale, 1000, "scaled like its average");
 });

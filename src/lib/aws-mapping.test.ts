@@ -11,6 +11,7 @@ import {
   type ClusterTasks, type SdkContainerDef, type SdkService, type SdkTask, type TaskReader,
 } from "./aws-mapping.ts";
 import { periodFor } from "./metric-specs.ts";
+import { lastMinutes } from "./metric-window.ts";
 import { HttpError } from "./server/errors.ts";
 import { mockCi, mockCloud } from "./server/mock.ts";
 import type { RawService, RawTaskDef } from "./types.ts";
@@ -643,7 +644,7 @@ test("mock: env files carry ETags and refuse a stale write; secrets carry versio
 test("mock: metrics use CloudWatch's period for the window (F03)", async () => {
   const c = mockCloud(R);
   for (const minutes of [60, 360, 7 * 1440]) {
-    const out = await c.metrics([{ id: "cpu", namespace: "AWS/ECS", metric: "CPUUtilization", dims: { ClusterName: "acme-production", ServiceName: "api" }, stat: "Average" }], minutes);
+    const out = await c.metrics([{ id: "cpu", namespace: "AWS/ECS", metric: "CPUUtilization", dims: { ClusterName: "acme-production", ServiceName: "api" }, stat: "Average" }], lastMinutes(minutes));
     const pts = out.cpu;
     assert.equal(pts[1][0] - pts[0][0], periodFor(minutes) * 1000);
     assert.ok(pts.length <= minutes / (periodFor(minutes) / 60) + 2, `${minutes} min → ${pts.length} points`);
@@ -728,6 +729,17 @@ test("aws.ts: a write is sent once and a reset after sending is outcome unknown;
           return json(200, { ScalableTargets: [{ ServiceNamespace: "ecs", ResourceId: "service/acme-production/api", ScalableDimension: "ecs:service:DesiredCount", MinCapacity: 2, MaxCapacity: 6, RoleARN: "arn:role", CreationTime: 1_700_000_000 }] });
         case "DescribeScalingPolicies":
           return json(200, { ScalingPolicies: [{ PolicyARN: "arn:p", PolicyName: "acme-api-cpu-target", ServiceNamespace: "ecs", ResourceId: "service/acme-production/api", ScalableDimension: "ecs:service:DesiredCount", PolicyType: "TargetTrackingScaling", CreationTime: 1_700_000_000, TargetTrackingScalingPolicyConfiguration: { TargetValue: 60, PredefinedMetricSpecification: { PredefinedMetricType: "ECSServiceAverageCPUUtilization" } } }] });
+        case "FilterLogEvents":
+          return json(200, { events: [{ eventId: "39", timestamp: 5, message: "boom", logStreamName: "ecs/api/1", ingestionTime: 6 }], nextToken: "b/1" });
+        case "StartQuery":
+          return json(200, { queryId: "q-1" });
+        case "GetQueryResults": {
+          const row = (n: string) => [{ field: "@message", value: n }, { field: "@ptr", value: `p${n}` }];
+          const statistics = { recordsMatched: 7, recordsScanned: 9, bytesScanned: 100 };
+          return JSON.parse(body).nextToken
+            ? json(200, { status: "Complete", results: [row("3")], statistics })
+            : json(200, { status: "Complete", results: [row("1"), row("2")], statistics, nextToken: "page-2" });
+        }
         case "DescribeImages":
           return json(400, { __type: "ImageNotFoundException", message: "The image with imageId {imageTag:'gone'} does not exist" });
         case "DescribeParameters":
@@ -778,6 +790,8 @@ test("aws.ts: a write is sent once and a reset after sending is outcome unknown;
     const tryIt = async (k, f) => { try { out[k] = { ok: await f() }; } catch (e) { out[k] = { name: e.name, unknown: e instanceof OutcomeUnknownError, status: e instanceof HttpError ? e.status : undefined, message: String(e.message).slice(0, 120) }; } };
     await tryIt("update", () => c.updateService("acme-staging", "api", { desired: 2 }));
     await tryIt("events", () => c.events("acme-staging", "api"));
+    await tryIt("newest", () => c.filterLogs("/ecs/api", { pattern: "boom", start: 1, end: 9, limit: 50, prefix: "ecs/api/", newestFirst: true, timeoutMs: 9000 }));
+    await tryIt("query", async () => c.insightsResults(await c.insightsStart(["/ecs/api"], { text: "fields @message", simulate: { match: () => true } }, 1500, 9900, 20000)));
     await tryIt("runTask", () => c.runTask({ cluster: "acme-staging", service: "worker", taskDefinition: "arn:td", capacityProviderStrategy: [], placementConstraints: [], placementStrategy: [], tags: { "console:created": "true" }, clientToken: "op_" + "x".repeat(80) }));
     await tryIt("health1", () => c.targetHealth(["arn:aws:elasticloadbalancing:${R}:${ACCT}:targetgroup/api-prod/1"]));
     await tryIt("health2", () => c.targetHealth(["arn:aws:elasticloadbalancing:${R}:${ACCT}:targetgroup/api-prod/1"]));
@@ -814,6 +828,15 @@ test("aws.ts: a write is sent once and a reset after sending is outcome unknown;
     assert.equal(count("UpdateService"), 1, "writes are never retried by the SDK");
     assert.equal(r.events.unknown, false);
     assert.equal(count("DescribeServices"), 3, "reads keep the SDK's retries");
+    // Logs: newest first is startFromHead: false, a line keeps its event id; Insights results are read to the last page.
+    assert.deepEqual(r.newest.ok, { events: [{ id: "39", ts: 5, msg: "boom", stream: "ecs/api/1" }], next: "b/1" });
+    assert.deepEqual(JSON.parse(bodies.get("FilterLogEvents")![0]), {
+      logGroupName: "/ecs/api", startTime: 1, endTime: 9, filterPattern: "boom", logStreamNamePrefix: "ecs/api/", startFromHead: false, limit: 50,
+    });
+    assert.deepEqual(JSON.parse(bodies.get("StartQuery")![0]), { logGroupNames: ["/ecs/api"], queryString: "fields @message", startTime: 1, endTime: 9, limit: 20000 });
+    assert.deepEqual(r.query.ok, {
+      status: "Complete", rows: ["1", "2", "3"].map((n) => ({ "@message": n, "@ptr": `p${n}` })), stats: { recordsMatched: 7, recordsScanned: 9, bytesScanned: 100 },
+    });
     // Client token: hashed to 64 characters, sent.
     const sentToken = JSON.parse(bodies.get("RunTask")![0]).clientToken as string;
     assert.equal(sentToken.length, 64);

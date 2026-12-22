@@ -29,6 +29,22 @@ test("the global cap holds across keys, and the per-key cap within one", async (
   assert.deepEqual(l.stats(), {});
 });
 
+test("a key with slots of its own starts while every global slot is taken, and takes none", async () => {
+  const l = keyedLimiter({ global: 2, perKey: () => 2, ownSlots: (k) => k === "tail" });
+  const others = ["a", "b", "c"].map((k) => ({ k, g: gate() }));
+  const tails = [gate(), gate(), gate()];
+  const runs = [...others.map((o) => l.run(o.k, o.g.fn)), ...tails.map((t) => l.run("tail", t.fn))];
+  await tick();
+  assert.deepEqual(others.map((o) => o.g.started), [true, true, false]);
+  assert.deepEqual(tails.map((t) => t.started), [true, true, false], "its own cap still holds");
+  others[0].g.open();
+  await tick();
+  assert.equal(others[2].g.started, true, "running tails hold no global slot");
+  for (const g of [...others.map((o) => o.g), ...tails]) g.open();
+  await Promise.all(runs);
+  assert.deepEqual(l.stats(), {});
+});
+
 test("a small service is not starved by a big one (audit-plan inventory-engine 2c)", async () => {
   const l = keyedLimiter({ global: 4, perKey: (k) => (k === "big" ? 4 : 2) });
   const order: string[] = [];

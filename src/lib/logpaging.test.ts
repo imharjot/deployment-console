@@ -187,6 +187,14 @@ test("search: throttling returns what was found and the token to resume from", a
   assert.deepEqual([r.events.length, r.next, r.throttled], [2, "p2", true]);
   const first = await scanPages(async () => Promise.reject(Object.assign(new Error("x"), { name: "LimitExceededException" })), { want: 1, deadline: Infinity });
   assert.deepEqual([first.next, first.throttled, first.pages], [undefined, true, 0], "throttled before the first page: nothing to resume, start again");
+  // A page that outlives the search's time is no failure either: the lines found so far stay.
+  let k = 0;
+  const slow = async () => {
+    if (k++) throw new DOMException("timed out", "TimeoutError");
+    return { events: [{ ts: 1, msg: "x", stream: "s" }], next: "p1" };
+  };
+  const cut = await scanPages(slow, { want: 200, deadline: Infinity });
+  assert.deepEqual([cut.events.length, cut.next, cut.outOfTime], [1, "p1", true]);
   await assert.rejects(scanPages(async () => Promise.reject(new Error("AccessDeniedException")), { want: 1, deadline: Infinity }), /AccessDenied/);
   assert.ok(isThrottled({ name: "ThrottlingException" }) && !isThrottled(new Error("boom")));
 });

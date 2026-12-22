@@ -215,8 +215,8 @@ const THROTTLED = /Throttl|LimitExceeded|TooManyRequests|Rate exceeded/i;
 export const isThrottled = (e: unknown) => THROTTLED.test(`${(e as { name?: string })?.name ?? ""} ${(e as { message?: string })?.message ?? ""}`);
 
 // FilterLogEvents pages until `want` events, no next token, or the deadline — checked before every call, so a page is
-// never started late. Throttled: stop and hand back the token it was about to use (none: it hadn't started), so
-// "Continue scanning" resumes there.
+// never started late. Throttled, or a page that took all the time left: stop and hand back the token it was about to use
+// (none: it hadn't started), so what was found is kept and "Continue scanning" resumes there.
 export async function scanPages(
   page: (token: string | undefined, limit: number) => Promise<{ events: { ts: number; msg: string; stream: string }[]; next?: string }>,
   o: { want: number; deadline: number; token?: string; now?: () => number },
@@ -232,6 +232,7 @@ export async function scanPages(
       r = await page(token, Math.max(1, o.want - events.length));
     } catch (e) {
       if (isThrottled(e)) return { events, next: token, pages, throttled: true }; // next undefined: not started yet
+      if (/^(Timeout|Abort)Error$/.test((e as { name?: string })?.name ?? "")) return { events, next: token, pages, outOfTime: true };
       throw e;
     }
     pages++;

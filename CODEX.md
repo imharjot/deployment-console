@@ -30,6 +30,13 @@ first. License: Apache-2.0 (LICENSE).
   clients with `LIMITS.awsWriteTimeoutMs`; a write cut off after it was sent throws `OutcomeUnknownError`. `aws.ts`
   caches target health per ARN (10 s), load-balancer config (10 min) and scalable targets (5 min); its pure response
   mapping lives in `src/lib/aws-mapping.ts`. The simulated account's launched hosts join ECS 90 s after launch.
+- CloudWatch Logs reads have slots per kind (`logs/tail`, `logs/search`, `logs/insights`, `logs`); `logs/tail` skips the
+  global cap, so the cloud map can't delay a live tail. A page can be short or
+  empty with more behind it; only a missing `next` (`filterLogs`) or an unchanged token (`logEvents`) is the end. The
+  simulated logs (`src/lib/server/mock-logs.ts`) do the same, on purpose. Metric reads take a `MetricWindow`
+  (`src/lib/metric-window.ts`): the whole buckets on the clock that cover the range, up to the last one CloudWatch has
+  finished. A simulated task's start and end are settled when the change is made (`updateService` in `mock.ts`), never
+  later: its log lines follow from them.
 - `console.config.json` (optional, schema in `console.config.schema.json`, parser `src/lib/console-config.ts`) only
   fills gaps. It is loaded by `src/lib/server/config-check.ts`: the last good version stays on
   `globalThis.__consoleConfigFile`; a file that can't be read at boot fails closed (`FAIL_CLOSED_CONFIG`: every
@@ -92,12 +99,20 @@ first. License: Apache-2.0 (LICENSE).
     first scope ever recorded keeps what is there. Operation verification, recent operations and host issues ignore rows
     from before the scope, and the sampler re-checks the scope with AWS until it is confirmed for the generation.
 - Look and feel: tokens, type scale and motion utilities in `src/app/globals.css` (Manrope / JetBrains Mono / Bricolage
-  Grotesque via next/font in `layout.tsx`; body 14px, `text-xs` = 13px, nothing under 11px; `stagger` and `lift` for
-  arrivals and hover). Effects level `<html data-perf>` is set before paint (`layout.tsx`: saved choice, else lite on
-  ≤ 4 threads / ≤ 4 GB / Save-Data / reduced motion): lite drops blur and looping animations, `MotionConfig` keeps
-  fades only, and the `slowerWhenLite` SWR middleware doubles polling (`src/lib/client/perf.ts`). Settings sections
-  and their grouping live in `src/app/settings/sections.ts` (the layout's side nav, section headers and the overview
-  cards); `/account` redirects to `/settings/account`; Settings → Interface holds theme, effects and sidebar.
+  Grotesque via next/font in `layout.tsx`; body 14px, `text-xs` = 13px, nothing under 11px; `lift` for hover).
+  Green, amber and red mean state or a warning (protected, destructive), never decoration; links, focus and the active
+  item are blue (`--accent`), identity hues (`--kind-*`, `--cat-*`, `--edge-*`) stay on the maps and in resource lists,
+  and `src/lib/theme-colours.test.ts` computes all of it, with WCAG AA for every text colour on every surface in both
+  themes. Pages, cards and charts don't animate in (`src/lib/page-motion.test.ts` reads the source for it): motion is
+  for panels, menus and rows that just arrived, and a placeholder crossfades to its data (`Swap`). `useFresh` gets
+  `undefined` until there is data, or the first load counts as arrivals. `PageHeader` (`page-frame.tsx`) is one row: a
+  20–22px title (`PAGE_TITLE`), the page's `description` behind an `InfoTip`, live `status` beside it, then the actions;
+  empty states carry the words. `Segmented` scrolls itself when it is wider than its place, so no page scrolls sideways
+  on a phone. Effects level `<html data-perf>` is set before paint (`layout.tsx`: saved choice, else lite on ≤ 4 threads
+  / ≤ 4 GB / Save-Data / reduced motion): lite drops blur and looping animations, `MotionConfig` keeps fades only, and
+  the `slowerWhenLite` SWR middleware doubles polling (`src/lib/client/perf.ts`). Settings sections and their grouping
+  live in `src/app/settings/sections.ts` (the layout's side nav, section headers and the overview rows); `/account`
+  redirects to `/settings/account`; Settings → Interface holds theme, effects, time zone and sidebar.
 - Dropdowns: `Select` (`src/components/select.tsx`; stepping, typeahead and placement in `src/lib/select-rules.ts`),
   never a native `<select>`. An animated menu in a `Portal` on larger screens (flips up near the bottom, closes on an
   outside press, a scroll elsewhere or a resize), the `Modal` bottom sheet on phones. The trigger keeps focus and points
@@ -110,8 +125,20 @@ first. License: Apache-2.0 (LICENSE).
   disabled goes in its `tip`, and an explanation on a chip in `Tip`, never only a `title`: a Tip shows on hover,
   keyboard focus (it is a tab stop) and a tap, the disabled button inside lets the tap through, and the text stays in
   the accessibility tree. On an enabled button `tip` is a plain title, so the button stays its layout's own element.
-  Nothing calls `window.prompt`: ask in the page (the log query bar's name field). `TimeAgo` re-renders only when its
-  label changes (`useClockAt` with `agoChangesAt`, whole minutes at most), never on the shared 1 s clock.
+  Nothing calls `window.prompt`: ask in the page (the log query bar's name field). `Time` (`TimeAgo` is the same component)
+  shows every time: relative for a day, then "21 Dec 14:02" on a 24-hour clock, with local time and UTC in its tooltip.
+  It re-renders only when its label changes (`useClockAt` with `timeChangesAt`, whole minutes at most), never on the
+  shared 1 s clock.
+- Times and ranges: one preference, local or UTC (`src/lib/client/clock-zone.ts`), which every formatter in
+  `src/lib/client/format.ts` follows by default; a component that must change at once passes `useZone()`. Never
+  `toLocaleTimeString` or `toDateString`. `TimeRangePicker` (`src/components/time-range.tsx`) is the only range control:
+  presets, a from and to (the browser's own date field), earlier, later, wider, the zone switch and an optional Live;
+  `useTimeRange(fallback)` keeps its value in the URL, and the rules are in `src/lib/timerange.ts`. Its third value is why
+  a link's range can't be used (too long, in the future): the page then shows its own range, and passes the reason to the
+  picker's `problem`, which says so.
+- A view on one polled request goes through `Loaded` (`src/components/loaded.tsx`): placeholder, error only when there
+  is nothing to keep, else the data, under a banner when the last refresh failed. Testing `error` before `data` wipes a
+  panel on one failed poll.
 - Views, guarded actions and the background sampler: `src/lib/server/console.ts` (paced by `src/lib/sync-rules.ts`: every
   `CONSOLE_SYNC_MINUTES` while a person used the console in the last 15 min — `markActive()` in `proxy.ts` via
   `src/lib/server/presence.ts`, which also wakes it — every 30 s while an operation awaits verification, paused
@@ -129,7 +156,14 @@ first. License: Apache-2.0 (LICENSE).
   `pickStreams`, idle backoff in the client cursor, a process-wide GetLogEvents `TokenBucket` on
   `globalThis.__consoleLogLimits`, the search loop `scanPages` with `LIMITS.logSearchBudgetMs`); Insights ownership and
   rate limits on `globalThis.__consoleInsights`. The browser keeps a mutable `LogStore` (`src/lib/logstore.ts`, bounded
-  by lines and bytes) and filters with `src/lib/logquery.ts`. Metrics rules are pure in `src/lib/observe-rules.ts` /
+  by lines and bytes; lines have stable ids, pages merge by stream, time and text) and filters with `src/lib/logquery.ts`.
+  One query, two engines: `src/lib/logplan.ts` compiles the same tree to Logs Insights from the same patterns
+  (`loglevel.ts`, `logfields.ts`, `duration.ts`), and what it can't say exactly it refuses, so a change to one side needs
+  the other. Insights runs Java's regex engine; `src/lib/logregex.ts` rewrites what it reads differently. Learnt there: a loop over
+  alternatives (`(?:a|b)*`) on a long line never finishes unless it is possessive, a pattern parsed twice doesn't compile,
+  a pattern that ends in an escaped backslash swallows its closing slash,
+  `ispresent()` takes a field only, `=` finds the texts "10" and "10.0" equal, and `filter true` matches nothing.
+  Metrics rules are pure in `src/lib/observe-rules.ts` /
   `src/lib/perf.ts` (per-minute scaling, own-ALB attribution, markers); CI deployment binding (`ci.deployments`, the
   `console:deploy-workflow` tag) and migration checks in `src/lib/ci-rules.ts`; `rerunCiRun()` (`server/ci.ts`) is the
   only re-run path.
@@ -196,14 +230,19 @@ first. License: Apache-2.0 (LICENSE).
   (the mock refuses the same). `ActionDialog` takes `choices` (a dropdown for a string field); the map draws a drag
   handle on ECS service chips (`ChipHandlers.connectable`, Graph `onConnect`), and `/map?r=<key>&connect=1` opens the
   dialog (the overview panel's Connect to…). Delete service revokes the console's connection rules naming its group.
+- API responses: `handle()` gzips JSON answers to a GET over 1 KB (`src/lib/server/compress.ts`), because Next's own
+  compression skips route handlers. Anything that returns a secret must be a POST (or send `no-transform`): those are
+  never compressed. Event streams and downloads aren't either; ETags must be weak.
 - Costs: `Billing` (`src/lib/server/billing.ts`) is a third door beside `Cloud` and `Ci`, with its own globalThis
   singleton; `billing-aws.ts` always calls Cost Explorer in us-east-1 ($0.01 per request), so a 4-request snapshot is
-  cached in memory and in `settings` (`costs:snapshot`) for `costs.cacheHours`. List-price estimates are pure
-  (`src/lib/costs.ts`, analysis in `src/lib/spend.ts`) and priced in each resource's region from
-  `src/lib/list-prices.ts`, which `scripts/list-prices.mjs` regenerates from the AWS Price List (a region missing from it
-  falls back to us-east-1; `RunRateEnv.regions` says whose prices were used). The run rate prices discovery's ECS
-  environments, then what the resource inventory places elsewhere (`leftovers()`: tag-only environments, EC2 instances
-  outside a cluster, databases and caches in no environment), skipping anything already priced.
+  cached in memory and in `settings` (`costs:snapshot`, claimed there before paying so two instances never both do)
+  for `costs.cacheHours`. Tax is booked on the 1st for the whole month, so comparisons and averages use `withoutTax()`
+  / `dailyUsage()`. List-price estimates are pure (`src/lib/costs.ts`, analysis in `src/lib/spend.ts`) and priced in
+  each resource's region from `src/lib/list-prices.ts`, which `scripts/list-prices.mjs` regenerates from the AWS Price
+  List (a region missing from it falls back to us-east-1; `RunRateEnv.regions` says whose prices were used). The run
+  rate prices discovery's ECS environments, then what the resource inventory places elsewhere (`leftovers()`: tag-only
+  environments, EC2 instances outside a cluster, databases and caches in no environment), skipping anything already
+  priced.
 - Agents & API: every capability is an `Operation` (`src/lib/server/ops/types.ts`) in `ops/core.ts`, `ops/costs.ts` or
   `ops/provision.ts`; `ops/index.ts` validates input (`src/lib/ops-schema.ts`), checks the role, applies the token-mode
   gate (`gate()` in `src/lib/automation.ts`) and creates approvals (`ops/approvals.ts`, atomic transitions, sealed
@@ -375,7 +414,8 @@ first. License: Apache-2.0 (LICENSE).
   `src/lib/inventory/layout.ts`); `/resources` is the All-resources table (`components/map/table.tsx`, rules in
   `table-rules.ts`). Pan and zoom live outside React in `components/map/viewport.ts` (frames move the plane through
   refs; React renders when a gesture ends); filters, pass-through edges and the URL are pure in
-  `components/map/filter.ts`. Every provider action runs through `src/lib/server/inventory-actions.ts` (validate → role
+  `components/map/filter.ts` — its `inScope()` and `passes()` also filter the table, so a search, idle, problems or picked kinds
+  give one count on both pages (the table has no layers). Every provider action runs through `src/lib/server/inventory-actions.ts` (validate → role
   × protection → self/when → capability → plan → typed confirmation → `mutate()` with the resource's canonical keys →
   live tag read (`authoritative()`, else a forced re-discovery; refused when unread) → protection/self re-decided →
   intent → run; rules pure in `src/lib/inventory/action-rules.ts`). A plan may carry `echo` — fields the confirmation
@@ -551,5 +591,11 @@ real-account agent run has been made.
   arrays when `signature.ts` says nothing shown changed (F51), so memos keyed on `view.resources` stay stable across
   polls while `generatedAt`, providers and completeness come from the newest build. Anything else reading
   `INVENTORY_KEY` through SWR (the command palette) uses the same fetcher.
+- The URL decides what a page shows. The environment is settled from `?env=` while `EnvProvider` renders
+  (`src/lib/env-choice.ts`), so a page never asks the server for the previous one: just link to `?env=`, never call
+  `setEnv` first. A page that shows one environment calls `useEnvInUrl()`, which adds a missing `?env=`. Other state:
+  `useUrlState` / `writeSearch` (`src/lib/client/url-state.ts`), the open panel: `openResource` / `useOpenResource`.
+  `history.replaceState(window.history.state, …)` is invisible to `useSearchParams` (Next takes it for its own write):
+  pass `null`, or use `writeSearch`.
 - The region filter lives in the URL and localStorage; every `useRegionFilter()` instance follows a change made
   anywhere (`setRegion` dispatches `REGION_EVENT` = `console:region`; each instance re-reads on it and on `popstate`).

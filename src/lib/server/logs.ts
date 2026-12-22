@@ -48,20 +48,23 @@ class Busy extends Error {}
 
 // One GetLogEvents within the budget. `maxWaitMs`: how long this caller may wait for a token; longer = Busy (the stream
 // is skipped this poll and keeps its place in the cursor).
-async function logEvents(cloud: Cloud, group: string, stream: string, o: Parameters<Cloud["logEvents"]>[2], maxWaitMs: number): Promise<EventsPage> {
-  return L.slots.run(cloud.region, async () => {
+const gate = (cloud: Cloud, maxWaitMs: number) => <T>(read: () => Promise<T>): Promise<T> =>
+  L.slots.run(cloud.region, async () => {
     const wait = L.bucket.take(Date.now(), maxWaitMs);
     if (wait === null) throw new Busy();
     if (wait) await sleep(wait);
-    return cloud.logEvents(group, stream, o);
+    return read();
   });
-}
+const logEvents = (cloud: Cloud, group: string, stream: string, o: Parameters<Cloud["logEvents"]>[2], maxWaitMs: number): Promise<EventsPage> =>
+  gate(cloud, maxWaitMs)(() => cloud.logEvents(group, stream, o));
+const busyError = (e: unknown) => (e instanceof Busy ? new HttpError(429, "log reads are busy — try again in a moment", 2_000) : e);
 
 async function filterPage(cloud: Cloud, group: string, o: Parameters<Cloud["filterLogs"]>[1], deadline: number) {
   const wait = L.filter.take(Date.now(), Math.max(0, deadline - Date.now()));
   if (wait === null) throw Object.assign(new Error("search budget: FilterLogEvents rate"), { name: "ThrottlingException" });
   if (wait) await sleep(wait);
-  return cloud.filterLogs(group, o);
+  // One slow page may use what is left of the search's time, instead of failing it at the usual 5 s.
+  return cloud.filterLogs(group, { ...o, timeoutMs: Math.max(1_000, deadline - Date.now()) });
 }
 
 // Newest lines before `before` across streams, with no gaps (see mergeOlder).
@@ -75,7 +78,7 @@ async function pageBack(cloud: Cloud, keys: string[], before: number | undefined
           return { k, stream: s, page: await logEvents(cloud, g, s, { fromHead: false, end: before, limit: per }, 8_000) };
         } catch (e) {
           if ((e as Error).name === "ResourceNotFoundException") return null;
-          throw e instanceof Busy ? new HttpError(429, "log reads are busy — try again in a moment", 2_000) : e;
+          throw busyError(e);
         }
       }),
     )
@@ -259,7 +262,7 @@ export async function insightsStart(targets: Target[], query: string, start: num
   I.perUser.fail(user.id, now);
   const cloud = await cloudOf(targets);
   const groups = [...new Set(targets.map((t) => t.group))];
-  const raw = await cloud.insightsStart(groups, scopedInsightsQuery(targets, query), start, end, 1000);
+  const raw = await cloud.insightsStart(groups, { text: scopedInsightsQuery(targets, query) }, start, end, 1000);
   const id = cloud.region === homeRegion() ? raw : `${raw}@${cloud.region}`;
   I.owners.set(id, { userId: user.id, groups, region: cloud.region, startedAt: now });
   return { id };
@@ -275,14 +278,15 @@ export async function insightsResults(qid: string, user: Pick<User, "id" | "role
   if ((region ?? homeRegion()) !== owner.region || !(await consoleRegions()).regions.includes(owner.region)) throw new HttpError(400, "bad query id");
   const r = await (await getCloud(owner.region)).insightsResults(id);
   if (r.status !== "Running" && r.status !== "Scheduled") owner.done = true;
-  return r;
+  return { ...r, rows: r.rows.map(({ "@ptr": _ptr, ...row }) => (void _ptr, row)) }; // a pointer means nothing to a reader
 }
 
 // ±100 lines around one event of one stream.
 export async function logContext(target: Target, stream: string, ts: number): Promise<LogPage & { anchor: number }> {
   if (!stream || stream.length > 512 || !Number.isFinite(ts)) throw new HttpError(400, "stream and ts required");
   if (target.prefix && !stream.startsWith(target.prefix)) throw new HttpError(400, "stream does not belong to this service");
-  const r = await (await cloudOf([target])).logAround(target.group, stream, ts, 100);
+  const cloud = await cloudOf([target]);
+  const r = await cloud.logAround(target.group, stream, ts, 100, gate(cloud, 8_000)).catch((e: unknown) => Promise.reject(busyError(e)));
   const lines: LogLine[] = [...r.before, ...r.after].map((e) => [e.ts, 0, e.msg]);
   return { lines, streams: [stream], cursor: null, older: null, anchor: r.before.length };
 }

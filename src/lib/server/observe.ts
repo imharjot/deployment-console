@@ -4,6 +4,7 @@
 import "server-only";
 import { compareWhy, type DeployClass } from "../ci-rules.ts";
 import type { Freshness } from "../freshness.ts";
+import { lastMinutes } from "../metric-window.ts";
 import {
   attribute, capPerService, ecsMarkers, isSteady, mergeMarkers, obsSections, obsSpecs, perfTtlMs, releaseStep, snapMinutes, tgDim, type Marker, type TrafficTarget,
 } from "../observe-rules.ts";
@@ -73,7 +74,7 @@ export async function observability(envId: EnvName, minutesIn: number): Promise<
     databases: cat.databases, caches: cat.caches, hosts: cat.hosts.map((h) => ({ id: h.id, name: h.tags.Name })),
   };
   const specs = obsSpecs(input);
-  const r = await cached(`obs:${env.id}:${minutes}:${fingerprint(specs)}`, 60_000, () => cloud.metrics(specs, minutes));
+  const r = await cached(`obs:${env.id}:${minutes}:${fingerprint(specs)}`, 60_000, () => cloud.metrics(specs, lastMinutes(minutes)));
   const sections = obsSections(input, specs, r.value);
 
   const { deploys, deploysNote } = await markers(env, cat, minutes);
@@ -118,7 +119,7 @@ async function markers(env: EnvInfo, cat: Catalog, minutes: number): Promise<{ d
 // ---------- request performance: RPS, avg/p50/p90/p99, 5xx rate ----------
 
 async function insightsRun(cloud: Cloud, groups: string[], query: string, start: number, end: number): Promise<InsightsResult> {
-  const id = await cloud.insightsStart(groups, query, start, end, 10_000);
+  const id = await cloud.insightsStart(groups, { text: query }, start, end, 10_000);
   const deadline = Date.now() + 20_000;
   for (;;) {
     const r = await cloud.insightsResults(id);
@@ -187,7 +188,8 @@ async function measure(env: EnvInfo, minutes: number, period: number): Promise<P
       add(`lb:${lb}`, "rej", "HTTPCode_ELB_503_Count", { LoadBalancer: lb }, "Sum"); // answered by the ALB itself: no healthy target
     }
     for (const t of a.targets) if (t.lb) latency(`tg:${t.service}:${t.tg}`, { LoadBalancer: t.lb, TargetGroup: t.tg });
-    const data = await cloud.metrics(specs, minutes);
+    const window = lastMinutes(minutes);
+    const data = await cloud.metrics(specs, window);
     const bySeries = new Map<string, AlbSeries>();
     for (const sp of specs) {
       const s = bySeries.get(sp.scope) ?? { req: [], avg: [], p50: [], p90: [], p99: [], e5: [] };
@@ -201,7 +203,7 @@ async function measure(env: EnvInfo, minutes: number, period: number): Promise<P
       series[svc] = parts.length === 1 ? parts[0] : mergeLbSeries(parts);
     }
     const unknown = a.targets.filter((t) => !t.lb).map((t) => t.label);
-    const scoped = fromAlb(series, { start: Date.now() - minutes * 60_000, stepSec: period });
+    const scoped = fromAlb(series, { start: window.start, stepSec: period });
     const notes = [a.lbs.length > 1 ? `measured by ${a.lbs.length} load balancers (CloudWatch); percentiles across them show the slowest` : "measured by the load balancer (CloudWatch)"];
     if (unknown.length) notes.push(`${unknown.join(", ")}: load balancer unknown, not shown per service`);
     return toPerformance(env.id, minutes, period, "alb", scoped, LABELS, notes.join(" · "));
@@ -212,8 +214,9 @@ async function measure(env: EnvInfo, minutes: number, period: number): Promise<P
   if (!proxy?.logs) return toPerformance(env.id, minutes, period, "none", {}, LABELS, "no load balancer and no reverse proxy with CloudWatch logs in this environment");
   if (!/caddy/i.test(proxy.id) && !/caddy/i.test(proxy.ecrRepo ?? "") && !proxy.proxy) return toPerformance(env.id, minutes, period, "none", {}, LABELS, "request metrics need a load balancer or Caddy JSON access logs");
   const bin = binLabel(period);
-  const end = Date.now();
-  const start = end - minutes * 60_000;
+  // Whole, finished bins, like the load balancer's. Insights includes the last second it is given, a window doesn't.
+  const window = lastMinutes(minutes);
+  const [start, end] = [window.start, window.end - 1];
   const stream = proxy.logs.prefix ? ` and @logStream like /^${proxy.logs.prefix.replace(/[/.]/g, "\\$&")}/` : "";
   const base = `filter logger like /http\\.log\\.access/${stream}`;
   const stats = "stats count(*) as n, avg(duration) as avg, pct(duration, 50) as p50, pct(duration, 90) as p90, pct(duration, 99) as p99";

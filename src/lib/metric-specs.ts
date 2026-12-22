@@ -5,6 +5,8 @@
 // Units: RDS reports bytes for memory and storage; they are shown in binary units (MiB, GiB) so 20 GiB of storage
 // reads as 20, not 21.5. Sum statistics are per bucket: multiply by perMinuteScale(period) to show "/min".
 
+import { metricPeriod } from "./metric-window.ts";
+
 export type MetricStat = "Average" | "Maximum" | "Minimum" | "Sum" | "p50" | "p90" | "p95" | "p99";
 
 export interface ChartMetricSpec {
@@ -21,8 +23,8 @@ export interface ChartMetricSpec {
 const MIB = 1 / 1024 ** 2;
 const GIB = 1 / 1024 ** 3;
 
-// The period Cloud.metrics() uses for a window (aws.ts and the mock): 1 min up to 3 h, 5 min up to a day, else 1 h.
-export const periodFor = (minutes: number) => (minutes <= 180 ? 60 : minutes <= 1440 ? 300 : 3600);
+// The bucket size of a window ending now (metric-window.ts decides; a past window's is in its MetricWindow).
+export const periodFor = (minutes: number) => metricPeriod(minutes * 60_000, minutes * 60_000);
 
 // A Sum over a `periodSec` bucket → per minute.
 export const perMinuteScale = (periodSec: number) => 60 / periodSec;
@@ -78,3 +80,18 @@ export function albSpecs(tgDim: string | undefined, lbDim?: string, label?: stri
     { chart: "p95", label: l("Latency p95"), namespace: ns, metric: "TargetResponseTime", dims, stat: "p95", scale: 1000, unit: "ms" },
   ];
 }
+
+// The errors a load balancer answers itself, which no target ever sees: 502 the target closed the connection or
+// crashed, 503 no healthy target, 504 the target timed out, 500 the load balancer's own; plus all 5xx together and all
+// 4xx. CloudWatch publishes them per load balancer only (no TargetGroup dimension), and only for minutes that had some:
+// a missing point is zero.
+export function elbErrorSpecs(lbDim: string): ChartMetricSpec[] {
+  const s = (chart: string, label: string, code: string): ChartMetricSpec => ({
+    chart, label, namespace: "AWS/ApplicationELB", metric: `HTTPCode_ELB_${code}_Count`, dims: { LoadBalancer: lbDim }, stat: "Sum", unit: "/min",
+  });
+  return [...["500", "502", "503", "504"].map((c) => s("elb5xx", c, c)), s("elb5xxall", "All 5xx", "5XX"), s("elb4xx", "All 4xx", "4XX")];
+}
+
+// Every averaged gauge followed by its maximum: an average over 5 minutes or an hour hides a CPU that was at 100 %.
+export const withMaximum = (specs: ChartMetricSpec[]): ChartMetricSpec[] =>
+  specs.flatMap((s) => (s.stat === "Average" ? [s, { ...s, label: `${s.label} max`, stat: "Maximum" }] : [s]));

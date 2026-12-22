@@ -20,8 +20,8 @@ npm run dev                  # http://localhost:3200, signed in as an admin
 `CONSOLE_SOURCE=mock` runs everything against a simulated AWS account for **Acme**, a fictional online shop:
 `acme-staging` (one ECS-on-EC2 host with host networking, Caddy in front, Redis in a container) and `acme-production`
 (Fargate behind an ALB, RDS, ElastiCache), with rollouts, a failed rollout rolled back by the circuit breaker, an
-expired image, migrations in some compares, CI runs with JUnit results and high-volume logs. `AUTH_MODE=dev` signs you in
-as an admin. You never need AWS credentials to work on the console.
+expired image, migrations in some compares, CI runs with JUnit results and a month of logs in the
+shapes real loggers write. `AUTH_MODE=dev` signs you in as an admin. You never need AWS credentials to work on the console.
 
 Because `AUTH_MODE=dev` makes every caller an admin, `npm run dev` listens on **127.0.0.1 only** (`next dev -H
 127.0.0.1`), and in dev mode the console answers only requests addressed to `localhost`, `127.0.0.1`, `[::1]` or a
@@ -124,6 +124,7 @@ src/lib/*.ts                  pure logic shared by server and UI, unit-tested ne
   discover.ts                 discovery rules: env naming, image parsing, connection inference, attribution
   status.ts · actions.ts      state precedence table; action and power guards (the UI's buttons use the same functions)
   logpaging.ts · logstore.ts · logquery.ts   log cursors and merging; the browser's log buffer; the query language
+  loglevel.ts · logfields.ts · logplan.ts    a line's level and fields; the same query for CloudWatch Logs Insights
   console-config.ts           console.config.json parser (lenient: keeps valid parts, reports the rest)
   rbac.ts · authn.ts · oidc.ts · auth.ts     roles; session/token helpers; OIDC; ALB header verification
   plugins/                    integrations (Slack, webhook, GitHub Issues, Jira, Linear, ClickUp, Asana)

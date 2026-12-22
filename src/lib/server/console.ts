@@ -8,6 +8,7 @@ import { CONSOLE_WRITES } from "../capability-rules.ts";
 import { LIMITS } from "../config.ts";
 import { nextSyncDelay, syncIntervalMs } from "../sync-rules.ts";
 import { periodFor } from "../metric-specs.ts";
+import { lastMinutes } from "../metric-window.ts";
 import { parseImageRef, placement } from "../discover.ts";
 import type { Freshness } from "../freshness.ts";
 import { WINDOW_MS, extendSpans, latestState, rebuild, record, reset as resetHistory, restore, uptime, type Span, type Transition } from "../history.ts";
@@ -732,7 +733,7 @@ export async function overview(envId: string, opts: OverviewOptions = {}): Promi
 
   const spark = opts.light
     ? ({ ok: false, error: "light" } as Fetched<Record<string, [number, number][]>>)
-    : await settle(cached(`spark:${at(env)}`, 60_000, () => cloud.metrics(sparkSpecs(env, svcList, hosts, dbs), 60)).then((r) => r.value));
+    : await settle(cached(`spark:${at(env)}`, 60_000, () => cloud.metrics(sparkSpecs(env, svcList, hosts, dbs), lastMinutes(60))).then((r) => r.value));
   const sparkOf = (id: string) => (spark.ok ? spark.value[id]?.map((p) => sig3(p[1])) : undefined);
 
   // Target health once per target group, for the tiles and the load balancer (F58).
@@ -893,7 +894,7 @@ async function traffic(env: EnvInfo, cloud: Cloud, raw: RawService[], tglb: Reco
   const plan = trafficPlan(raw, tglb);
   if (!plan.specs.length) return { services: {} };
   const key = plan.specs.map((s) => s.dims.TargetGroup ?? s.dims.LoadBalancer).join(",");
-  const data = (await cached(`rates:${at(env)}:${key}`, 60_000, () => cloud.metrics(plan.specs, 15))).value;
+  const data = (await cached(`rates:${at(env)}:${key}`, 60_000, () => cloud.metrics(plan.specs, lastMinutes(15)))).value;
   return trafficRates(plan, data);
 }
 
@@ -1323,7 +1324,7 @@ export async function metrics(envId: string, key: string, minutesIn: number): Pr
       { id: "free", label: "Free storage", unit: "GiB", namespace: "AWS/RDS", metric: "FreeStorageSpace", dims: { DBInstanceIdentifier: id }, stat: "Minimum", scale: 1 / GIB },
     ];
   } else throw new HttpError(400, "unknown resource kind");
-  const data = (await cached(`metrics:${env.id}:${key}:${minutes}`, 60_000, () => cloud.metrics(specs, minutes))).value;
+  const data = (await cached(`metrics:${env.id}:${key}:${minutes}`, 60_000, () => cloud.metrics(specs, lastMinutes(minutes)))).value;
   // Three significant digits, so a quiet load balancer's 0.04 rps doesn't round to 0 (F09).
   return specs.map((s) => ({ id: s.id, label: s.label, unit: s.unit, points: (data[s.id] ?? []).map(([t, v]) => [t, sig3(v * (s.scale ?? 1))] as [number, number]) }));
 }

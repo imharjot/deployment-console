@@ -9,6 +9,9 @@ import type {
 // Type-only (erased at build time, so this adds no module to the import graph — see the note above getCloud).
 import type { ImageCheck, LbConfig, ScalableTarget, TargetHealthDetail } from "../aws-mapping.ts";
 import type { SimDecision } from "../capability-rules.ts";
+import type { LogsAround } from "../log-around.ts";
+import type { Level } from "../loglevel.ts";
+import type { MetricWindow } from "../metric-window.ts";
 export type { ImageCheck, LbConfig, ScalableTarget, TargetHealthDetail } from "../aws-mapping.ts";
 
 export interface MetricSpec {
@@ -27,10 +30,63 @@ export interface StreamInfo {
   lastEventAt: number;
 }
 
+// One GetLogEvents page, oldest first. It can be short or empty with more behind it: only a token that comes back
+// unchanged means there is nothing further that way.
 export interface EventsPage {
   events: { ts: number; msg: string }[];
   forward: string;
   backward: string;
+}
+
+// `token` continues a page; without one: from the newest line back (fromHead false) or the oldest on, `start` inclusive,
+// `end` exclusive.
+export interface LogEventsQuery {
+  token?: string;
+  fromHead?: boolean;
+  start?: number;
+  end?: number;
+  limit: number;
+}
+
+// One FilterLogEvents page of a log group, or of the streams under `prefix`: start and end both inclusive
+// (but an empty range, start = end, matches nothing).
+export interface FilterLogsQuery {
+  pattern?: string; // a CloudWatch filter pattern
+  start: number;
+  end: number;
+  token?: string;
+  limit: number;
+  prefix?: string;
+  newestFirst?: boolean; // newest line first, across every stream; AWS refuses it for a start before 2024
+  // Default LIMITS.awsTimeoutMs; a sparse pattern over a busy group can need more. Out of time: AbortError (AWS SDK) or
+  // TimeoutError, and the same token can be asked again.
+  timeoutMs?: number;
+}
+
+// `events` in the order asked for. `next` missing is the only end: a page can be short or empty and still have one.
+export interface FilterLogsPage {
+  events: { id: string; ts: number; msg: string; stream: string }[]; // id: CloudWatch's eventId, unique and in time order
+  next?: string;
+}
+
+// A line as the simulated account hands it to an Insights question.
+export interface SimLine {
+  msg: string;
+  level: Level;
+  stream: string;
+  group: string;
+  service?: string; // the ECS service it belongs to
+  ts: number;
+}
+
+// A Logs Insights query. The simulated account can't run the text the console generates, so its caller says the same
+// thing as data; AWS never sees `simulate`, and text a person typed goes without it.
+// - without binMs, `match` picks lines: rows of @timestamp, @message, @logStream, @log and @ptr, newest first;
+// - with binMs, it counts them: rows of t (the bin's start), n and lvraw (the raw level, lower case; missing on a line
+//   that declares none), as `stats count(*) as n by bin(…) as t, lvraw` returns.
+export interface InsightsQuery {
+  text: string;
+  simulate?: { match: (l: SimLine) => boolean; binMs?: number };
 }
 
 // Everything is scoped by ECS cluster / resource id, never by a hardcoded env name: discovery maps clusters to envs.
@@ -51,8 +107,8 @@ export interface Cloud {
   // status + metrics
   // Health per target group: counts by state (initial and draining apart) and every target; read once per ARN per 10 s.
   targetHealth(arns: string[]): Promise<TargetHealthDetail[]>;
-  // Period by window (metric-specs.ts periodFor: 60 / 300 / 3600 s); Sum series are per-period sums.
-  metrics(specs: MetricSpec[], minutes: number): Promise<Record<string, [number, number][]>>;
+  // One point per bucket CloudWatch has data for, stamped with the bucket's start; Sum series are per-bucket sums.
+  metrics(specs: MetricSpec[], window: MetricWindow): Promise<Record<string, [number, number][]>>;
   targetGroupLbs(arns: string[]): Promise<Record<string, string>>; // target group ARN → load balancer ARN
   // A load balancer's listeners, rules and target groups, without health (F58; cached 10 min).
   lbConfig(arn: string): Promise<LbConfig>;
@@ -73,12 +129,16 @@ export interface Cloud {
   dbPower(id: string, action: BoxAction): Promise<string>;
   // logs
   logStreams(group: string, prefix?: string): Promise<StreamInfo[]>;
-  logAround(group: string, stream: string, ts: number, n: number): Promise<{ before: { ts: number; msg: string }[]; after: { ts: number; msg: string }[] }>;
-  insightsStart(groups: string[], query: string, start: number, end: number, limit: number): Promise<string>;
+  // `n` lines on each side of a moment of one stream, with tokens for logEvents() to go on from either end. `gate` runs
+  // each GetLogEvents it makes, so the caller can hold them to the budget its other reads share.
+  logAround(group: string, stream: string, ts: number, n: number, gate?: <T>(read: () => Promise<T>) => Promise<T>): Promise<LogsAround>;
+  // Start and end in ms; Insights works in whole seconds, so up to a second more on each side can match.
+  insightsStart(groups: string[], query: InsightsQuery, start: number, end: number, limit: number): Promise<string>;
+  // Every row up to the query's limit. Rows of lines carry @ptr, the line's pointer (logplan.ts ptrOffset): drop it
+  // before showing raw rows. Insights returns lines of one millisecond in no particular order.
   insightsResults(id: string): Promise<InsightsResult>;
-  // `end` (no token, fromHead false): the newest events strictly before this time.
-  logEvents(group: string, stream: string, o: { token?: string; fromHead?: boolean; end?: number; limit: number }): Promise<EventsPage>;
-  filterLogs(group: string, o: { pattern?: string; start: number; end: number; token?: string; limit: number; prefix?: string }): Promise<{ events: { ts: number; msg: string; stream: string }[]; next?: string }>;
+  logEvents(group: string, stream: string, o: LogEventsQuery): Promise<EventsPage>;
+  filterLogs(group: string, o: FilterLogsQuery): Promise<FilterLogsPage>;
   // environment variables — values stay on the server except through an audited reveal
   containerEnv(taskDefinitionArn: string): Promise<ContainerEnv[]>;
   registerWithEnv(taskDefinitionArn: string, edits: { container: string; environment: { name: string; value: string }[] }[]): Promise<string>; // → new revision ARN

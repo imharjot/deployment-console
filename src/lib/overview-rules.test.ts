@@ -161,7 +161,7 @@ test("R21: an env is stale after three sampler intervals, and before its first s
   assert.deepEqual(samplerStaleness({ ...o, sampledAt: NOW - 90_000 }), { stale: false });
   const s = samplerStaleness({ ...o, sampledAt: NOW - 4 * MIN });
   assert.equal(s.stale, true);
-  assert.match(s.reason!, /^not sampled since \d\d:\d\d UTC \(4 min ago\)$/);
+  assert.match(s.reason!, /^not sampled since \d\d:\d\d UTC \(4m ago\)$/);
   assert.deepEqual(samplerStaleness({ ...o, startedAt: NOW - 30_000 }), { stale: false });
   assert.match(samplerStaleness({ ...o, startedAt: NOW - 5 * MIN }).reason!, /^not sampled yet/);
   assert.equal(samplerStaleness({ ...o }).reason, "the background sampler is not running");
@@ -363,7 +363,7 @@ const op = (id, action, ageMin, service, params) => db.run(
 );
 // 150 other operations on the same service in the last hour must not crowd the ECS ones out of the bounded query.
 for (let i = 0; i < 150; i++) await op("n-" + String(i).padStart(3, "0"), "vars.edit", 30, "api");
-await op("v-scale", "provision.scale", 1, "worker", { desiredBefore: 5, desiredAfter: 1 });
+await op("v-scale", "provision.scale", 1, "worker", { desiredBefore: 5, desiredAfter: 3 });
 await op("v-old", "services.restart", 20, "api");
 await op("v-other", "env.update", 20, "api");
 out.beforeTick = C.samplerStatus("production");
