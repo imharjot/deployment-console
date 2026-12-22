@@ -23,7 +23,7 @@
 // - Portrait (phones held upright): the same grid transposed — categories become horizontal bands top → bottom, lanes
 //   stand side by side, and edges run vertically. Computed in the landscape frame with swapped node sizes, then the
 //   two axes are exchanged.
-import { CATEGORY_LABEL, CATEGORY_ORDER, KIND_INFO, categoryOf, isSupport, serviceOf, type Category, type Edge, type EdgeKind, type Layer, type Resource, type ResourceKind } from "./types.ts";
+import { CATEGORY_LABEL, CATEGORY_ORDER, KIND_INFO, categoryOf, confidenceRank, isSupport, serviceOf, type Category, type Edge, type EdgeKind, type Layer, type Resource, type ResourceKind } from "./types.ts";
 
 export const NODE_W = 216;
 export const NODE_H = 64;
@@ -122,7 +122,7 @@ export interface LayoutEdge {
   kind: EdgeKind; // of the strongest edge merged into this line
   kinds: EdgeKind[]; // every kind merged into it, deduped (sorted)
   edgeIds: string[]; // the inventory edges it draws (sorted)
-  confidence: Edge["confidence"]; // strongest of them: config > allowed > mentioned
+  confidence: Edge["confidence"]; // strongest of them (confidenceRank)
   path: string; // SVG path data
   start: { x: number; y: number };
   end: { x: number; y: number }; // arrival point on the target's side
@@ -174,7 +174,6 @@ export interface Layout {
 }
 
 const KIND_ORDER = new Map(Object.keys(KIND_INFO).map((k, i) => [k as ResourceKind, i]));
-const CONF_RANK: Record<Edge["confidence"], number> = { config: 0, allowed: 1, mentioned: 2 };
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const isProd = (id: string, label?: string) => /^prod(uction)?$/i.test(id) || (!!label && /^prod(uction)?$/i.test(label));
 
@@ -378,7 +377,7 @@ export function layoutGraph(resources: readonly LayoutResource[], edges: readonl
     else {
       m.ids.push(e.id);
       if (!m.kinds.includes(e.kind)) m.kinds.push(e.kind);
-      const r = CONF_RANK[conf] - CONF_RANK[m.conf];
+      const r = confidenceRank(conf) - confidenceRank(m.conf);
       if (r < 0 || (r === 0 && e.id < m.bestId)) {
         m.conf = conf;
         m.kind = e.kind;

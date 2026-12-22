@@ -2,17 +2,17 @@
 // All resources (/resources, and /map?view=table): every row the inventory holds — including hidden, table-only and
 // generic ones the map never draws — as one windowed, sortable, filterable table. Slim rows (sent without their
 // properties) load their detail when opened. Filters live in the URL; "Save view" keeps them under a name (saved
-// views), CSV exports what is shown. Pure helpers (filtering, sorting, CSV) are exported for tests.
+// views), CSV exports what is shown. The rules (filtering, sorting, CSV, links to and from the map) are in table-rules.ts.
 import { Download, EyeOff, Map as MapIcon, Save, SlidersHorizontal } from "lucide-react";
 import Link from "next/link";
 import { createElement, memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CATEGORY_LABEL, CATEGORY_ORDER, categoryOf, kindLabelOf, serviceOf, type Category, type Health, type Resource } from "@/lib/inventory/types";
+import { CATEGORY_LABEL, CATEGORY_ORDER, categoryOf, kindLabelOf, serviceOf, type Category, type Edge, type Health, type Resource } from "@/lib/inventory/types";
 import { SHARED, haystack } from "./filter";
-import { kindKeyOf, sourceOf, tableRows, toCsv, type SortKey, type TableFilters } from "./table-rules";
+import { kindKeyOf, kindOptions, mapSearch, sourceOf, tableFromParams, tableRows, toCsv, type SortKey, type TableFilters } from "./table-rules";
 import { regionLabel } from "@/lib/client/region";
 import { PinButton } from "../pin-button";
 import { catHue } from "../hue";
-import { Button, cx } from "../ui";
+import { Button, Tip, cx } from "../ui";
 import { REMOTE_TEXT, isRemote, isVanishing } from "./chips";
 export { DEFAULT_TABLE, tableFromParams, tableToParams, type TableFilters } from "./table-rules";
 import { HEALTH, HealthDot, healthStyle, iconOf, isProblem } from "./kinds";
@@ -25,6 +25,7 @@ const OVERSCAN = 12;
 
 export interface TableProps {
   resources: readonly Resource[];
+  edges: readonly Edge[]; // an environment or region also lists the shared resources wired to it, as on the map
   envs: { id: string; label: string; protected: boolean }[];
   regions: string[];
   filters: TableFilters;
@@ -34,10 +35,11 @@ export interface TableProps {
   toolbarEnd?: ReactNode;
 }
 
-export function ResourceTable({ resources, envs, regions, filters: f, onFilters, selected, onOpen, toolbarEnd }: TableProps) {
+export function ResourceTable({ resources, edges, envs, regions, filters: f, onFilters, selected, onOpen, toolbarEnd }: TableProps) {
   const hay = useMemo(() => new Map(resources.map((r) => [r.key, haystack(r)])), [resources]);
-  const rows = useMemo(() => tableRows(resources, f, hay), [resources, f, hay]);
-  const hiddenCount = useMemo(() => resources.filter((r) => r.hidden).length, [resources]);
+  const rows = useMemo(() => tableRows(resources, edges, f, hay), [resources, edges, f, hay]);
+  const searching = !!f.q.trim();
+  const hiddenCount = useMemo(() => (searching ? rows : resources).filter((r) => r.hidden).length, [searching, rows, resources]);
   const options = useMemo(() => {
     const kinds = new Map<string, string>(), services = new Set<string>(), cats = new Set<Category>(), sources = new Set<string>();
     for (const r of resources) {
@@ -55,7 +57,7 @@ export function ResourceTable({ resources, envs, regions, filters: f, onFilters,
   }, [resources]);
   const multiRegion = regions.length > 1;
   const [more, setMore] = useState(false); // phones: the filter selects fold away
-  const activeCount = [f.kind, f.service, f.category, f.region && f.region !== "all" ? f.region : "", f.env, f.health, f.source].filter(Boolean).length;
+  const activeCount = [f.kind, f.service, f.category, f.region && f.region !== "all" ? f.region : "", f.env, f.health, f.source, f.idle].filter(Boolean).length;
   const set = (patch: Partial<TableFilters>) => onFilters({ ...f, ...patch });
   const sortBy = (k: SortKey) => set(f.sort === k ? { dir: f.dir === 1 ? -1 : 1 } : { sort: k, dir: 1 });
 
@@ -108,6 +110,7 @@ export function ResourceTable({ resources, envs, regions, filters: f, onFilters,
       />
     </label>
   );
+  const checkbox = "flex h-9 flex-none cursor-pointer items-center gap-2 rounded-lg border border-line bg-panel px-2.5 text-[14px] text-fg-2 hover:border-line-strong has-disabled:cursor-default pointer-coarse:h-10";
   const head = (k: SortKey, label: string, cls?: string) => (
     <th scope="col" aria-sort={f.sort === k ? (f.dir === 1 ? "ascending" : "descending") : undefined} className={cx("whitespace-nowrap px-3 py-2 font-medium", cls)}>
       <button type="button" onClick={() => sortBy(k)} className="inline-flex items-center gap-1 rounded hover:text-fg">
@@ -126,19 +129,24 @@ export function ResourceTable({ resources, envs, regions, filters: f, onFilters,
           <SlidersHorizontal className="size-4" /> Filters{activeCount ? ` · ${activeCount}` : ""}
         </button>
         <div className={cx("contents", !more && "max-sm:hidden")}>
-        {sel("Kind", f.kind, (v) => set({ kind: v }), options.kinds)}
+        {sel("Kind", f.kind, (v) => set({ kind: v }), kindOptions(options.kinds, f.kind))}
         {sel("Service", f.service, (v) => set({ service: v }), options.services.map((x) => [x, x]))}
         {sel("Category", f.category, (v) => set({ category: v }), options.cats.map((c) => [c, CATEGORY_LABEL[c]]))}
         {multiRegion && sel("Region", f.region === "all" ? "" : f.region, (v) => set({ region: v }), regions.map((r) => [r, regionLabel(r)]))}
         {sel("Environment", f.env, (v) => set({ env: v }), [...envs.map((e) => [e.id, e.label] as [string, string]), [SHARED, "Shared"]])}
         {sel("Health", f.health, (v) => set({ health: v }), [["problems", "Problems (error or warning)"], ...(["error", "warning", "unknown", "stopped", "ok"] as Health[]).map((h) => [h, HEALTH[h].label] as [string, string])])}
         {sel("Source", f.source, (v) => set({ source: v }), options.sources.map((x) => [x, SOURCE_LABEL[x] ?? x]))}
+        <label className={checkbox}>
+          <input type="checkbox" checked={f.idle} onChange={(e) => set({ idle: e.target.checked })} className="size-3.5" /> Idle only
+        </label>
         </div>
         {hiddenCount > 0 && (
-          <label className="flex h-9 flex-none cursor-pointer items-center gap-2 rounded-lg border border-line bg-panel px-2.5 text-[14px] text-fg-2 hover:border-line-strong pointer-coarse:h-10" title="AWS-managed keys, service roles and table-only types: listed here, never drawn on the map">
-            <input type="checkbox" checked={f.hidden} onChange={(e) => set({ hidden: e.target.checked })} className="size-3.5" />
-            <EyeOff className="size-3.5 text-fg-3" /> Hidden <span className="tabular-nums text-fg-3">{hiddenCount}</span>
-          </label>
+          <Tip text={searching ? "A search always covers the hidden rows." : "AWS-managed keys, service roles, attached addresses and table-only types: listed here, never drawn on the map."}>
+            <label className={checkbox}>
+              <input type="checkbox" checked={f.hidden || searching} disabled={searching} onChange={(e) => set({ hidden: e.target.checked })} className="size-3.5" />
+              <EyeOff className="size-3.5 text-fg-3" /> Hidden <span className="tabular-nums text-fg-3">{hiddenCount}</span>
+            </label>
+          </Tip>
         )}
         <div className="ml-auto flex flex-none items-center gap-2">
           <span className="text-xs tabular-nums text-fg-3" aria-live="polite">{rows.length.toLocaleString()} of {resources.length.toLocaleString()}</span>
@@ -183,6 +191,7 @@ const SOURCE_LABEL: Record<string, string> = { provider: "Provider", "resource-e
 const TableRow = memo(function TableRow({ r, top, cols, index, multiRegion, envLabel, selected, onOpen }: { r: Resource; top: number; cols: string; index: number; multiRegion: boolean; envLabel: string; selected: boolean; onOpen(key: string): void }) {
   const problem = isProblem(r.health);
   const reason = isRemote(r) ? REMOTE_TEXT : r.healthReason;
+  const idle = r.idle && `Idle: ${r.idle.why}`;
   return (
     <tr
       aria-rowindex={index}
@@ -206,9 +215,9 @@ const TableRow = memo(function TableRow({ r, top, cols, index, multiRegion, envL
       <td className="truncate px-3 font-mono text-[12.5px] text-fg-2">{envLabel}</td>
       {multiRegion && <td className="truncate px-3 font-mono text-[12.5px] text-fg-2">{r.region}</td>}
       <td className="min-w-0 px-3">
-        <span className="flex min-w-0 items-center gap-1.5" title={reason}>
+        <span className="flex min-w-0 items-center gap-1.5" title={[reason, idle].filter(Boolean).join(" · ") || undefined}>
           <HealthDot health={r.health} still className="!size-2 flex-none" />
-          <span className={cx("truncate", problem ? "text-[var(--dot)]" : "text-fg-2")}>{problem && reason ? reason : HEALTH[r.health].label}</span>
+          <span className={cx("truncate", problem ? "text-[var(--dot)]" : "text-fg-2")}>{problem && reason ? reason : (idle ?? HEALTH[r.health].label)}</span>
         </span>
       </td>
       <td className="truncate px-3 text-fg-3">{SOURCE_LABEL[sourceOf(r)] ?? sourceOf(r)}</td>
@@ -219,9 +228,7 @@ const TableRow = memo(function TableRow({ r, top, cols, index, multiRegion, envL
 // Header actions for /resources: back to the map with the same filters, and "Save view".
 export function TableLinks({ search, onSave, saving }: { search: string; onSave?: () => void; saving?: boolean }) {
   const p = new URLSearchParams(search);
-  const map = new URLSearchParams();
-  for (const k of ["q", "env", "region"]) if (p.get(k)) map.set(k, p.get(k)!);
-  if (p.get("health") === "problems") map.set("problems", "1");
+  const map = mapSearch(tableFromParams(p), p.get("r"));
   return (
     <>
       {onSave && (

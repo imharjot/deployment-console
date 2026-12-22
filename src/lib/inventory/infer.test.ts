@@ -139,6 +139,28 @@ test("ambiguous names need the variable name to decide, else they're dropped", (
   assert.equal(mentionKind("loadbalancer", "env API_URL"), "http");
 });
 
+test("a list of callers is not a connection: its addresses and hostnames are dropped, whole name parts decide", () => {
+  const worker = R(keys.ecsService("prod", "worker"), "ecs-service", "worker");
+  const box = R(keys.ec2("i-0acme1"), "ec2-instance", "staging-box", { endpoints: ["203.0.113.64"] });
+  const shop = R("arn:aws:cloudfront::1:distribution/E1", "cloudfront", "www.acme.example", { endpoints: ["www.acme.example"] });
+  const fn = R("arn:aws:lambda:us-east-1:1:function:acme-hook", "lambda", "acme-hook", { endpoints: ["https://abc123.lambda-url.us-east-1.on.aws/"] });
+  const queue = R("arn:aws:sqs:us-east-1:1:acme-blocked", "sqs", "acme-blocked");
+  const drawn = (name: string, ref: string) => infer({ results: [result([worker, box, shop, fn, queue], [], [{ from: worker.key, refs: [ref], via: name }])] }).edges.map((e) => e.to);
+  for (const name of ["env file WEBHOOK_IGNORE_SENDER_IPS", "env TRUSTED_PROXY", "env ALLOWED_HOSTS", "env BLOCKED_IPS", "env IP_WHITELIST", "env SOURCE_IP", "env WEBHOOK_SENDER_IP", "env ALLOWED_HOST", "env TRUSTED_HOST"])
+    assert.deepEqual(drawn(name, "198.51.100.7,203.0.113.64"), [], name);
+  for (const name of ["env CORS_ORIGIN", "env CORS_ALLOW_ORIGINS", "env ALLOWED_ORIGINS", "env CORS_DOMAIN", "env CORS_ALLOWED_ORIGIN_URL"])
+    assert.deepEqual(drawn(name, "https://www.acme.example,https://abc123.lambda-url.us-east-1.on.aws"), [], name);
+  // A name that only contains such a word, or a setting that names one target, still draws its line…
+  const targets = [
+    "BILLING_HOST", "ALLOWANCE_API_HOST", "BLOCK_STORE_HOST", "SOURCE_HOST", "DISALLOW_LISTENER_URL", "CORS_PROXY_URL", "TRUSTED_PROXY_URL",
+    "BLOCKLIST_SERVICE_URL", "DENYLIST_API_HOST", "CLIENT_IP_SERVICE_URL", "SOURCE_IP_LOOKUP_URL", "REMOTE_IP", "SOURCE_DB_IP",
+  ];
+  for (const name of targets.map((x) => `env ${x}`)) assert.deepEqual(drawn(name, "http://203.0.113.64:8080"), [box.key], name);
+  // …and so does an ARN or a queue's own name in such a list: only hosts and addresses describe callers.
+  assert.deepEqual(drawn("env DENY_LIST_QUEUE", "arn:aws:sqs:us-east-1:1:acme-blocked"), [queue.key]);
+  assert.deepEqual(drawn("env BLOCKLIST", "acme-blocked"), [queue.key]);
+});
+
 test("security groups: a rule into a data store must admit a port it listens on; file systems never connect out", () => {
   const api = R("api", "ecs-service", "api", { vpcId: "vpc-1", securityGroups: ["sg-api"] });
   const worker = R("worker", "ecs-service", "worker", { vpcId: "vpc-1", securityGroups: ["sg-worker"] });
@@ -178,6 +200,42 @@ test("security groups: same VPC only, merged into a stronger edge between the sa
   });
   assert.equal(both.edges.filter((x) => x.from === "api" && x.to === "db").length, 1);
   assert.deepEqual(both.edges[0].evidence, ["security group sg-db allows sg-api"]);
+});
+
+test("a setting that names the target and a rule that lets it in make a confirmed connection, in either order", () => {
+  const api = R("api", "ecs-service", "api", { vpcId: "vpc-1", securityGroups: ["sg-api"] });
+  const db = R("db", "rds", "acme-pg", { vpcId: "vpc-1", securityGroups: ["sg-db"], endpoints: ["acme-pg.c9.us-east-1.rds.amazonaws.com"], props: [{ label: "Engine", value: "postgres 17" }] });
+  const rules = { "sg-db": [{ fromPort: 5432, toPort: 5432, groups: ["sg-api"] }] };
+  const named = [{ from: "api", refs: ["postgres://acme-pg.c9.us-east-1.rds.amazonaws.com:5432/x"], via: "env DATABASE_URL" }];
+  const e = edge(infer({ results: [result([api, db], [], named)], rules }).edges, "api", "db")!;
+  assert.deepEqual([e.kind, e.confidence, e.evidence], ["sql", "confirmed", ["env DATABASE_URL", "security group sg-db allows sg-api"]]);
+  const ruleFirst = infer({ results: [result([api, db], [{ from: "api", to: "db", kind: "sql", evidence: "security group sg-db allows sg-api", confidence: "allowed" }], named)] });
+  assert.equal(edge(ruleFirst.edges, "api", "db")?.confidence, "confirmed");
+  assert.equal(edge(infer({ results: [result([api, db], [], named)] }).edges, "api", "db")?.confidence, "mentioned", "no rule read: only the setting speaks");
+  assert.equal(edge(infer({ results: [result([api, db])], rules }).edges, "api", "db")?.confidence, "allowed", "no setting: only the rule speaks");
+});
+
+test("a rule confirms a setting only when it opens the port the setting names", () => {
+  const api = R("api", "ecs-service", "api", { vpcId: "vpc-1", securityGroups: ["sg-api"] });
+  const box = R("box", "ec2-instance", "box", { vpcId: "vpc-1", securityGroups: ["sg-box", "sg-web"], endpoints: ["10.0.0.9"] });
+  type Rules = Parameters<typeof infer>[0]["rules"];
+  const drawn = (ref: string | string[], rules: Rules) => {
+    const e = edge(infer({ results: [result([api, box], [], [ref].flat().map((x) => ({ from: "api", refs: [x], via: "env UPSTREAM_URL" })))], rules }).edges, "api", "box")!;
+    return [e.confidence, e.evidence];
+  };
+  const ssh = { "sg-box": [{ fromPort: 22, toPort: 22, groups: ["sg-api"] }] };
+  const only = ["mentioned", ["env UPSTREAM_URL"]];
+  assert.deepEqual(drawn("http://10.0.0.9:8080", ssh), only, "port 22 is no way to 8080");
+  assert.deepEqual(drawn("http://10.0.0.9/", ssh), only, "http without a port is 80");
+  assert.deepEqual(drawn("10.0.0.9", ssh), ["confirmed", ["env UPSTREAM_URL", "security group sg-box allows sg-api"]], "no port said: any rule counts");
+  assert.deepEqual(drawn(["http://10.0.0.9:8080", "ssh://10.0.0.9:22"], ssh)[0], "confirmed", "one of the ports it names is open");
+  const web = { ...ssh, "sg-web": [{ fromPort: 8000, toPort: 8100, groups: ["sg-api"] }] };
+  assert.deepEqual(drawn("http://10.0.0.9:8080", web), ["confirmed", ["env UPSTREAM_URL", "security group sg-web allows sg-api"]], "the evidence is the rule that opens it");
+  assert.deepEqual(drawn("http://10.0.0.9:8080", { "sg-box": [{ groups: ["sg-api"] }] })[0], "confirmed", "all traffic");
+  // The same holds for a rule between two members of one group.
+  const peers = [{ ...api, securityGroups: ["sg-app"] }, { ...box, securityGroups: ["sg-app"] }];
+  const peer = (port: number) => edge(infer({ results: [result(peers, [], [{ from: "api", refs: ["http://10.0.0.9:8080"], via: "env UPSTREAM_URL" }])], rules: { "sg-app": [{ fromPort: port, toPort: port, groups: ["sg-app"] }] } }).edges, "api", "box")!.confidence;
+  assert.deepEqual([peer(22), peer(8080)], ["mentioned", "confirmed"]);
 });
 
 test("link confidence defaults to config and the strongest confidence wins on merge", () => {

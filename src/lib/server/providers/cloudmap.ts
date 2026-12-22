@@ -46,7 +46,7 @@ export const cloudmapProvider: Provider = {
   kinds: ["cloudmap-namespace", "cloudmap-service"],
   scope: "regional",
   covers: ["servicediscovery:service"],
-  ttlMs: 5 * 60_000,
+  ttlMs: 10 * 60_000,
   multiRegionMock: true,
   read: [
     "servicediscovery:ListNamespaces", "servicediscovery:ListServices", "servicediscovery:ListInstances", "servicediscovery:GetInstancesHealthStatus",

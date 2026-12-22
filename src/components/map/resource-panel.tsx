@@ -3,14 +3,14 @@
 // Details, Actions and Notes for any resource in the inventory. On desktop the sheet is not modal (F22): the map
 // beside it stays live, clicking another node switches the panel, and one Escape closes only the panel.
 import { AnimatePresence, motion } from "motion/react";
-import { AlertTriangle, ArrowRight, ArrowUpRight, Check, ChevronRight, Copy, Download, ExternalLink, File as FileIcon, Folder, LineChart, Loader2, Lock, Play, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { AlertTriangle, ArrowRight, ArrowUpRight, Check, ChevronRight, Copy, Download, ExternalLink, File as FileIcon, Folder, LineChart, Loader2, Lock, Play, TerminalSquare, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { createElement, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ApiError, getJson } from "@/lib/client/api";
 import { stamp } from "@/lib/client/format";
 import { vpcIdOfKey } from "@/lib/inventory/layout";
-import { categoryOf, kindLabelOf, serviceOf, type ActionInfo, type Edge, type EdgeKind, type EnrichState, type InventoryView, type Prop, type Resource, type ResourceDetail } from "@/lib/inventory/types";
+import { categoryOf, kindLabelOf, overviewKey, serviceOf, type ActionInfo, type Edge, type EdgeKind, type EnrichState, type InventoryView, type Prop, type Resource, type ResourceDetail } from "@/lib/inventory/types";
 import { AskAbout, mapSubject } from "../assistant/status";
 import { MetricChart } from "../charts";
 import { Modal, Sheet, Swap, enter, swap, usePhone } from "../motion";
@@ -22,7 +22,9 @@ import { ActionDialog } from "./action-dialog";
 import { CONNECT_PROVIDER, connectTargets } from "./connect";
 import { detailUrl, useResourceActions, useResourceDetail } from "./data";
 import { REMOTE_TEXT, isRemote, isVanishing } from "./chips";
+import { PASS_THROUGH } from "./filter";
 import { CONFIDENCE, EDGE_FAMILY, EDGE_VERB, FAMILY, HEALTH, HealthDot, healthStyle, iconOf, routingText } from "./kinds";
+import { logLinks } from "./log-links";
 
 export const TAGS_UNREAD_TEXT = "tags not read — treated as protected"; // same words as src/lib/inventory/action-rules.ts
 
@@ -30,16 +32,15 @@ export const TAGS_UNREAD_TEXT = "tags not read — treated as protected"; // sam
 const METRIC_KINDS = new Set(["rds", "loadbalancer", "elasticache"]);
 export const metricsHref = (r: Pick<Resource, "kind" | "env">) => (METRIC_KINDS.has(r.kind) && r.env ? `/metrics?env=${encodeURIComponent(r.env)}` : undefined);
 
+const LINK = "press inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 text-xs font-medium text-fg shadow-card hover:border-line-strong hover:bg-panel-2 pointer-coarse:h-9";
+
 type Tab = "overview" | "connections" | "details" | "actions" | "notes";
 const titles = { open: 0, base: "" };
 
-// The ECS overview opens its own panel for services (`?env=<env>&r=service:<name>`); keys look like
-// ecs:service/<cluster>/<service> (src/lib/inventory/types.ts → keys.ecsService).
+// The environment overview has a fuller panel for services (`?env=<env>&r=service:<name>`).
 export function ecsPanelHref(r: Resource) {
-  if (r.kind !== "ecs-service" || !r.env) return undefined;
-  const m = /^ecs:service\/[^/]+\/(.+)$/.exec(r.key);
-  const name = m?.[1] ?? r.name;
-  return `/?env=${encodeURIComponent(r.env)}&r=${encodeURIComponent(`service:${name}`)}`;
+  const key = r.kind === "ecs-service" && r.env ? overviewKey(r.key) : undefined;
+  return key && `/?env=${encodeURIComponent(r.env!)}&r=${encodeURIComponent(key)}`;
 }
 
 export function MapResourcePanel({ r, view, visible, onClose, onSelect, onShowChildren }: {
@@ -90,6 +91,12 @@ export function MapResourcePanel({ r, view, visible, onClose, onSelect, onShowCh
   }, [r.name, where]);
 
   const ecsHref = ecsPanelHref(r);
+  const logs = useMemo(() => logLinks(r, outgoing, byKey), [r, outgoing, byKey]);
+  const undrawn = r.hidden
+    ? "Not drawn on the map; All resources lists it."
+    : onMap && PASS_THROUGH.has(r.kind) && !visible.has(r.key)
+      ? "Not drawn as a node: the map shows it as a label (“via …”) on the connections that pass through it."
+      : undefined;
   // The assistant: "Explain this" for any resource, "Why is this unhealthy?" when its health isn't ok.
   const asked = mapSubject(r, kindLabelOf(r), env?.label ?? r.env);
   const body = (
@@ -137,7 +144,7 @@ export function MapResourcePanel({ r, view, visible, onClose, onSelect, onShowCh
           {r.envWhy && <span className="text-[12px] text-fg-3">· {r.envWhy}</span>}
         </div>
 
-        {(r.healthReason || r.idle || r.facts?.idleEvidence === "insufficient") && (
+        {(r.healthReason || r.idle || undrawn || r.facts?.idleEvidence === "insufficient") && (
           <ul className="space-y-1 text-[14px] leading-relaxed">
             {r.healthReason && <li className={r.health === "ok" || isVanishing(r) || isRemote(r) ? "text-fg-2" : "text-[var(--dot)]"}>{r.healthReason}</li>}
             {r.idle && (
@@ -147,6 +154,7 @@ export function MapResourcePanel({ r, view, visible, onClose, onSelect, onShowCh
               </li>
             )}
             {!r.idle && r.facts?.idleEvidence === "insufficient" && <li className="text-fg-3">Not enough activity data to judge whether it is idle.</li>}
+            {undrawn && <li className="text-fg-3">{undrawn}</li>}
             {isVanishing(r) && <li className="text-fg-3">The last complete read didn&apos;t list it. If the next one doesn&apos;t either, it leaves the map.</li>}
           </ul>
         )}
@@ -154,17 +162,22 @@ export function MapResourcePanel({ r, view, visible, onClose, onSelect, onShowCh
         <div className="flex flex-wrap gap-2">
           <AskAbout subject={asked.subject} unhealthy={asked.unhealthy} className="contents" />
           {ecsHref && (
-            <Link href={ecsHref} className="press inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 text-xs font-medium text-fg shadow-card hover:border-line-strong hover:bg-panel-2 pointer-coarse:h-9">
+            <Link href={ecsHref} className={LINK}>
               Open the service panel <ArrowRight className="size-3.5" />
             </Link>
           )}
+          {logs.map((l) => (
+            <Link key={l.href} href={l.href} title={l.label} className={LINK}>
+              <TerminalSquare className="size-3.5 text-fg-3" /> Open logs{logs.length > 1 && <span className="max-w-40 truncate font-normal text-fg-2">{l.label}</span>}
+            </Link>
+          ))}
           {!onMap && !r.hidden && (
-            <Link href={`/map?r=${encodeURIComponent(r.key)}`} className="press inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 text-xs font-medium text-fg shadow-card hover:border-line-strong hover:bg-panel-2 pointer-coarse:h-9">
+            <Link href={`/map?r=${encodeURIComponent(r.key)}`} className={LINK}>
               Show on the map <ArrowRight className="size-3.5" />
             </Link>
           )}
           {metricsHref(r) && (
-            <Link href={metricsHref(r)!} className="press inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 text-xs font-medium text-fg shadow-card hover:border-line-strong hover:bg-panel-2 pointer-coarse:h-9">
+            <Link href={metricsHref(r)!} className={LINK}>
               <LineChart className="size-3.5 text-fg-3" /> Open metrics
             </Link>
           )}
@@ -338,9 +351,7 @@ function Overview({ r, view, byKey, visible, onSelect, onShowChildren }: {
   let i = 0;
   return (
     <div className="space-y-4">
-      {r.slim && !r.props.length && (
-        <p className="rounded-xl border border-line bg-panel-2/60 px-3 py-2 text-xs text-fg-3">This row was sent without its properties to keep the map light. Details has everything the console read for it.</p>
-      )}
+      {r.slim && !r.props.length && <SlimSections r={r} />}
       {r.props.length > 0 && (
         <Section title="Properties" i={i++}>
           <Rows rows={r.props} />
@@ -408,6 +419,19 @@ function Overview({ r, view, byKey, visible, onSelect, onShowChildren }: {
       </Section>
     </div>
   );
+}
+
+// Hidden and generic rows arrive without their properties and facts: the panel loads them when it opens.
+function SlimSections({ r }: { r: Resource }) {
+  const { data, error } = useResourceDetail(r.key);
+  if (!data) return error ? <p className="px-1 text-xs text-fg-3">Couldn&apos;t load its properties: {(error as Error).message}</p> : <Skeleton className="h-28 rounded-2xl" />;
+  return data.sections
+    .filter((s) => s.rows?.length && (s.title === "Properties" || s.title === "Facts"))
+    .map((s) => (
+      <Section key={s.title} title={s.title}>
+        <Rows rows={s.rows!.map((p) => (s.title === "Facts" ? { ...p, label: FACT_LABEL[p.label] ?? p.label } : p))} />
+      </Section>
+    ));
 }
 
 const SOURCE_LABEL: Record<string, string> = {
