@@ -3,7 +3,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { can, isRole, roleFor, type Perm, type User } from "../rbac.ts";
 import type { EnvName } from "../types.ts";
 import { staleWrite } from "../connection-rules.ts";
-import { compressed } from "./compress.ts";
+import { keepSecretsPlain } from "./compress.ts";
 import { connectionToken } from "./connection-state.ts";
 import { HttpError, errText, errorBody } from "./errors.ts";
 
@@ -52,7 +52,7 @@ function refuseStaleConnection(req: NextRequest) {
   }
 }
 
-// Every API route goes through here: the stale-page check, errors as JSON, and gzip for large JSON (compress.ts).
+// Every API route goes through here: the stale-page check, errors as JSON, and no compression where an answer may carry a secret (compress.ts).
 export function handle<C>(fn: (req: NextRequest, ctx: C) => Promise<Response>) {
   const answer = async (req: NextRequest, ctx: C) => {
     try {
@@ -70,7 +70,7 @@ export function handle<C>(fn: (req: NextRequest, ctx: C) => Promise<Response>) {
       return json({ error: errText(e) }, 502);
     }
   };
-  return async (req: NextRequest, ctx: C) => compressed(req.method, req.headers.get("accept-encoding"), await answer(req, ctx));
+  return async (req: NextRequest, ctx: C) => keepSecretsPlain(req.method, await answer(req, ctx));
 }
 
 // 10 KB covers every form; routes that carry values (the Variables editor) pass a larger cap. The cap is in bytes and

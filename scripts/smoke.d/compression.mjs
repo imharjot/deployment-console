@@ -1,5 +1,5 @@
-// Large JSON is gzipped for a client that takes it, on a built server too (Next's own compression skips route handlers);
-// small answers, event streams and answers to a POST (revealed values, new tokens) are not. Read-only.
+// JSON is gzipped for a client that takes it and says so (Next 16.4.5 sent the bytes without the header); event streams and
+// answers to a POST (revealed values, new tokens) are not. Read-only.
 export default async function compressionSmoke({ check, BASE }) {
   const ask = (path, encoding, init) => fetch(BASE + path, { ...init, headers: { "accept-encoding": encoding, ...init?.headers } });
   for (const path of ["/api/overview?env=staging", "/api/inventory"]) {
@@ -12,8 +12,6 @@ export default async function compressionSmoke({ check, BASE }) {
   const etag = map.headers.get("etag") ?? "";
   await map.arrayBuffer();
   check("compression: the map's ETag stays weak", etag.startsWith('W/"'), etag);
-  const me = await ask("/api/me", "gzip");
-  check("compression: a small answer stays plain", me.status === 200 && !me.headers.get("content-encoding"));
   const stop = new AbortController();
   const events = await ask("/api/events", "gzip", { signal: stop.signal });
   check("compression: the event stream stays plain", events.status === 200 && !events.headers.get("content-encoding"));
