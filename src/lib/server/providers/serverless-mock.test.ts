@@ -145,6 +145,15 @@ test("nothing secret on the map: env values, emails, phone numbers, webhook path
 const providersUrl = JSON.stringify(new URL("./serverless.ts", import.meta.url).href);
 const sfnUrl = JSON.stringify(new URL("../../inventory/serverless-sfn.ts", import.meta.url).href);
 
+// A default execution name holds the current quarter-hour: the plan, the run and the name a test expects are made at one
+// moment, or a run that crosses a quarter-hour in between fails.
+const atOneMoment = `
+const atOneMoment = async (fn) => {
+  const real = Date.now, now = real();
+  Date.now = () => now;
+  try { return await fn(); } finally { Date.now = real; }
+};`;
+
 async function child<T>(script: string, env: Record<string, string>): Promise<T> {
   const base = { ...process.env };
   for (const k of ["NODE_TEST_CONTEXT", "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SESSION_TOKEN", "AWS_ENDPOINT_URL"]) delete base[k];
@@ -157,6 +166,7 @@ async function child<T>(script: string, env: Record<string, string>): Promise<T>
 const mockScenario = `
 const { providers } = await import(${providersUrl});
 const { defaultExecutionName } = await import(${sfnUrl});
+${atOneMoment}
 const ctxFor = (region, checkpoints = [], notes = []) => ({ region, accountId: "123456789012", mock: true, cap: 2000, signal: new AbortController().signal, limit: (fn) => fn(), note: (m) => notes.push(m), checkpoint: (r) => checkpoints.push(r) });
 const by = Object.fromEntries(providers.map((p) => [p.id, p]));
 const out = { decl: {}, us: {}, eu: {}, checkpoints: {}, auth: {}, after: {} };
@@ -184,9 +194,11 @@ const cache = globalThis.__consoleLambdaConfigs;
 out.after.cache = { size: cache?.size ?? 0, json: JSON.stringify([...(cache ?? new Map())]) };
 const machine = res("stepfunctions", ${JSON.stringify(SFN.checkout.name)});
 const start = by.stepfunctions.actions.find((a) => a.id === "start-execution");
-out.after.sfnPlan = await start.plan(machine, { input: "{}" }, actx);
-out.after.sfnRun = await start.run(machine, { input: "{}" }, actx);
-out.after.sfnExpected = defaultExecutionName(machine.key, "{}", actx.actor, Date.now());
+await atOneMoment(async () => {
+  out.after.sfnPlan = await start.plan(machine, { input: "{}" }, actx);
+  out.after.sfnRun = await start.run(machine, { input: "{}" }, actx);
+  out.after.sfnExpected = defaultExecutionName(machine.key, "{}", actx.actor, Date.now());
+});
 out.after.sfnNamed = await start.run(machine, { input: "{}", name: "manual-1" }, actx);
 const fn = res("lambda", ${JSON.stringify(LAMBDA.apiHandler.name)});
 const detail = await by.lambda.detail(fn, ctxFor("us-east-1"));
@@ -388,6 +400,7 @@ function fakeAws(hits: Hit[]) {
 const awsScenario = `
 const { providers } = await import(${providersUrl});
 const { defaultExecutionName } = await import(${sfnUrl});
+${atOneMoment}
 const by = Object.fromEntries(providers.map((p) => [p.id, p]));
 const notes = [], checkpoints = [];
 const ctx = { region: "us-east-1", accountId: "123456789012", mock: false, cap: 2000, signal: new AbortController().signal, limit: (fn) => fn(), note: (m) => notes.push(m), checkpoint: (r) => checkpoints.push(r) };
@@ -427,9 +440,11 @@ out.writes = {
   sqsStandard: await settle(act("sqs", "send-test-message").run(queue("std"), { body: "hi" }, actx)),
   sqsFifoDedup: await settle(act("sqs", "send-test-message").run(queue("jobs.fifo"), { body: "hi", groupId: "g", deduplicationId: "d-1" }, actx)),
   sfnExpress: await settle(act("stepfunctions", "start-execution").run(r(A("states", "stateMachine:express-sm"), "express-sm"), {}, actx)),
-  sfnStandard: await settle(act("stepfunctions", "start-execution").run(r(A("states", "stateMachine:standard-sm"), "standard-sm"), {}, actx)),
 };
-out.expectedName = defaultExecutionName(A("states", "stateMachine:standard-sm"), "{}", actx.actor, Date.now());
+await atOneMoment(async () => {
+  out.writes.sfnStandard = await settle(act("stepfunctions", "start-execution").run(r(A("states", "stateMachine:standard-sm"), "standard-sm"), {}, actx));
+  out.expectedName = defaultExecutionName(A("states", "stateMachine:standard-sm"), "{}", actx.actor, Date.now());
+});
 console.log(JSON.stringify(out));
 `;
 
