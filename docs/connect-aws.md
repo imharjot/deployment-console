@@ -182,7 +182,7 @@ Look at three things:
 1. **Is each environment protected or not?** Clusters whose names include the word `prod`, `production`, `prd` or
    `live` (as in `acme-prod`) are protected (production-like) automatically. Mark any other with the cluster tag
    `console:protected=true`.
-2. **Does every service have logs?** A service whose main container doesn't use the `awslogs` driver has no Logs tab.
+2. **Does every service have logs?** A service none of whose containers uses the `awslogs` driver has no Logs tab.
 3. **Is anything under "Not attributed to any environment"?** Databases and caches the console couldn't place. Tag
    them or list them in the config file.
 
@@ -272,12 +272,14 @@ statements are generated from what each service declares and listed in
 | `rds:DescribeDBInstances` | Databases (their tags come with the response) and attributing them to environments |
 | `elasticache:DescribeReplicationGroups`, `elasticache:DescribeCacheClusters` | Caches and attributing them to environments |
 | `elasticloadbalancing:DescribeTargetGroups`, `elasticloadbalancing:DescribeTargetHealth`, `elasticloadbalancing:DescribeLoadBalancers`, `elasticloadbalancing:DescribeListeners`, `elasticloadbalancing:DescribeRules` | Load balancer, routing rules, target health |
-| `cloudwatch:GetMetricData` | Metrics, request performance, sparklines |
+| `cloudwatch:GetMetricData` | Metrics, request performance, the numbers on the cards, and failing requests (an issue) |
+| `cloudwatch:DescribeAlarms` | Firing alarms, as issues and on the resource they watch |
 | `ecr:DescribeImages` | Whether a revision's image still exists before switching to it, and a repository's newest tags when you pick a new service's image |
 | `ecr:DescribeRepositories` | The repositories offered when you pick a new service's image (also the cloud map's ECR listing) |
 | `servicediscovery:ListNamespaces` | Finding the environment's Service Connect namespace when you [connect services](cloud-map.md#connect-services) (also the cloud map's Cloud Map listing) |
 | `logs:DescribeLogStreams`, `logs:GetLogEvents`, `logs:FilterLogEvents` | Live tail, history, search, view-in-context |
-| `logs:StartQuery`, `logs:GetQueryResults` | Logs Insights, and request performance from Caddy access logs |
+| `logs:StartQuery`, `logs:GetQueryResults` | Logs over a time range with a filter, their counts, your own Logs Insights queries, and request performance from Caddy access logs |
+| `logs:DescribeLogGroups` | How long an access log is kept, so that expired days don't read as days without requests (also the cloud map's log group listing) |
 | `ssm:DescribeParameters` | Parameter metadata only — name, type, tier, KMS key, never a value: the cloud map's Parameter Store listing, and keeping a parameter's type, tier and key when the full policy's variable editor writes a new value, and its current Version, so a write is refused when the parameter changed since it was read |
 | `application-autoscaling:DescribeScalableTargets`, `application-autoscaling:DescribeScalingPolicies` | Which ECS services Application Auto Scaling manages, their min/max and policies: shown on the service, and the scale action warns when a count is outside that range |
 | `secretsmanager:DescribeSecret` | Secret metadata only (which version is current), never a value: the variable editor refuses to overwrite a secret that changed since it was read |
@@ -350,8 +352,8 @@ from the rest of the console:
   and `aws:ecs:serviceName` (Billing and Cost Management → Cost allocation tags). New data starts within 24 hours and
   is not back-filled.
 - **Every Cost Explorer request costs $0.01.** The console takes one snapshot of 4 requests at most every 6 hours, and
-  only when someone opens the page: at most about $5 a month. See [Costs](costs.md#what-it-costs). Cost Explorer is
-  answered from `us-east-1` whatever `AWS_REGION` says, and its actions can't be scoped to resources
+  only while the page or a Costs widget is open: at most about $5 a month. See [Costs](costs.md#what-it-costs). Cost
+  Explorer is answered from `us-east-1` whatever `AWS_REGION` says, and its actions can't be scoped to resources
   (`Resource: "*"`).
 
 ## If something is missing

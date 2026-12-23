@@ -7,6 +7,7 @@
 // drawer.
 import { DEMO_CONNECTION_ID } from "../../lib/agents/connection-rules.ts";
 import { redact, type RedactionLabel } from "../../lib/agents/redact.ts";
+import type { Issue } from "../../lib/types.ts";
 
 // ---------- small readers ----------
 
@@ -133,6 +134,7 @@ export interface AskSubject {
   kind?: string; // "service", "SQS queue", …
   envLabel?: string;
   stateWord?: string; // "down", "degraded", "in an unknown state", "warning" …
+  source?: Issue["source"]; // what is wrong, when it isn't the state: the resource itself may be up
 }
 
 // ECS overview states that aren't ok: a service down or degraded, or one the console can't read.
@@ -146,8 +148,20 @@ const where = (s: AskSubject) => (s.envLabel ? ` in ${s.envLabel}` : "");
 const ref = (s: AskSubject) => ((s.key ?? s.fallbackRef) ? ` (${s.key ?? s.fallbackRef})` : "");
 const what = (s: AskSubject) => (s.kind ? `the ${s.kind} ${s.name}` : s.name);
 
+// "Why is api in Production down", or what else is wrong with it. `name`: how the resource is called.
+function why(name: string, s: AskSubject): string {
+  const it = `${name}${where(s)}`;
+  if (s.source === "rollout") return `Why did the last rollout of ${it} fail`;
+  if (s.source === "requests") return `Why are requests to ${it} failing`;
+  if (s.source === "alarm") return `Why is ${s.kind === "alarm" ? it : `an alarm on ${it}`} firing`;
+  return `Why is ${it} ${s.stateWord ?? "unhealthy"}`;
+}
+
+// The question as a person reads it on its button.
+export const whyLabel = (s: AskSubject) => `${why(s.kind === "alarm" ? what(s) : s.name, s)}?`;
+
 export function questionFor(mode: "explain" | "why", s: AskSubject): string {
-  if (mode === "why") return `Why is ${what(s)}${where(s)} ${s.stateWord ?? "unhealthy"}? Show the evidence and prepare a safe action for review.${ref(s)}`;
+  if (mode === "why") return `${why(what(s), s)}? Show the evidence and prepare a safe action for review.${ref(s)}`;
   return `Explain ${what(s)}${where(s)}: what it is, what it is connected to, and whether anything needs attention.${ref(s)}`;
 }
 

@@ -1,9 +1,9 @@
 // Pure rules behind the ECS overview, the sampler and the guarded actions (src/lib/server/console.ts): load balancer
 // roll-up (F01), traffic attribution (R22, F03, F09), image checks (R24, F68), migration checks (F07, R25), the
-// capability and autoscaling notes on actions (F06, CC-20), sampler staleness (R21) and whether an ECS change has
-// taken effect (REVIEW "accepted is not done"). Kept free of server-only imports so `node --test` covers them.
+// capability and autoscaling notes on actions, how old an environment's last look is and whether an
+// ECS change has taken effect (REVIEW "accepted is not done"). Kept free of server-only imports so `node --test` covers them.
 import { ago } from "./freshness.ts";
-import { targetGroupsHealth, type TgHealth, type TgInput } from "./status.ts";
+import { failedRollout, targetGroupsHealth, type TgHealth, type TgInput } from "./status.ts";
 import type { ActionSpec, PropertyItem, RawService, RawTargetHealth } from "./types.ts";
 
 // ---------- load balancer roll-up (F01) ----------
@@ -14,20 +14,24 @@ const tgShort = (arn: string) => arn.match(/targetgroup\/([^/]+)/)?.[1] ?? arn;
 // group no service references keeps desired undefined (unknown → treated as active). Targets still draining from a
 // group whose services were all scaled to 0 are leaving, not failing: they don't count (a Stop would otherwise read
 // DOWN for the whole deregistration delay, 300 s by default).
-export function tgInputs(services: { desired: number; targetGroupArns: string[] }[], health: RawTargetHealth[]): TgInput[] {
+// `deploying`: the service is DEPLOYING, so a group without a healthy target, or with a new one that doesn't pass yet, is
+// expected too.
+type LbService = { desired: number; targetGroupArns: string[]; deploying?: boolean };
+export function tgInputs(services: LbService[], health: RawTargetHealth[]): TgInput[] {
   const desired = new Map<string, number>();
   for (const s of services) for (const a of new Set(s.targetGroupArns)) desired.set(a, (desired.get(a) ?? 0) + s.desired);
+  const deploying = new Set(services.flatMap((s) => (s.deploying ? s.targetGroupArns : [])));
   return health.map((h) => {
     const d = desired.get(h.targetGroupArn);
     const leaving = d === 0 && h.healthy + h.unhealthy + (h.initial ?? 0) === 0;
     return {
       arn: h.targetGroupArn, healthy: h.healthy, unhealthy: h.unhealthy, initial: h.initial, draining: leaving ? 0 : h.draining,
-      ...(d !== undefined ? { desired: d } : {}),
+      ...(d !== undefined ? { desired: d } : {}), ...(deploying.has(h.targetGroupArn) ? { deploying: true } : {}),
     };
   });
 }
 
-export function lbRollup(services: { desired: number; targetGroupArns: string[] }[], health: RawTargetHealth[]): TgHealth {
+export function lbRollup(services: LbService[], health: RawTargetHealth[]): TgHealth {
   return targetGroupsHealth(tgInputs(services, health));
 }
 
@@ -108,20 +112,92 @@ export function trafficPlan(services: { name: string; targetGroupArns: string[] 
   return out;
 }
 
-// Requests per minute from 1-minute Sum buckets (the average of the last `points` buckets). `total` is undefined when
-// no load balancer reported anything.
-export function trafficRates(plan: TrafficPlan, data: Record<string, [number, number][]>, points = 5): { services: Record<string, number>; total?: number } {
-  const avg = (id: string) => {
-    const pts = (Object.hasOwn(data, id) ? data[id] : []).slice(-points);
-    return pts.length ? pts.reduce((a, p) => a + p[1], 0) / pts.length : undefined;
+// The five whole minutes the numbers below are about. CloudWatch keeps adding to a minute for about two minutes after it
+// ends, so they end two minutes before the read (`readAt`, not "now": a cached answer keeps its own window).
+const RATE_MINUTES = 5;
+export function rateWindow(readAt: number): { from: number; to: number } {
+  const to = Math.floor(readAt / 60_000) * 60_000 - 2 * 60_000;
+  return { from: to - RATE_MINUTES * 60_000, to };
+}
+
+// What a 1-minute Sum series adds up to in that window. The load balancer reports nothing for a minute without requests,
+// so a missing minute is 0; undefined when the series itself wasn't answered.
+function sumIn(data: Record<string, [number, number][]>, id: string, w: { from: number; to: number }): number | undefined {
+  if (!Object.hasOwn(data, id)) return undefined;
+  return data[id].reduce((n, [t, v]) => n + (t >= w.from && t < w.to ? v : 0), 0);
+}
+
+// Requests per minute over the window. `total` is undefined when no load balancer was asked or answered.
+export interface TrafficRates {
+  services: Record<string, number>;
+  total?: number;
+  from: number;
+  to: number;
+}
+export function trafficRates(plan: TrafficPlan, data: Record<string, [number, number][]>, readAt: number): TrafficRates {
+  const w = rateWindow(readAt);
+  const perMin = (ids: string[]) => {
+    const vals = ids.map((id) => sumIn(data, id, w)).filter((v): v is number => v !== undefined);
+    return vals.length ? vals.reduce((a, b) => a + b, 0) / RATE_MINUTES : undefined;
   };
   const services: Record<string, number> = {};
   for (const [name, ids] of Object.entries(plan.services)) {
-    const vals = ids.map(avg).filter((v): v is number => v !== undefined);
-    if (vals.length) services[name] = vals.reduce((a, b) => a + b, 0);
+    const v = perMin(ids);
+    if (v !== undefined) services[name] = v;
   }
-  const lbs = Object.values(plan.lbs).map(avg).filter((v): v is number => v !== undefined);
-  return lbs.length ? { services, total: lbs.reduce((a, b) => a + b, 0) } : { services };
+  const total = perMin(Object.values(plan.lbs));
+  return { services, ...(total !== undefined ? { total } : {}), ...w };
+}
+
+// ---------- failing requests ----------
+
+export interface ErrorSpec extends Omit<TrafficSpec, "metric"> {
+  metric: "HTTPCode_Target_5XX_Count" | "HTTPCode_ELB_5XX_Count" | "RejectedConnectionCount";
+}
+
+// Beside each request count of a traffic plan, what failed: a target group's 5xx answers, and what each load balancer
+// answered with a 5xx itself or turned away. Read in the same CloudWatch call.
+export const errorSpecs = (plan: TrafficPlan): ErrorSpec[] =>
+  plan.specs.flatMap((s): ErrorSpec[] =>
+    s.dims.TargetGroup
+      ? [{ ...s, id: `e${s.id}`, metric: "HTTPCode_Target_5XX_Count" }]
+      : [{ ...s, id: `e${s.id}`, metric: "HTTPCode_ELB_5XX_Count" }, { ...s, id: `r${s.id}`, metric: "RejectedConnectionCount" }],
+  );
+
+// When failing requests are worth an issue: at least 10 of them and 5 % of at least 50, so a quiet service's single
+// error doesn't flap. Latency has no such line: held-open requests are slow on purpose.
+const MIN_REQUESTS = 50;
+const MIN_ERRORS = 10;
+const MIN_SHARE = 0.05;
+
+export interface RequestFault {
+  text: string; // "12% of 340 requests answered 5xx (5 min)"
+  from: number;
+  to: number;
+}
+export interface RequestFaults {
+  services: Record<string, RequestFault>;
+  lbs: Record<string, RequestFault>; // by ARN
+}
+export function requestFaults(plan: TrafficPlan, data: Record<string, [number, number][]>, readAt: number): RequestFaults {
+  const w = rateWindow(readAt);
+  const sum = (ids: string[]) => ids.reduce((n, id) => n + (sumIn(data, id, w) ?? 0), 0);
+  const fault = (failed: number, all: number, what: string): RequestFault | undefined => {
+    if (all < MIN_REQUESTS || failed < MIN_ERRORS || failed / all < MIN_SHARE) return undefined;
+    return { text: `${Math.round((failed / all) * 100)}% of ${Math.round(all)} requests ${what} (${RATE_MINUTES} min)`, ...w };
+  };
+  const out: RequestFaults = { services: {}, lbs: {} };
+  for (const [name, ids] of Object.entries(plan.services)) {
+    const f = fault(sum(ids.map((id) => `e${id}`)), sum(ids), "answered 5xx");
+    if (f) out.services[name] = f;
+  }
+  // The load balancer's own errors never reached a target, so RequestCount doesn't hold them.
+  for (const [arn, id] of Object.entries(plan.lbs)) {
+    const failed = sum([`e${id}`, `r${id}`]);
+    const f = fault(failed, sum([id]) + failed, "failed at the load balancer");
+    if (f) out.lbs[arn] = f;
+  }
+  return out;
 }
 
 // ---------- images (R24, F68) ----------
@@ -139,7 +215,7 @@ export interface ImageRefInfo {
 // `error` = asking failed (denied, throttled …).
 export interface ContainerCheck {
   ref: ImageRefInfo;
-  found?: { exists: boolean; digest?: string } | null;
+  found?: { exists: boolean; digest?: string; pushedAt?: number } | null;
   error?: string;
 }
 
@@ -178,13 +254,17 @@ export function imageVerdict(checks: ContainerCheck[]): ImageVerdict {
 // - the live revision: its tag now points somewhere other than what the running tasks run (a restart pulls that);
 // - another revision with the live revision's tag: switching runs whatever the tag points to now;
 // - another revision whose tag now points to the image the live tasks run (it was re-pointed).
-export function mutableTag(o: { tag?: string; digestPinned: boolean; current?: string; live?: string; isLive: boolean; sameRefAsLive: boolean }): { mutable: boolean; why?: string } {
+// The last two not when that image was pushed before the revision was registered: then nothing says that the tag moved since.
+export function mutableTag(o: {
+  tag?: string; digestPinned: boolean; current?: string; live?: string; isLive: boolean; sameRefAsLive: boolean; pushedAt?: number; registeredAt?: number;
+}): { mutable: boolean; why?: string } {
   if (o.digestPinned || !o.tag || !o.current) return { mutable: false };
   const now = shortDigest(o.current);
   const moved = !!o.live && o.live !== o.current;
   if (o.isLive) {
     return moved ? { mutable: true, why: `tag ${o.tag} now points to ${now}, not the image the running tasks use (${shortDigest(o.live!)}): a restart would start the new image` } : { mutable: false };
   }
+  if (!moved && o.pushedAt && o.registeredAt && o.pushedAt <= o.registeredAt) return { mutable: false };
   if (o.sameRefAsLive || (!!o.live && o.live === o.current)) {
     return {
       mutable: true,
@@ -237,35 +317,38 @@ export const autoscalingNote = (a: Autoscaling) =>
 // Whether setting `desired` fights the autoscaler (undefined desired: unknown target, warn whenever there is one).
 export const outsideRange = (a: Autoscaling, desired?: number) => desired === undefined || desired < a.min || desired > a.max;
 
-// ---------- sampler freshness (R21) ----------
+// ---------- how old the last look is ----------
 
-const clock = (at: number) => `${new Date(at).toISOString().slice(11, 16)} UTC`;
-
-// An environment's sampled overview is stale once it is older than `intervals` sampler intervals; before its first
-// sample it gets the same allowance from the sampler's start.
-export function samplerStaleness(o: { sampledAt?: number; startedAt?: number; now: number; intervalMs: number; intervals: number }): { stale: boolean; reason?: string } {
+// An environment's last look is stale once it is older than `intervals` background syncs; before its first one it gets
+// the same allowance from the sampler's start. When it was read is `sampledAt`, for the reader's clock: not in the text.
+export function samplerStaleness(o: {
+  sampledAt?: number; startedAt?: number; now: number; intervalMs: number; intervals: number; paused?: boolean;
+}): { stale: boolean; reason?: string } {
   const limit = o.intervalMs * o.intervals;
   if (o.sampledAt !== undefined) {
-    return o.now - o.sampledAt > limit ? { stale: true, reason: `not sampled since ${clock(o.sampledAt)} (${ago(o.now - o.sampledAt)})` } : { stale: false };
+    if (o.now - o.sampledAt <= limit) return { stale: false };
+    const age = ago(o.now - o.sampledAt);
+    return { stale: true, reason: o.paused ? `monitoring is paused because nobody uses the console: last checked ${age}` : `last checked ${age}` };
   }
   if (o.startedAt === undefined) return { stale: true, reason: "the background sampler is not running" };
-  return o.now - o.startedAt > limit ? { stale: true, reason: `not sampled yet (sampler running since ${clock(o.startedAt)})` } : { stale: false };
+  return o.now - o.startedAt > limit ? { stale: true, reason: "not checked yet" } : { stale: false };
 }
 
 // ---------- outcome verification (REVIEW "durable operations": accepted is not done) ----------
 
 export const VERIFY_WINDOW_MS = 15 * 60_000;
 // The operations whose effect the sampler checks on the ECS service they hold a key for: console and map actions, image
-// deploys, and the provisioning changes to an existing service's count (a scale, a delete).
-export const VERIFIED_ACTION = /^(?:(?:ecs|services|ecs-image)\.|provision\.(?:scale|delete-service)$)/;
+// deploys, saved variables, and the provisioning changes to an existing service's count (a scale, a delete).
+export const VERIFIED_ACTION = /^(?:(?:ecs|services|ecs-image)\.|provision\.(?:scale|delete-service)$|env\.update$)/;
 // The same set as SQL LIKE patterns, so other operations never crowd these out of a bounded query.
-export const VERIFIED_ACTION_SQL = "(action LIKE 'ecs.%' OR action LIKE 'services.%' OR action LIKE 'ecs-image.%' OR action IN ('provision.scale', 'provision.delete-service'))";
+export const VERIFIED_ACTION_SQL = "(action LIKE 'ecs.%' OR action LIKE 'services.%' OR action LIKE 'ecs-image.%' OR action IN ('provision.scale', 'provision.delete-service', 'env.update'))";
 const CLOCK_SKEW_MS = 60_000;
 
 export interface OpToVerify {
   action: string;
   createdAt: number;
   params?: Record<string, unknown>;
+  result?: Record<string, unknown>; // what the change came back with (a saved variable's new revision)
 }
 
 export type Verdict = { result: "verified" } | { result: "failed"; detail: string } | { result: "pending"; detail?: string };
@@ -290,6 +373,12 @@ export function verifyOutcome(op: OpToVerify, svc: RawService | null | undefined
   const since = op.createdAt - CLOCK_SKEW_MS;
   const failed = svc.deployments.find((d) => d.rolloutState === "FAILED" && d.createdAt >= since);
   if (failed) return { result: "failed", detail: `rollout failed${failed.rolloutReason ? `: ${failed.rolloutReason}` : ""}` };
+  // ECS drops a failed deployment from its list within minutes; its events still say so.
+  const gone = failedRollout(svc);
+  if (gone && gone.at >= op.createdAt) {
+    const back = gone.rollback === "none" ? "" : " and was rolled back";
+    return { result: "failed", detail: `rollout failed${back}${gone.reason ? `: ${gone.reason}` : ""}` };
+  }
   const primary = svc.deployments.find((d) => d.status === "PRIMARY");
   const steady =
     !svc.deployments.some((d) => d.rolloutState === "IN_PROGRESS") &&
@@ -304,6 +393,11 @@ export function verifyOutcome(op: OpToVerify, svc: RawService | null | undefined
   } else if (verb === "switch") {
     const to = str(p.to) ?? str(p.revisionArn);
     applied = !to || primary?.taskDefinition === to || svc.taskDef?.arn === to;
+  } else if (op.action === "env.update") {
+    // The revision it registered must be the one that runs; changed secrets and files only restart the same one.
+    const to = str(op.result?.to);
+    const runs = primary?.taskDefinition;
+    applied = !!primary && primary.createdAt >= since && (to ? runs === to : p.deploys !== true || runs !== p.from);
   } else if (verb === "restart" || op.action.startsWith("ecs-image.")) applied = !!primary && primary.createdAt >= since;
   if (steady && applied) return { result: "verified" };
   return late ? timeout : { result: "pending" };
@@ -323,4 +417,13 @@ export function ecsServicesOf(keys: unknown): { region: string; cluster: string;
     if (m) out.push({ region: m[1], cluster: m[2], service: m[3] });
   }
   return out;
+}
+
+// The service an operation is about. Saving variables also holds the keys of every other service that reads the same
+// secret or file, and keys are stored sorted: only the one it was made on (its target, in its environment's cluster) is
+// restarted. Every other action holds one service's key.
+export function serviceOfOp(action: string, targets: unknown, cluster?: string): { region: string; cluster: string; service: string } | undefined {
+  const t = targets as { target?: unknown; keys?: unknown } | null | undefined;
+  const all = ecsServicesOf(t?.keys);
+  return action === "env.update" ? all.find((s) => s.service === t?.target && (cluster === undefined || s.cluster === cluster)) : all[0];
 }

@@ -1,166 +1,112 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { periodFor } from "./metric-specs.ts";
+import type { MetricWindow } from "./metric-window.ts";
 import {
-  RANGES, attribute, capPerService, ecsMarkers, inSync, mergeMarkers, obsChart, obsSections, obsSpecs, perfTtlMs, releaseStep, sig3, snapMinutes, sumSeries,
-  type ObsInput, type ObsSpec,
+  attribute, cacheSpecs, focusSections, heldFrom, inSync, isLive, logTtlMs, metricTtlMs, obsChart, obsSections, obsSpecs, readable, releaseStep, requestTargets, sig3, sumSeries, windowOf, zeroFill,
+  type ObsInput,
 } from "./observe-rules.ts";
 
+const MIN = 60_000;
 const ARN = (kind: string, name: string, id: string) => `arn:aws:elasticloadbalancing:us-east-1:123456789012:${kind}/${name}/${id}`;
 const ALB_A = ARN("loadbalancer/app", "acme-production", "aaaa");
 const ALB_B = ARN("loadbalancer/app", "acme-partners", "bbbb");
-const TG = { api: ARN("targetgroup", "acme-prod-api", "t1"), worker: ARN("targetgroup", "acme-prod-worker", "t2"), partners: ARN("targetgroup", "acme-prod-partners", "t3") };
-const TRAFFIC = [
-  { service: "api", label: "Storefront API", tgArn: TG.api },
-  { service: "worker", label: "Jobs", tgArn: TG.worker },
-  { service: "partners", label: "Partner API", tgArn: TG.partners },
-];
-const TGLB = { [TG.api]: ALB_A, [TG.worker]: ALB_A, [TG.partners]: ALB_B };
+const TG = { api: ARN("targetgroup", "acme-prod-api", "t1"), console: ARN("targetgroup", "deploy-Targe-Q0V", "t2"), mcp: ARN("targetgroup", "acme-m-Targe-PGN", "t3") };
+const hours = (n: number, period = 300): MetricWindow => ({ start: 0, end: n * 60 * MIN, period });
 
-// What CloudWatch would return: per bucket, the per-minute rate × the bucket's minutes, for Sum statistics.
-const RATE: Record<string, number> = { "targetgroup/acme-prod-api/t1": 300, "targetgroup/acme-prod-worker/t2": 120, "targetgroup/acme-prod-partners/t3": 30 };
-function fake(specs: ObsSpec[], minutes: number, lbRate: Record<string, number>): Record<string, [number, number][]> {
-  const step = periodFor(minutes);
-  const out: Record<string, [number, number][]> = {};
-  for (const s of specs) {
-    const perMin = s.dims.TargetGroup ? (RATE[s.dims.TargetGroup] ?? 0) : s.dims.LoadBalancer ? (lbRate[s.dims.LoadBalancer] ?? 0) : 7;
-    const v = s.stat === "Sum" ? perMin * (step / 60) : 42;
-    out[s.id] = [[0, v], [step * 1000, v]];
-  }
-  return out;
-}
-const input = (minutes: number, o: Partial<ObsInput> = {}): ObsInput => {
-  const a = attribute(TRAFFIC, TGLB);
-  return { minutes, cluster: "acme-production", apps: [{ id: "api", name: "Storefront API" }], traffic: a.targets, lbs: a.lbs, databases: [], caches: [], hosts: [], ...o };
-};
-
-test("windows snap to 1 h / 6 h / 24 h / 7 d; Insights-backed performance refreshes with the window", () => {
-  assert.deepEqual([15, 60, 61, 200, 359, 1000, 3000, 9000, 1e9, Number.NaN, "x"].map(snapMinutes), [60, 60, 60, 60, 360, 1440, 1440, 10_080, 10_080, 60, 60]);
-  assert.deepEqual(RANGES.map(perfTtlMs), [60_000, 216_000, 864_000, 6_048_000]);
+test("an answer from CloudWatch is kept for half a bucket, 1 to 5 minutes; a scan of logs for a hundredth of its window", () => {
+  assert.deepEqual([60, 300, 3600].map(metricTtlMs), [MIN, 2.5 * MIN, 5 * MIN]);
+  assert.deepEqual([hours(1, 60), hours(6), hours(168, 3600)].map(logTtlMs), [MIN, 3.6 * MIN, 100.8 * MIN]);
 });
 
-test("R22: each target group is measured on its OWN load balancer; the second ALB's service isn't asked on the first", () => {
-  const a = attribute(TRAFFIC, TGLB);
-  assert.deepEqual(a.lbs, ["app/acme-partners/bbbb", "app/acme-production/aaaa"]);
-  assert.equal(a.targets.find((t) => t.service === "partners")?.lb, "app/acme-partners/bbbb");
-  const specs = obsSpecs(input(60));
-  const req = specs.filter((s) => s.chart === "req" && s.dims.TargetGroup);
-  assert.deepEqual(req.map((s) => [s.label, s.metric, s.dims.TargetGroup, s.dims.LoadBalancer]), [
-    ["Storefront API", "RequestCount", "targetgroup/acme-prod-api/t1", "app/acme-production/aaaa"],
-    ["Jobs", "RequestCount", "targetgroup/acme-prod-worker/t2", "app/acme-production/aaaa"],
-    ["Partner API", "RequestCount", "targetgroup/acme-prod-partners/t3", "app/acme-partners/bbbb"],
+test("a window follows the clock only while it ends at the newest finished bucket", () => {
+  const w = { start: 0, end: 60 * MIN, period: 60 };
+  assert.ok(isLive(w, 62 * MIN));
+  assert.ok(!isLive(w, 70 * MIN), "it ended ten minutes ago: it doesn't move, and doesn't go stale");
+});
+
+test("requests are measured per container: a sidecar behind its own target group is named, not merged or left as a generated name", () => {
+  const t = requestTargets([
+    { name: "api", label: "Storefront API", targetGroupArns: [TG.api], servedBy: { [TG.api]: { container: "app", port: 3000 } } },
+    { name: "console", label: "Console", targetGroupArns: [TG.console, TG.mcp], servedBy: { [TG.console]: { container: "console", port: 3000 }, [TG.mcp]: { container: "data-mcp", port: 8080 } } },
   ]);
-  assert.ok(!specs.some((s) => s.metric === "RequestCountPerTarget"), "never the per-target count when the LB is known");
+  assert.deepEqual(t.map((x) => [x.id, x.service, x.label, x.arns.length]), [["api", "api", "Storefront API", 1], ["console/console:3000", "console", "console", 1], ["console/data-mcp:8080", "console", "data-mcp", 1]]);
 });
 
-test("R22 + F03: every window shows true per-minute values; the total sums each distinct ALB once", () => {
-  // The load balancers' own totals: A carries api + worker (+ 15/min of redirects), B carries partners.
-  const lbRate = { "app/acme-production/aaaa": 435, "app/acme-partners/bbbb": 30 };
-  for (const minutes of RANGES) {
-    const o = input(minutes);
-    const specs = obsSpecs(o);
-    const sections = obsSections(o, specs, fake(specs, minutes, lbRate));
-    const req = sections.find((s) => s.title === "Traffic")!.charts.find((c) => c.id === "req")!;
-    const at0 = Object.fromEntries(req.series.map((s) => [s.label, s.points[0][1]]));
-    assert.deepEqual(at0, { "Storefront API": 300, Jobs: 120, "Partner API": 30, Total: 465 }, `${minutes} min`);
-    assert.equal(req.unit, "/min");
-    assert.equal(req.stepSec, periodFor(minutes));
-    const e5 = sections.find((s) => s.title === "Traffic")!.charts.find((c) => c.id === "5xx")!;
-    assert.deepEqual(e5.series.map((s) => s.label), ["Storefront API", "Jobs", "Partner API", "Rejected by load balancer (503)"], "503s once per ALB, summed");
-  }
+test("two target groups for one container and port are one target; ports and services tell equal names apart", () => {
+  const by = (container: string, port: number) => ({ container, port });
+  assert.deepEqual(requestTargets([{ name: "api", label: "API", targetGroupArns: [TG.api, TG.mcp], servedBy: { [TG.api]: by("app", 80), [TG.mcp]: by("app", 80) } }]).map((t) => [t.label, t.arns.length]), [["API", 2]]);
+  assert.deepEqual(requestTargets([{ name: "api", label: "API", targetGroupArns: [TG.api, TG.mcp], servedBy: { [TG.api]: by("app", 80), [TG.mcp]: by("app", 81) } }]).map((t) => t.label), ["app:80", "app:81"]);
+  const two = (name: string, a: string, b: string) => ({ name, label: name, targetGroupArns: [a, b], servedBy: { [a]: by("app", 80), [b]: by("proxy", 81) } });
+  assert.deepEqual(requestTargets([two("one", "a:targetgroup/a/1", "a:targetgroup/b/1"), two("two", "a:targetgroup/c/1", "a:targetgroup/d/1")]).map((t) => t.label), ["one · app", "one · proxy", "two · app", "two · proxy"]);
+  assert.deepEqual(requestTargets([{ name: "api", label: "API", targetGroupArns: [TG.api, TG.mcp] }]).map((t) => t.label), ["acme-m-Targe-PGN", "acme-prod-api"], "containers unknown: the target group's name");
 });
 
-test("F03: a 300 s Sum bucket of 300 is 60 per minute", () => {
-  const specs: ObsSpec[] = [{ id: "m0", chart: "req", label: "api", namespace: "AWS/ApplicationELB", metric: "RequestCount", dims: {}, stat: "Sum", scale: 60 / 300 }];
-  assert.equal(obsChart("req", specs, { m0: [[0, 300]] }, 300).series[0].points[0][1], 60);
+test("each target group is measured on its OWN load balancer", () => {
+  const t = requestTargets([{ name: "api", label: "API", targetGroupArns: [TG.api] }, { name: "partners", label: "Partners", targetGroupArns: [TG.mcp] }, { name: "lost", label: "Lost", targetGroupArns: [TG.console] }]);
+  const a = attribute(t, { [TG.api]: ALB_A, [TG.mcp]: ALB_B });
+  assert.deepEqual(a.lbs, ["app/acme-partners/bbbb", "app/acme-production/aaaa"]);
+  assert.deepEqual(a.targets.map((x) => x.groups), [[{ tg: "targetgroup/acme-prod-api/t1", lb: "app/acme-production/aaaa" }], [{ tg: "targetgroup/acme-m-Targe-PGN/t3", lb: "app/acme-partners/bbbb" }], [{ tg: "targetgroup/deploy-Targe-Q0V/t2" }]]);
 });
 
-test("R22: a target group whose load balancer is unknown falls back to the per-target count, labelled as such", () => {
-  const a = attribute(TRAFFIC.slice(0, 1), {});
-  const o = input(360, { traffic: a.targets, lbs: a.lbs });
+test("a count published only when something happened is zero in between, never past the newest point", () => {
+  const w = { start: 0, end: 10 * MIN, period: 60 };
+  assert.deepEqual(zeroFill([[2 * MIN, 5]], w), [[0, 0], [MIN, 0], [2 * MIN, 5]]);
+  assert.deepEqual(zeroFill([[2 * MIN, 5]], w, 4 * MIN).length, 5);
+  assert.deepEqual(zeroFill([], w), []);
+});
+
+const input = (o: Partial<ObsInput> = {}): ObsInput => ({ window: hours(6), cluster: "acme-production", apps: [], databases: [], caches: [], hosts: [], ...o });
+
+test("a CPU at 100 % for a minute shows beside its average, in the same line's legend", () => {
+  const o = input({ apps: [{ id: "api", name: "Storefront API" }] });
   const specs = obsSpecs(o);
-  assert.deepEqual(specs.filter((s) => s.chart === "req").map((s) => [s.label, s.metric, JSON.stringify(s.dims)]), [["Storefront API (per target)", "RequestCountPerTarget", '{"TargetGroup":"targetgroup/acme-prod-api/t1"}']]);
-  assert.ok(!specs.some((s) => s.chart === "p95"), "latency needs the load balancer dimension");
-  const traffic = obsSections(o, specs, {}).find((s) => s.title === "Traffic")!;
-  assert.match(traffic.charts[0].note ?? "", /load balancer unknown — requests per target/);
+  const [avg, max] = specs.filter((s) => s.chart === "cpu");
+  assert.deepEqual([avg.stat, max.stat, max.peakOf], ["Average", "Maximum", avg.id]);
+  const cpu = obsChart("cpu", specs, { [avg.id]: [[0, 13], [5 * MIN, 11]], [max.id]: [[0, 100], [5 * MIN, 30]] }, o.window);
+  assert.equal(cpu.series.length, 1, "one line per service, not two");
+  assert.deepEqual(cpu.series[0].peak, [[0, 100], [5 * MIN, 30]]);
+  assert.deepEqual(cpu.series[0].window, [{ label: "avg", value: 12 }, { label: "max", value: 100 }]);
+  assert.equal(cpu.series[0].resource, "service:api");
 });
 
-test("one service behind one ALB: no separate Total line", () => {
-  const a = attribute(TRAFFIC.slice(0, 1), TGLB);
-  const specs = obsSpecs(input(60, { traffic: a.targets, lbs: a.lbs }));
-  assert.equal(specs.filter((s) => s.chart === "req").length, 1);
+test("what is only worrying when it runs out shows its lowest value", () => {
+  assert.deepEqual(windowOf("Minimum", [[0, 12], [1, 3], [2, 9]]), [{ label: "lowest", value: 3 }]);
+  assert.deepEqual(windowOf("Average", []), []);
+});
+
+test("Sum buckets are per minute at every bucket size, and evictions that stopped read zero, not their last value", () => {
+  for (const period of [60, 300, 3600]) {
+    const specs = readable([{ chart: "cacheevict", label: "Evictions", namespace: "AWS/ElastiCache", metric: "Evictions", dims: {}, stat: "Sum", unit: "/min", resource: "cache:x" }], period);
+    const w = { start: 0, end: 4 * period * 1000, period };
+    const s = obsChart("cacheevict", specs, { m0: [[0, 7 * (period / 60)], [2 * period * 1000, 0]] }, w).series[0];
+    assert.deepEqual(s.points.map((p) => p[1]), [7, 0, 0], `${period} s`);
+  }
 });
 
 test("F16 / F70: Database charts in MiB and GiB, a Cache section per member node, EC2 network in MB per minute", () => {
-  const o = input(1440, {
-    traffic: [], lbs: [],
+  const o = input({
     databases: [{ id: "acme-production-pg" }],
-    caches: [{ id: "acme-production-valkey", memberClusters: ["acme-production-valkey-001", "acme-production-valkey-002"] }],
+    caches: [{ id: "acme-production-valkey", memberClusters: ["acme-production-valkey-002", "acme-production-valkey-001"] }],
     hosts: [{ id: "i-0abc", name: "acme-box" }],
   });
   const specs = obsSpecs(o);
-  const sections = obsSections(o, specs, fake(specs, 1440, {}));
-  assert.deepEqual(sections.map((s) => s.title), ["Services", "Traffic", "Database", "Cache", "EC2 host"]);
-  const db = sections.find((s) => s.title === "Database")!;
-  assert.deepEqual(db.charts.map((c) => [c.id, c.unit]), [["dbcpu", "%"], ["dbconn", ""], ["dblat", "ms"], ["dbiops", "IOPS"], ["dbmem", "MiB"], ["dbdisk", "GiB"]]);
-  const disk = specs.find((s) => s.metric === "FreeStorageSpace")!;
-  assert.equal(20 * 1024 ** 3 * disk.scale!, 20);
-  const cache = sections.find((s) => s.title === "Cache")!;
-  assert.deepEqual(cache.charts.find((c) => c.id === "cachecpu")!.series.map((s) => s.label), ["acme-production-valkey-001 CPU", "acme-production-valkey-002 CPU"]);
-  assert.ok(specs.filter((s) => s.namespace === "AWS/ElastiCache").every((s) => s.dims.CacheClusterId.endsWith("-001") || s.dims.CacheClusterId.endsWith("-002")));
-  const evict = cache.charts.find((c) => c.id === "cacheevict")!;
-  assert.equal(evict.unit, "/min");
-  assert.equal(evict.series[0].points[0][1], 7, "Sum per 5-min bucket → per minute");
-  const net = sections.find((s) => s.title === "EC2 host")!.charts.find((c) => c.id === "boxnet")!;
-  assert.equal(net.unit, "MB/min");
-  const spec = specs.find((s) => s.metric === "NetworkIn")!;
-  assert.equal(spec.scale, (1 / 1e6) * (60 / 300));
+  const sections = obsSections(o, specs, Object.fromEntries(specs.map((s) => [s.id, [[0, 42]] as [number, number][]])));
+  assert.deepEqual(sections.map((s) => s.title), ["Database", "Cache", "EC2 host"]);
+  assert.deepEqual(sections[0].charts.map((c) => [c.id, c.unit]), [["dbcpu", "%"], ["dbconn", ""], ["dblat", "ms"], ["dbiops", "IOPS"], ["dbmem", "MiB"], ["dbdisk", "GiB"]]);
+  assert.equal(20 * 1024 ** 3 * specs.find((s) => s.metric === "FreeStorageSpace")!.scale!, 20);
+  assert.deepEqual(sections[1].charts[0].series.map((s) => s.label), ["acme-production-valkey-001 CPU", "acme-production-valkey-002 CPU"]);
+  assert.equal(specs.find((s) => s.metric === "NetworkIn")!.scale, (1 / 1e6) * (60 / 300));
   // No display unit is ever passed to CloudWatch (it would be sent as Unit "%" and fail the query).
   assert.ok(specs.every((s) => !("unit" in s)));
+  const cache = focusSections(sections, "cache:acme-production-valkey");
+  assert.deepEqual(cache.map((s) => s.title), ["Cache"], "one resource: the others' sections go");
+  assert.deepEqual(focusSections(sections, "cache:other"), []);
+  assert.deepEqual([...new Set(cacheSpecs({ id: "single" }, false).map((s) => s.dims.CacheClusterId))], ["single"]);
 });
 
 test("sums and significant digits", () => {
   assert.deepEqual(sumSeries([[[0, 1], [60, 2]], [[60, 3], [120, 4]]]), [[0, 1], [60, 5], [120, 4]]);
   assert.deepEqual([0.04321, 12.345, 2752.8, 0, -0.5].map(sig3), [0.0432, 12.3, 2753, 0, -0.5]);
-});
-
-const SINCE = 1_000_000;
-const ev = (at: number, message: string) => ({ id: `e${at}`, at, message });
-
-test("F12: deploy markers from ECS events; rollbacks are their own kind and their completion isn't a deploy", () => {
-  const events = [
-    ev(SINCE + 1000, "(service api) has reached a steady state."),
-    ev(SINCE + 2000, "(service api) (deployment ecs-svc/111) deployment completed."),
-    ev(SINCE + 9000, "(service api) (deployment ecs-svc/222) deployment failed: tasks failed to start."),
-    ev(SINCE + 9500, "(service api) rolling back to deployment ecs-svc/111."),
-    ev(SINCE + 30_000, "(service api) (deployment ecs-svc/111) deployment completed."),
-    ev(SINCE - 5000, "(service api) (deployment ecs-svc/000) deployment completed."), // outside the window
-  ];
-  const m = ecsMarkers("Storefront API", events, SINCE);
-  assert.deepEqual(m.map((x) => [x.at - SINCE, x.kind, x.source]), [[2000, "deploy", "ecs"], [9500, "rollback", "ecs"]]);
-  assert.match(m[1].title, /^Rolled back · rolling back to deployment ecs-svc\/111/);
-  // The simulated account's wording: "deployment failed: … Rolling back." names no target; the next completion is it.
-  const sim = ecsMarkers("api", [ev(SINCE, "(service api) (deployment d1) deployment failed: tasks failed to start. Rolling back."), ev(SINCE + 60_000, "(service api) (deployment d0) deployment completed."), ev(SINCE + 3_600_000, "(service api) (deployment d2) deployment completed.")], SINCE);
-  assert.deepEqual(sim.map((x) => x.kind), ["rollback", "deploy"]);
-  assert.equal(ecsMarkers("api", [ev(SINCE, "(service api) (deployment x) deployment failed: ECS deployment circuit breaker: tasks failed to start.")], SINCE)[0].kind, "rollback");
-});
-
-test("F12: a GitHub deploy run lends sha and link to the ECS marker within 10 min; others stay their own markers", () => {
-  const ecs = ecsMarkers("api", [ev(SINCE, "(service api) (deployment a) deployment completed."), ev(SINCE + 3_600_000, "(service api) (deployment b) deployment completed.")], 0);
-  const runs = [
-    { at: SINCE - 4 * 60_000, service: "api", sha: "abc1234", title: "Fix cart totals", url: "https://github.com/acme/storefront-api/actions/runs/1" },
-    { at: SINCE + 7_200_000, service: "api", sha: "def5678", title: "Add refunds", url: "https://github.com/acme/storefront-api/actions/runs/2" },
-    { at: SINCE + 60_000, service: "jobs", sha: "0000000", title: "Other service", url: "https://github.com/acme/jobs/actions/runs/3" },
-  ];
-  const m = mergeMarkers(ecs, runs);
-  assert.deepEqual(m.map((x) => [x.at - SINCE, x.service, x.sha ?? null, x.source]), [
-    [0, "api", "abc1234", "ecs"],
-    [60_000, "jobs", "0000000", "github"],
-    [3_600_000, "api", null, "ecs"],
-    [7_200_000, "api", "def5678", "github"],
-  ]);
-  assert.equal(m[0].title, "Fix cart totals");
-  assert.equal(mergeMarkers([], runs).length, 3, "no ECS events: GitHub runs alone");
 });
 
 test("F08 / F07: a release step keeps behindBy (ahead 0, behind 3 is not in sync) and carries migrations unknown", () => {
@@ -175,13 +121,14 @@ test("F08 / F07: a release step keeps behindBy (ahead 0, behind 3 is not in sync
   assert.deepEqual([big.commits.length, big.commits[0].sha, big.commits[49].sha], [50, "c59", "c10"], "newest 50, newest first");
 });
 
-test("F11: the activity cap applies per service after steady-state events are gone", () => {
-  const items = [
-    ...Array.from({ length: 80 }, (_, i) => ({ service: "api", at: i })),
-    ...Array.from({ length: 10 }, (_, i) => ({ service: "jobs", at: 1000 + i })),
-  ];
-  const kept = capPerService(items, 50);
-  assert.equal(kept.filter((x) => x.service === "api").length, 50);
-  assert.equal(kept.filter((x) => x.service === "jobs").length, 10);
-  assert.equal(Math.min(...kept.filter((x) => x.service === "api").map((x) => x.at)), 30, "newest kept");
+test("a log that keeps less than the window answers from the bucket its lines begin in", () => {
+  const H = 60 * MIN, DAY = 24 * H, now = 100 * DAY + 90_000 + 20 * MIN;
+  const back = (days: number): MetricWindow => ({ start: Math.floor((now - days * DAY) / H) * H, end: 100 * DAY, period: 3600 });
+  assert.equal(heldFrom(back(30), { retentionDays: 7 }, now), 93 * DAY, "the bucket is cut, not left out");
+  assert.equal(heldFrom(back(7), { retentionDays: 7 }, now), back(7).start, "the retention itself is a whole window");
+  assert.equal(heldFrom(back(30), {}, now), back(30).start, "never expires");
+  assert.equal(heldFrom(back(30), { retentionDays: 90, createdAt: 98 * DAY + 5 * MIN }, now), 98 * DAY, "written to for two days");
+  assert.equal(heldFrom({ start: 80 * DAY, end: 81 * DAY, period: 3600 }, { retentionDays: 7 }, now), 93 * DAY, "past the window's end: nothing is left");
+  assert.equal(heldFrom(back(1), undefined, now), back(1).start, "nothing is kept for less than a day");
+  assert.equal(heldFrom(back(7), undefined, now), undefined);
 });

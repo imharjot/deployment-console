@@ -20,9 +20,10 @@ import { getJson } from "@/lib/client/api";
 import { trackedJson, useEnvList } from "@/lib/client/env";
 import { useRegions } from "@/lib/client/region";
 import { ecsNoteTarget } from "@/lib/notes";
+import type { Issue } from "@/lib/types";
 import { RunBoundary } from "./boundary";
 import { ProposalDecision } from "./decide";
-import { MAX_QUESTION, checkQuestion, ecsStateWord, normalizeConnections, pickConnection, questionFor, type ThreadEntry } from "./model";
+import { MAX_QUESTION, checkQuestion, normalizeConnections, pickConnection, questionFor, whyLabel, type ThreadEntry } from "./model";
 import { OFF_TEXT, ecsSubject, useAgentsStatus } from "./status";
 import { ask, chooseConnection, clearContext, clearThread, retry, useAssistant } from "./store";
 import { Select } from "@/components/select";
@@ -134,6 +135,7 @@ interface IssueLike {
   name?: unknown;
   state?: unknown;
   kind?: unknown;
+  source?: unknown;
 }
 
 // What to ask first: the problems the sampler sees right now (the shell's /api/issues, same request), plus a general
@@ -150,11 +152,12 @@ function Welcome() {
       const env = envs?.find((e) => e.id === x.env);
       const r = { kind, id: key.slice(key.indexOf(":") + 1), name, state, subtitle: "" }; // an overview key is "<kind>:<id>"
       const target = ecsNoteTarget(r, env?.cluster, env?.region, home);
-      const { subject } = ecsSubject(r, target?.key, typeof x.envLabel === "string" ? x.envLabel : env?.label);
+      const { subject: about } = ecsSubject(r, target?.key, typeof x.envLabel === "string" ? x.envLabel : env?.label);
+      const subject = { ...about, source: x.source as Issue["source"] };
       return {
         text: questionFor("why", subject),
         about: target ? { key: target.key, name: subject.name } : undefined,
-        label: `Why is ${name}${subject.envLabel ? ` in ${subject.envLabel}` : ""} ${ecsStateWord(state)}?`,
+        label: whyLabel(subject),
       };
     });
   const suggestions: { text: string; label: string; about?: { key: string; name: string } }[] = [

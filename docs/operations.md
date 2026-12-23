@@ -28,9 +28,9 @@ input.
 
 | Operation | Risk | Role | What it does |
 |---|---|---|---|
-| `envs.list` | read | viewer | Every discovered environment: id, label, protected, region, cluster, branch, worst state and per-state counts, and when the sampler last read it (`stale` when not synced for three background sync intervals, 15 minutes by default, or while the sync is paused: worst state unknown). |
+| `envs.list` | read | viewer | Every discovered environment: id, label, protected, region, cluster, branch, worst state and per-state counts, and when it was last read, by a page or the background sync (`stale` when that is three sync intervals ago, 15 minutes by default, as it is while monitoring is paused: worst state unknown). |
 | `envs.status` | read | viewer | One environment's services, hosts, databases, caches and load balancer: state, reasons, running/desired tasks, revision, image tag and sha, rollout in progress, what can be done now. Problems first. |
-| `issues.list` | read | viewer | Everything down, degraded or unreadable across all environments, worst first, with reasons and since when; also stale environments and EC2 hosts that never joined their cluster. |
+| `issues.list` | read | viewer | Everything that needs attention across all environments, worst first, with reasons and since when: resources that are down, degraded or unreadable, firing CloudWatch alarms, failing requests and failed rollouts (`source`), and EC2 hosts that never joined their cluster. An environment nobody has looked at lately is read first. |
 
 ## Services
 
@@ -38,7 +38,7 @@ input.
 |---|---|---|---|
 | `services.get` | read | viewer | One service in detail: state, tasks, live revision, deployments and rollout reasons, recent tasks with stop reasons and exit codes, possible actions and why others are blocked. |
 | `services.events` | read | viewer | Recent ECS service events, newest first. |
-| `services.revisions` | read | viewer | Task-definition revisions with image, commit and CI result; an image check per essential ECR container (present, missing or unknown; public images are named, not checked), a warning when a moving tag (`latest`, `v1.2`) may now point elsewhere, and whether migrations changed (true, false or unknown — a tag without a git sha is unknown). |
+| `services.revisions` | read | viewer | Task-definition revisions, at most the 30 newest, with image, commit and CI result; an image check per essential ECR container (present, missing or unknown; public images are named, not checked), a warning when a moving tag (`latest`, `v1.2`) may now point elsewhere, and whether migrations changed (true, false or unknown — a tag without a git sha is unknown). `comparedWithLive` says what else a switch would change: variable names, never values, CPU and memory. |
 | `services.restart` | change | developer · operator | New deployment of the same revision (rolling). Returns the operation id with `verification: accepted`; `services.get` shows it verified or failed (did not stabilise within 15 min). |
 | `services.stop` | change | developer · operator | Desired count → 0; the count is remembered for start. Returns the operation id with `verification: accepted`. |
 | `services.start` | change | developer · operator | Starts a stopped service with its remembered count (or 1). Returns the operation id with `verification: accepted`. |
@@ -63,9 +63,9 @@ input.
 
 | Operation | Risk | Role | What it does |
 |---|---|---|---|
-| `logs.recent` | read | viewer | Latest log lines of one or more services, optionally only lines containing some text. Capped at about 60 KB. |
-| `logs.search` | read | viewer | Searches logs over the last N minutes (up to 24 h) literally or with a CloudWatch filter pattern. |
-| `metrics.get` | read | viewer | CloudWatch metrics of a service, host, database or the load balancer, summarised per series with up to 30 points. |
+| `logs.recent` | read | viewer | The newest log lines of one or more services, every task and container included, or the newest of the last 24 hours that contain some text. `quiet` names services that wrote nothing in that time, with their last line. Capped at about 60 KB. |
+| `logs.search` | read | viewer | Searches logs over the last N minutes or between two times (`from`, `to`), up to 30 days, with the [filter language](log-queries.md) and an optional `level`. Returns the newest matches, `matched` (how many lines match in the whole range) and the time the returned lines cover. `mode: "text"` takes the query literally, `"pattern"` is a CloudWatch filter pattern (not counted). `deleted` names the services whose log group no longer keeps the beginning of the range. |
+| `metrics.get` | read | viewer | CloudWatch metrics of a service, host, database, cache or the load balancer over up to 30 days, summarised per series with up to 30 points; `max` is the highest sample. |
 
 ## Environment variables
 
@@ -84,7 +84,7 @@ difference `variables.compare` finds is a task for a person in the Variables edi
 |---|---|---|---|
 | `ci.runs` | read | viewer | Recent GitHub Actions runs of one repository, or of the repositories mapped to services (up to 10). |
 | `ci.rerun` | change | developer · operator | Re-runs a completed run. `mode: "tests"` re-runs the failed jobs and is refused for a workflow that deploys; `"redeploy"` re-runs every job. A workflow bound to an environment (`ci.deployments`, the `console:deploy-workflow` tag), or an unbound one on a protected environment's branch, counts as a deploy there. Returns the operation id. |
-| `releases.compare` | read | viewer | What each environment runs per service, and what the next environment in promotion order would receive (commits, migrations). |
+| `releases.compare` | read | viewer | What each environment runs per service, and, for a service with a repository, what the next environment in promotion order would receive (commits, migrations). |
 
 ## Costs
 

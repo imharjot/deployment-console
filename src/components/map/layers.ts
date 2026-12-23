@@ -33,6 +33,13 @@ export function loadLayers(): Layer[] | null {
   }
 }
 
+// The choice to remember after a layer was ticked or unticked: the saved one with only that change. What else is on may
+// come from a link (?layers=, or the layer of a resource it opened) and is not this person's choice.
+export function changedLayers(saved: Iterable<Layer>, from: ReadonlySet<Layer>, to: ReadonlySet<Layer>): Layer[] {
+  const had = new Set(saved);
+  return SUPPORT_ORDER.filter((l) => (from.has(l) === to.has(l) ? had.has(l) : to.has(l)));
+}
+
 export function saveLayers(layers: Iterable<Layer>) {
   const list = SUPPORT_ORDER.filter((l) => new Set(layers).has(l));
   try {

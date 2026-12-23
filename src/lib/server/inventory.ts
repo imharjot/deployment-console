@@ -770,11 +770,11 @@ function slimSections(r: Resource): ResourceDetail["sections"] {
   return out;
 }
 
-// GET /api/inventory/detail: the provider's detail() (the first of the providers that reported the key that has one),
-// in the resource's own region, plus the activity series behind the idle mark when the provider shows no metrics of its
-// own. `page` browses inside a resource (S3 prefixes); the provider returns the next token in detail.page. F15: an
-// external host has nothing to load, and only the provider that owns the resource can fail the request — another
-// provider's failure is noted and skipped.
+// GET /api/inventory/detail: the provider's detail() (the first of the providers that reported the key that has one), in
+// the resource's own region, plus the daily activity series: beside an idle mark, as its evidence, or when the provider
+// shows no metrics of its own. `page` browses inside a resource (S3 prefixes); the provider returns the next token in
+// detail.page. An external host has nothing to load, and only the provider that owns the resource can fail the
+// request — another provider's failure is noted and skipped.
 export async function resourceDetail(key: string, page?: { prefix?: string; token?: string }): Promise<ResourceDetail> {
   const found = await findResource(key);
   if (!found) throw new HttpError(404, "no such resource on the map — it may be gone; refresh the map");
@@ -805,7 +805,9 @@ export async function resourceDetail(key: string, page?: { prefix?: string; toke
       continue;
     }
     const d = a.result;
-    return { ...d, key, sections: [...extra, ...(d.sections ?? [])], ...(d.metrics ?? metrics ? { metrics: d.metrics ?? metrics } : {}) };
+    const own = d.metrics ?? [];
+    const shown = [...own, ...(r.idle || !own.length ? metrics ?? [] : [])];
+    return { ...d, key, sections: [...extra, ...(d.sections ?? [])], ...(shown.length ? { metrics: shown } : {}) };
   }
   const note = skipped.length ? [{ title: "Details", note: `Couldn't load more details — ${skipped.join("; ")}` }] : [];
   return { key, sections: [...extra, ...note], ...(metrics ? { metrics } : {}) };

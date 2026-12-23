@@ -1,39 +1,66 @@
 // Log query language — Railway-style (`@attr:value`, AND / OR / -, "phrases", parentheses, > >= < <= and a..b)
 // plus /regex/flags and * wildcards. Compiled once into a predicate that runs on the raw line: fields are pulled out
-// with regexes (JSON `"key": value` or logfmt `key=value`), never JSON.parse per line, so 200k lines filter in ~100ms.
+// with regexes (logfields.ts), never JSON.parse per line, so 200k lines filter in ~100ms.
 //
-//   level:error          level:>=warn         status:>=500        status:500..599     duration:>1000
+//   level:error          level:>=warn         status:>=500        status:500..599     duration:>1.5s
 //   path:/api/v2/orders*  method:POST          service:worker      "slow query"        /timeout|ECONNRESET/i
-//   -health  NOT redis    (Prisma OR Kafka) level:error
-import type { Level } from "./logstore.ts";
+//   user.id:42           -health  NOT redis   (Prisma OR Kafka) level:error           status:=200 (that value only)
+//
+// What developers paste is text, not syntax: /api/users, http://host/x, handler(ctx) and localhost:5432 find the lines
+// that contain them. key:value reads the field, and on a line without that field looks for the text "key:value".
+//
+// A query also runs in CloudWatch Logs Insights over days of logs: logplan.ts turns the same tree and the same patterns
+// into an Insights filter, so both show the same lines. Whatever is added here must be added there.
+import { comparable, parseDuration } from "./duration.ts";
+import { extract, extractNamed, isMessageKey, isPathKey, maybeTimed, pathPattern } from "./logfields.ts";
+import { levelFromValue, type Level } from "./loglevel.ts";
+import { ANSI, escapeRegex, forBrowser, wildcard } from "./logregex.ts";
+
+export { FACET_FIELDS, facetTerm, facetValue, type FacetField } from "./logfields.ts";
 
 export interface LineCtx {
   msg: string;
   level: Level;
   stream: string;
+  service?: string; // which service wrote it; without one, service: falls back to the stream name
 }
 
-type Node =
+export type Node =
   | { t: "and" | "or"; a: Node; b: Node }
   | { t: "not"; a: Node }
   | { t: "text"; v: string; phrase: boolean }
   | { t: "re"; re: RegExp }
-  | { t: "field"; key: string; op: "=" | ">" | ">=" | "<" | "<="; v: string; hi?: string };
+  // `hi` ends a range; `exact` (typed as :=) takes v as it is; `literal` is the text a line without the field may contain.
+  | { t: "field"; key: string; op: "=" | ">" | ">=" | "<" | "<="; v: string; hi?: string; exact?: boolean; literal?: string };
 
 export interface Compiled {
   test(l: LineCtx): boolean;
-  highlight: RegExp | null; // positive text/regex terms, for marking matches
+  // Where the positive terms match in a displayed text, [start, end) in order and never overlapping. Every term keeps its
+  // own flags, and slicing by these positions leaves the text exactly as it was.
+  matchRanges(text: string): [number, number][];
   fields: string[];
+  node?: Node; // the parsed query, for logplan.ts
 }
 
-export type ParseResult = { ok: true; q: Compiled | null } | { ok: false; error: string; at: number };
+// `hint` is advice about a query that works but may not mean what was typed.
+export type ParseResult = { ok: true; q: Compiled | null; hint?: string } | { ok: false; error: string; at: number };
 
 // ---------- tokenizer ----------
 type Tok = { k: "word" | "phrase" | "re" | "lp" | "rp" | "and" | "or" | "not" | "neg"; v: string; flags?: string; at: number };
 
-function tokenize(src: string): Tok[] {
+// A regex literal at `from`: the first unescaped slash must end the token, with nothing but valid flags after it.
+// Anything else that starts with a slash is a path: /health, /api/users, /api/gigs.
+function regexAt(src: string, from: number): { body: string; flags: string; end: number } | null {
+  const m = /^\/((?:\\[^]|[^/\\])+)\/([a-z]*)(?=[\s)]|$)/.exec(src.slice(from));
+  if (!m || !/^[dgimsuy]*$/.test(m[2]) || new Set(m[2]).size !== m[2].length) return null;
+  return { body: m[1], flags: m[2], end: from + m[0].length };
+}
+
+// `stop`: a character that ends the filter where it stands outside quotes and regular expressions.
+function tokenize(src: string, stop?: string): { toks: Tok[]; end: number } {
   const out: Tok[] = [];
   let i = 0;
+  let groups = 0; // open ( … ); a ) without one is text, as in a pasted handler(ctx, req)
   const readQuoted = (): string => {
     let s = "";
     i++; // opening "
@@ -53,38 +80,38 @@ function tokenize(src: string): Tok[] {
       i++;
       continue;
     }
+    if (c === stop) break;
     const at = i;
+    const re = c === "/" ? regexAt(src, i) : null;
     if (c === "(") {
       out.push({ k: "lp", v: c, at });
+      groups++;
       i++;
-    } else if (c === ")") {
+    } else if (c === ")" && groups) {
       out.push({ k: "rp", v: c, at });
+      groups--;
       i++;
     } else if (c === '"') {
       out.push({ k: "phrase", v: readQuoted(), at });
-    } else if (c === "/" && (out.length === 0 || /[\s(]/.test(src[i - 1] ?? " ") || src[i - 1] === "-")) {
-      let j = i + 1;
-      let body = "";
-      while (j < src.length && src[j] !== "/") {
-        if (src[j] === "\\" && j + 1 < src.length) {
-          body += src[j] + src[j + 1];
-          j += 2;
-        } else body += src[j++];
-      }
-      if (src[j] !== "/") throw Object.assign(new Error("unclosed /regex/"), { at });
-      j++;
-      let flags = "";
-      while (j < src.length && /[gimsuy]/.test(src[j])) flags += src[j++];
-      out.push({ k: "re", v: body, flags, at });
-      i = j;
+    } else if (re) {
+      out.push({ k: "re", v: re.body, flags: re.flags, at });
+      i = re.end;
     } else if (c === "-" && i + 1 < src.length && !/\s/.test(src[i + 1])) {
       out.push({ k: "neg", v: "-", at });
       i++;
     } else {
-      // A word runs to whitespace or a closing paren; a quoted value may follow "key:".
+      // A word runs to whitespace or the ) that closes a group; its own parentheses belong to it, and a quoted value
+      // may follow "key:".
       let w = "";
-      while (i < src.length && !/[\s()]/.test(src[i])) {
-        if (src[i] === '"' && /:[<>=]*$/.test(w)) {
+      let open = 0;
+      while (i < src.length && !/\s/.test(src[i]) && src[i] !== stop) {
+        if (src[i] === "(") {
+          if (/^(?:AND|OR|NOT)$/.test(w)) break;
+          open++;
+        } else if (src[i] === ")") {
+          if (open) open--;
+          else if (groups) break;
+        } else if (src[i] === '"' && /:[<>=]*$/.test(w)) {
           w += JSON.stringify(readQuoted()); // keep quoting so the field parser knows it was a phrase
           continue;
         }
@@ -96,11 +123,55 @@ function tokenize(src: string): Tok[] {
       else out.push({ k: "word", v: w, at });
     }
   }
-  return out;
+  return { toks: out, end: i };
+}
+
+// Where the first | that is neither quoted nor part of a regular expression stands: the end of a filter that has a command
+// of Logs Insights behind it. -1 when there is none.
+export function barIn(src: string): number {
+  try {
+    const { end } = tokenize(src, "|");
+    return end < src.length ? end : -1;
+  } catch {
+    return -1; // an unclosed quote runs to the end
+  }
+}
+
+// The conditions of a filter that must all hold, each as it was typed: "a (b OR c) NOT d" has three. Alternatives are one
+// condition, and come in parentheses so that another one can stand beside them.
+export function andTerms(src: string): string[] {
+  const parts: { at: number; end?: number }[] = [];
+  let depth = 0, inside = false;
+  for (const t of tokenize(src).toks) {
+    if (!depth && t.k === "or") return [`(${src.trim()})`];
+    if (!inside && parts.length) parts[parts.length - 1].end ??= t.at;
+    if (!depth && t.k === "and") continue;
+    if (!inside) parts.push({ at: t.at });
+    if (t.k === "lp") depth++;
+    if (t.k === "rp") depth--;
+    inside = depth > 0 || t.k === "neg" || t.k === "not";
+  }
+  return parts.map((p) => src.slice(p.at, p.end).trim());
+}
+
+// "error or warn" looks for the word "or", which is right for a pasted sentence and surprising for a filter: say so.
+function hintFor(toks: Tok[]): string | undefined {
+  const w = toks.find((t, i) => i > 0 && i < toks.length - 1 && t.k === "word" && /^(?:and|or)$/i.test(t.v));
+  return w && `"${w.v}" is searched as a word. Write ${w.v.toUpperCase()} in capitals to combine terms.`;
 }
 
 // ---------- parser ----------
 const FIELD_RE = /^@?([A-Za-z_][\w.-]*):(>=|<=|>|<|=)?(.*)$/;
+
+// Whole characters, as CloudWatch counts them: without the u flag `.` is half an emoji. That flag also refuses harmless
+// escapes such as \\- so a pattern that only works without it still runs.
+function unicodeRegex(body: string, flags: string): RegExp {
+  try {
+    return new RegExp(body, flags.includes("u") ? flags : `${flags}u`);
+  } catch {
+    return new RegExp(body, flags);
+  }
+}
 
 function parseTokens(toks: Tok[]): Node | null {
   let p = 0;
@@ -121,19 +192,25 @@ function parseTokens(toks: Tok[]): Node | null {
     if (t.k === "phrase") return { t: "text", v: t.v, phrase: true };
     if (t.k === "re") {
       try {
-        return { t: "re", re: new RegExp(t.v, t.flags) };
+        return { t: "re", re: unicodeRegex(t.v, t.flags ?? "") };
       } catch (e) {
         return fail(`bad regex: ${(e as Error).message}`, t.at);
       }
     }
     if (t.k === "word") {
       const m = FIELD_RE.exec(t.v);
-      if (m && m[3] !== "") {
-        let raw = m[3];
-        if (raw.startsWith('"')) raw = JSON.parse(raw);
-        const range = /^(-?\d+(?:\.\d+)?)\.\.(-?\d+(?:\.\d+)?)$/.exec(raw);
-        if (range) return { t: "field", key: m[1].toLowerCase(), op: ">=", v: range[1], hi: range[2] };
-        return { t: "field", key: m[1].toLowerCase(), op: (m[2] as "=" | undefined) ?? "=", v: raw };
+      // http://host/x is an address, not a field called http.
+      if (m && m[3] !== "" && (m[2] || !m[3].startsWith("//"))) {
+        // status:(500 OR 502): a word keeps its own parentheses, so this would silently look for the value "(500".
+        if (m[3].startsWith("(")) fail(`${m[1]}: takes one value. Write (${m[1]}:a OR ${m[1]}:b), or put pasted text in quotes`, t.at);
+        const v: string = m[3].startsWith('"') ? JSON.parse(m[3]) : m[3];
+        const key = m[1].toLowerCase();
+        const range = m[2] ? null : /^(.+?)\.\.(.+)$/.exec(v);
+        const ends = key === "level" ? /^[a-z0-9]+$/i.test(range?.[1] ?? "") : range && parseDuration(range[1]) && parseDuration(range[2]);
+        if (range && ends) return { t: "field", key, op: ">=", v: range[1], hi: range[2] };
+        if (m[2] === "=") return { t: "field", key, op: "=", v, exact: true };
+        if (m[2]) return { t: "field", key, op: m[2] as ">", v };
+        return { t: "field", key, op: "=", v, literal: `${m[1]}:${v}` };
       }
       return { t: "text", v: t.v, phrase: false };
     }
@@ -170,80 +247,99 @@ function parseTokens(toks: Tok[]): Node | null {
   return n;
 }
 
-// ---------- field extraction ----------
-const LEVELS: Record<string, number> = { trace: 1, debug: 2, info: 3, warn: 4, warning: 4, error: 5, err: 5, fatal: 6, panic: 6 };
-const ALIASES: Record<string, string[]> = {
-  status: ["statusCode", "status", "httpStatus", "code"],
-  httpstatus: ["statusCode", "status", "httpStatus"],
-  path: ["url", "uri", "path"],
-  url: ["url", "uri", "path"],
-  method: ["method"],
-  duration: ["responseTime", "took", "duration", "durationMs", "totalDuration", "elapsed"],
-  responsetime: ["responseTime", "took", "duration"],
-  msg: ["msg", "message"],
-  message: ["msg", "message"],
-  host: ["host", "hostname"],
-  requestid: ["reqId", "requestId", "request_id"],
-};
-const extractors = new Map<string, RegExp[]>();
-function extractorsFor(key: string): RegExp[] {
-  let r = extractors.get(key);
-  if (!r) {
-    const last = key.split(".").pop()!;
-    const names = [...new Set([...(ALIASES[last] ?? []), last])];
-    const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    r = names.flatMap((n) => [
-      new RegExp(`"${esc(n)}"\\s*:\\s*(?:"((?:[^"\\\\]|\\\\.)*)"|(-?\\d+(?:\\.\\d+)?)|(true|false|null))`, "i"),
-      new RegExp(`(?:^|\\s)${esc(n)}=(?:"((?:[^"\\\\]|\\\\.)*)"|(\\S+))`, "i"),
-    ]);
-    extractors.set(key, r);
-  }
-  return r;
+// ---------- terms ----------
+// "error", "warning", "50" → the level a level: term asks for (1–6 also work as plain numbers).
+export function wantedLevel(v: string): number {
+  const n = /^[1-6]$/.test(v) ? Number(v) : levelFromValue(v);
+  if (!n) throw Object.assign(new Error(`unknown level "${v}"`), { at: -1 });
+  return n;
 }
-function extract(msg: string, key: string): string | undefined {
-  for (const re of extractorsFor(key)) {
-    const m = re.exec(msg);
-    if (m) return m[1] ?? m[2] ?? m[3];
-  }
-  return undefined;
+
+// The value a comparison asks for: a number, or a duration with its unit. Anything else would silently match nothing.
+export function wantedNumber(key: string, v: string): { n: number; unit: boolean } {
+  const d = parseDuration(v);
+  if (!d) throw Object.assign(new Error(`${key}: needs a number or a duration such as 250ms, 2s or 1m30s to compare with, not "${v}"`), { at: -1 });
+  return d;
 }
-function toNumber(v: string): number {
-  const m = /^(-?\d+(?:\.\d+)?)(ms|s|m)?$/i.exec(v.trim());
-  if (!m) return NaN;
-  const n = Number(m[1]);
-  const u = m[2]?.toLowerCase();
-  return u === "s" ? n * 1000 : u === "m" ? n * 60_000 : n;
+
+// A text term with spaces or key=value in it, for lines with terminal colours: a logger changes colour between words, which
+// can't be seen on screen and must not hide the match. undefined when the term has no place for a colour.
+export function colouredPattern(v: string): string | undefined {
+  const parts = v.split(/([\s=:[\]()]+)/).filter(Boolean);
+  return parts.length > 1 ? parts.map(escapeRegex).join(`(?:${ANSI})*`) : undefined;
 }
-const wildcard = (v: string) => new RegExp(`^${v.split("*").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`, "i");
-const compare = (a: number, op: string, b: number) => (op === ">" ? a > b : op === ">=" ? a >= b : op === "<" ? a < b : op === "<=" ? a <= b : a === b);
+
+// What `key:value` compares the field's value with, as one pattern both engines run: a path with or without its query
+// string, any part of a message, else the whole value. Case-insensitive.
+export function valuePattern(n: Extract<Node, { t: "field" }>): string {
+  const star = !n.exact;
+  if (isPathKey(n.key)) return pathPattern(n.v, star);
+  return star ? wildcard(n.v, isMessageKey(n.key)) : `^${escapeRegex(n.v)}$`;
+}
+
+export function compare(a: number, op: string, b: number): boolean {
+  return op === ">" ? a > b : op === ">=" ? a >= b : op === "<" ? a < b : op === "<=" ? a <= b : a === b;
+}
 
 function fieldTest(n: Extract<Node, { t: "field" }>): (l: LineCtx) => boolean {
   const { key, op, v, hi } = n;
   if (key === "level") {
-    const want = LEVELS[v.toLowerCase()] ?? Number(v);
-    if (!Number.isFinite(want)) throw Object.assign(new Error(`unknown level "${v}"`), { at: -1 });
-    return (l) => l.level !== 0 && compare(l.level, op, want);
+    const want = wantedLevel(v), most = hi === undefined ? 0 : wantedLevel(hi);
+    return (l) => l.level !== 0 && compare(l.level, op, want) && (!most || l.level <= most);
   }
   if (key === "service" || key === "stream" || key === "task") {
-    const re = v.includes("*") ? wildcard(v) : null;
+    const re = v.includes("*") ? new RegExp(forBrowser(wildcard(v)), "i") : null;
     const lv = v.toLowerCase();
-    return (l) => (re ? re.test(l.stream) : l.stream.toLowerCase().includes(lv));
+    // A service is named exactly; a stream or task by any part of its name.
+    return (l) => {
+      if (key === "service" && l.service !== undefined) return re ? re.test(l.service) : l.service.toLowerCase() === lv;
+      return re ? re.test(l.stream) : l.stream.toLowerCase().includes(lv);
+    };
   }
-  const numeric = op !== "=" || hi !== undefined;
-  const target = Number(v);
-  const re = v.includes("*") ? wildcard(v) : null;
+  if (op !== "=" || hi !== undefined) {
+    const from = wantedNumber(key, v), to = hi === undefined ? undefined : wantedNumber(key, hi);
+    const holds = (name: string, got: string, msg: string) => {
+      const x = comparable(name, got, msg, from.unit);
+      if (x === undefined || !compare(x, op, from.n)) return false;
+      const y = !to || to.unit === from.unit ? x : comparable(name, got, msg, to.unit);
+      return !to || y! <= to.n;
+    };
+    if (!maybeTimed(key)) {
+      return (l) => {
+        const got = extract(l.msg, key);
+        return got !== undefined && holds(key, got, l.msg);
+      };
+    }
+    return (l) => {
+      const got = extractNamed(l.msg, key);
+      return got !== undefined && holds(got.name, got.value, l.msg);
+    };
+  }
+  // A value is compared as text: order ids beyond 2^53 are equal as numbers when they aren't the same.
+  const re = new RegExp(forBrowser(valuePattern(n)), "iu");
+  const literal = n.literal === undefined ? null : textTest(n.literal, false);
   return (l) => {
     const got = extract(l.msg, key);
-    if (got === undefined) return false;
-    if (numeric) {
-      const x = toNumber(got);
-      if (!Number.isFinite(x)) return false;
-      return hi !== undefined ? x >= target && x <= Number(hi) : compare(x, op, target);
-    }
-    if (re) return re.test(got);
-    if (Number.isFinite(target) && v.trim() !== "" && Number.isFinite(toNumber(got))) return toNumber(got) === target;
-    return got.toLowerCase() === v.toLowerCase();
+    return got === undefined ? !!literal && literal(l) : re.test(got);
   };
+}
+
+function textTest(v: string, phrase: boolean): (l: LineCtx) => boolean {
+  if (!phrase && v.includes("*")) {
+    const pieces = v.toLowerCase().split("*").filter(Boolean);
+    return (l) => l.msg.toLowerCase().split("\n").some((line) => {
+      let at = 0;
+      return pieces.every((p) => {
+        const i = line.indexOf(p, at);
+        at = i + p.length;
+        return i >= 0;
+      });
+    });
+  }
+  const lv = v.toLowerCase();
+  const coloured = colouredPattern(v);
+  const re = coloured === undefined ? null : new RegExp(coloured, "iu");
+  return (l) => l.msg.toLowerCase().includes(lv) || (re !== null && l.msg.includes("\x1b") && re.test(l.msg));
 }
 
 function build(n: Node): (l: LineCtx) => boolean {
@@ -265,75 +361,64 @@ function build(n: Node): (l: LineCtx) => boolean {
         n.re.lastIndex = 0;
         return n.re.test(l.msg);
       };
-    case "text": {
-      if (!n.phrase && n.v.includes("*")) {
-        const re = new RegExp(n.v.split("*").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*"), "i");
-        return (l) => re.test(l.msg);
-      }
-      const lv = n.v.toLowerCase();
-      return (l) => l.msg.toLowerCase().includes(lv);
-    }
+    case "text":
+      return textTest(n.v, n.phrase);
     case "field":
       return fieldTest(n);
   }
 }
 
-function collect(n: Node, neg: boolean, hl: string[], fields: string[]) {
+// The positive terms as patterns to mark, and every field the query names.
+function collect(n: Node, neg: boolean, marks: RegExp[], fields: string[]) {
+  const mark = (body: string, flags = "giu") => !neg && body && marks.push(new RegExp(body, flags));
+  const text = (v: string, star: boolean) => mark((star ? v.split("*") : [v]).filter(Boolean).map(escapeRegex).join("|"));
   switch (n.t) {
     case "and":
     case "or":
-      collect(n.a, neg, hl, fields);
-      collect(n.b, neg, hl, fields);
+      collect(n.a, neg, marks, fields);
+      collect(n.b, neg, marks, fields);
       return;
     case "not":
-      collect(n.a, !neg, hl, fields);
+      collect(n.a, !neg, marks, fields);
       return;
     case "field":
       fields.push(n.key);
+      if (n.op === "=" && isMessageKey(n.key)) text(n.v, !n.exact);
+      else if (n.literal !== undefined) text(n.literal, true);
       return;
     case "re":
-      if (!neg) hl.push(n.re.source);
+      mark(n.re.source, `${n.re.flags.replace(/[gy]/g, "")}g`);
       return;
     case "text":
-      if (!neg) hl.push(n.v.split("*").map((s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).filter(Boolean).join("|"));
+      text(n.v, !n.phrase);
   }
+}
+
+// Every match of every pattern, in order, with overlapping and touching ones joined.
+function rangesOf(marks: RegExp[], text: string): [number, number][] {
+  const all: [number, number][] = [];
+  for (const re of marks) for (const m of text.matchAll(re)) if (m[0]) all.push([m.index, m.index + m[0].length]);
+  all.sort((a, b) => a[0] - b[0]);
+  const out: [number, number][] = [];
+  for (const r of all) {
+    const last = out[out.length - 1];
+    if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
+    else out.push(r);
+  }
+  return out;
 }
 
 export function parseQuery(src: string): ParseResult {
   try {
-    const node = parseTokens(tokenize(src));
+    const { toks } = tokenize(src);
+    const node = parseTokens(toks);
     if (!node) return { ok: true, q: null };
-    const hl: string[] = [];
+    const marks: RegExp[] = [];
     const fields: string[] = [];
-    collect(node, false, hl, fields);
-    const parts = hl.filter(Boolean);
-    let highlight: RegExp | null = null;
-    try {
-      highlight = parts.length ? new RegExp(`(${parts.join("|")})`, "i") : null;
-    } catch {
-      highlight = null;
-    }
-    return { ok: true, q: { test: build(node), highlight, fields } };
+    collect(node, false, marks, fields);
+    const hint = hintFor(toks);
+    return { ok: true, q: { test: build(node), matchRanges: (text) => rangesOf(marks, text), fields, node }, ...(hint ? { hint } : {}) };
   } catch (e) {
     return { ok: false, error: (e as Error).message, at: (e as { at?: number }).at ?? -1 };
   }
-}
-
-// Top values of a few common fields, for the facet sidebar. Sampled from the newest lines to stay cheap.
-export const FACET_FIELDS = ["status", "method", "path"] as const;
-const normPath = (p: string) =>
-  p
-    .split("?")[0]
-    .replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/gi, ":uuid")
-    .replace(/\/[0-9a-f]{24,}(?=\/|$)/gi, "/:id")
-    .replace(/\/\d+(?=\/|$)/g, "/:n")
-    .replace(/\/[A-Z]{2,}-\d+(?=\/|$)/g, "/:lot");
-
-// The status facet lists HTTP codes only: apps log their own `status` / `code` fields ("active", "P2002"), which
-// still match a `status:` query but are not response codes.
-export function facetValue(msg: string, field: (typeof FACET_FIELDS)[number]): string | undefined {
-  const v = extract(msg, field);
-  if (v === undefined) return undefined;
-  if (field === "status") return /^[1-5]\d\d$/.test(v) ? v : undefined;
-  return field === "path" ? normPath(v) : field === "method" ? v.toUpperCase() : v;
 }

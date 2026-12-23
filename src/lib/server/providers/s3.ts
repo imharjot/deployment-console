@@ -376,6 +376,7 @@ export const s3: Provider = {
   id: "s3",
   label: "S3",
   scope: "global", // ListBuckets answers for every region; each bucket carries its own
+  ttlMs: 10 * 60_000, // about nine calls a bucket, for settings that rarely change
   kinds: ["s3"],
   covers: ["s3:bucket"],
   // IAM action names (several differ from the SDK command: ListBuckets → s3:ListAllMyBuckets, ListObjectsV2 →

@@ -12,11 +12,12 @@
 // Scope (R14, CC-6): an ARN resolves only inside its own partition, account and region. The console's short keys
 // (rds:, elb:, elasticache:, ec2:, ecs:service/) are tried only for the console's own account, with "@<region>" outside
 // the home region, and a hit by name or alias must live in the ARN's region and account.
-import { inferConnections, stageIdOf, type NodeRef, type SgRule } from "../discover.ts";
+import { listsCallers } from "../caller-lists.ts";
+import { inferConnections, ruleAdmits, stageIdOf, type NodeRef, type SgRule } from "../discover.ts";
 import { arnBase, arnName, arnType, parseArn, type ParsedArn } from "./arn.ts";
 import { infoOf } from "./aws-services.ts";
 import {
-  CATEGORY_ORDER, categoryOf, isSupport, keys, type Category, type Edge, type EdgeKind, type EnrichState, type Facts, type Link, type Mention,
+  CATEGORY_ORDER, categoryOf, confidenceRank, isSupport, keys, type Category, type Confidence, type Edge, type EdgeKind, type EnrichState, type Facts, type Link, type Mention,
   type ProviderResult, type Resource, type ResourceKind, type Routing, type SecurityGroupFacts,
 } from "./types.ts";
 
@@ -162,18 +163,24 @@ export function isPrivateIp(ip: string): boolean {
 // A target worth drawing as an external system: a public DNS name or a public IPv4 address.
 export const looksLikeHost = (h: string) => (IPV4.test(h) ? !isPrivateIp(h) : HOSTNAME.test(h));
 
+// The port a URL without one means, by its scheme ("postgresql+asyncpg" reads as postgresql).
+const SCHEME_PORT = new Map(Object.entries({
+  http: 80, ws: 80, https: 443, wss: 443, postgres: 5432, postgresql: 5432, mysql: 3306, mariadb: 3306, mongodb: 27017,
+  redis: 6379, rediss: 6379, valkey: 6379, valkeys: 6379, amqp: 5672, amqps: 5671, ssh: 22, sftp: 22,
+}));
+
 // Every host[:port] named in a configuration value: URLs (with or without credentials), host:port pairs, bare
-// hostnames and IPv4 addresses. Normalized and de-duplicated.
-export function hostsIn(text: string): { host: string; port?: number }[] {
-  const out = new Map<string, { host: string; port?: number }>();
-  const push = (h: string | undefined, port?: string) => {
+// hostnames and IPv4 addresses. Normalized and de-duplicated. `schemePort`: what a URL without a port means by it.
+export function hostsIn(text: string): { host: string; port?: number; schemePort?: number }[] {
+  const out = new Map<string, { host: string; port?: number; schemePort?: number }>();
+  const push = (h: string | undefined, port?: string, scheme?: string) => {
     const host = h ? normalizeHost(h) : undefined;
     if (!host || !/[.:]/.test(host)) return;
     const had = out.get(host);
-    if (!had || (had.port === undefined && port)) out.set(host, { host, port: port ? Number(port) : undefined });
+    if (!had || (had.port === undefined && port)) out.set(host, { host, port: port ? Number(port) : undefined, schemePort: SCHEME_PORT.get(scheme?.toLowerCase().split("+")[0] ?? "") });
   };
   if (!text || text.length > 8192) return [];
-  for (const m of text.matchAll(/[a-z][a-z0-9+.-]*:\/\/(?:[^@\s/]*@)?(\[[0-9a-f:.]+\]|[a-z0-9_.-]+)(?::(\d{2,5}))?/gi)) push(m[1], m[2]);
+  for (const m of text.matchAll(/([a-z][a-z0-9+.-]*):\/\/(?:[^@\s/]*@)?(\[[0-9a-f:.]+\]|[a-z0-9_.-]+)(?::(\d{2,5}))?/gi)) push(m[2], m[3], m[1]);
   for (const m of text.matchAll(/(?:^|[\s,;=@(])([a-z0-9][a-z0-9_.-]*):(\d{2,5})(?=$|[\s,;/)])/gi)) push(m[1], m[2]);
   for (const m of text.matchAll(/(?:^|[^a-z0-9_.-])((?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})(?=$|[^a-z0-9_-])/gi)) push(m[1]);
   for (const m of text.matchAll(/(?:^|[^\d.])((?:\d{1,3}\.){3}\d{1,3})(?=$|[^\d.])/g)) if (IPV4.test(m[1])) push(m[1]);
@@ -504,18 +511,20 @@ export function routingLabel(r?: Routing): string | undefined {
 interface MentionHit {
   key: string;
   port?: number;
+  dials?: number; // the port a connection made with this value goes to: `port`, else what the URL's scheme means
   routing?: Routing; // reached through a DNS name with several records (R15)
 }
 
 // Every resource one configuration value names: ARNs, URLs (queue URLs, S3), hostnames and IPs, and — as whole
 // tokens — distinctive names (bucket, table, queue, function names). Ambiguous names are resolved with the
 // variable's name ("…_TABLE" → a DynamoDB table) or dropped. `foreign` turns an ARN of another account or region into
-// the key of its reference node (or undefined).
+// the key of its reference node (or undefined). In a list of callers (an IP ignore list, CORS origins) URLs, hostnames
+// and addresses say who may connect, not what this resource connects to: they are skipped.
 function mentionHits(ix: Index, ref: string, via: string, foreign: (arn: string) => string | undefined): MentionHit[] {
   const out = new Map<string, MentionHit>();
-  const add = (k: string, port?: number, routing?: Routing) => {
+  const add = (k: string, port?: number, dials = port, routing?: Routing) => {
     const had = out.get(k);
-    if (!had || (had.port === undefined && port)) out.set(k, { key: k, port, routing: routing ?? had?.routing });
+    if (!had || (had.port === undefined && port) || (had.dials === undefined && dials)) out.set(k, { key: k, port, dials, routing: routing ?? had?.routing });
   };
   if (!ref || typeof ref !== "string" || ref.length > 8192) return [];
   if (ix.byKey.has(ref.trim())) add(ref.trim());
@@ -527,7 +536,9 @@ function mentionHits(ix: Index, ref: string, via: string, foreign: (arn: string)
       if (f) add(f);
     }
   }
-  for (const m of ref.matchAll(URL_RE)) {
+  const callers = listsCallers(varName(via));
+  const hosts = hostsIn(ref);
+  for (const m of callers ? [] : ref.matchAll(URL_RE)) {
     const u = one(ix.byUrl.get(normUrl(m[0])));
     if (u) add(u);
     const q = one(ix.byArn.get(sqsArnOf(m[0].replace(/[).\]]+$/, "")) ?? ""));
@@ -535,15 +546,15 @@ function mentionHits(ix: Index, ref: string, via: string, foreign: (arn: string)
     const b = bucketOf(m[0]);
     if (b && ix.byBucket.get(b)?.length === 1) add(ix.byBucket.get(b)![0]);
   }
-  for (const { host, port } of hostsIn(ref)) {
+  for (const { host, port, schemePort } of callers ? [] : hosts) {
     const hk = hostKeys(ix, host);
-    if (hk.multi || hk.keys.length === 1) for (const k of hk.keys) add(k, port, hk.dns?.find((x) => x.key === k)?.routing);
+    if (hk.multi || hk.keys.length === 1) for (const k of hk.keys) add(k, port, port ?? schemePort, hk.dns?.find((x) => x.key === k)?.routing);
     else if (hk.keys.length > 1) ambiguous(ix, host, hk.keys);
   }
   const hint = HINTS.find(([re]) => re.test(varName(via)))?.[1];
   for (const tok of ref.split(/[^A-Za-z0-9._-]+/)) {
     const t = tok.replace(/^[._-]+|[._-]+$/g, "").toLowerCase();
-    if (!t || !tokenEligible(t)) continue;
+    if (!t || !tokenEligible(t) || (callers && hosts.some((h) => h.host === t))) continue;
     let ks = ix.byToken.get(t);
     if (!ks?.length) continue;
     if (ks.length > 1 && hint) ks = ks.filter((k) => hint.includes(ix.byKey.get(k)!.kind));
@@ -554,7 +565,10 @@ function mentionHits(ix: Index, ref: string, via: string, foreign: (arn: string)
 
 // ---------- edges ----------
 
-const RANK: Record<Edge["confidence"], number> = { config: 3, allowed: 2, mentioned: 1 };
+// Two kinds of evidence for one line: the stronger wins, except that a setting naming the target and a rule letting
+// the traffic in confirm each other (neither proves use alone).
+const merged = (a: Confidence, b: Confidence): Confidence =>
+  (a === "mentioned" && b === "allowed") || (a === "allowed" && b === "mentioned") ? "confirmed" : confidenceRank(b) < confidenceRank(a) ? b : a;
 const MAX_EVIDENCE = 8;
 // Most security-group-only edges drawn into one target (F14, as in src/lib/discover.ts); the rest are noted.
 const MAX_ALLOWED_PER_TARGET = 50;
@@ -580,7 +594,7 @@ class Edges {
     }
     had.evidence = [...new Set([...had.evidence, ...e.evidence.filter(Boolean)])].slice(0, MAX_EVIDENCE);
     if (e.label && e.label !== had.label) this.label(had, e);
-    if (RANK[e.confidence] > RANK[had.confidence]) had.confidence = e.confidence;
+    had.confidence = merged(had.confidence, e.confidence);
     if (!had.routing && e.routing) had.routing = e.routing;
     return had;
   }
@@ -601,7 +615,7 @@ class Edges {
   }
   between(from: string, to: string): Edge | undefined {
     let best: Edge | undefined;
-    for (const e of this.pairs.get(`${from}\0${to}`) ?? []) if (!best || RANK[e.confidence] > RANK[best.confidence]) best = e;
+    for (const e of this.pairs.get(`${from}\0${to}`) ?? []) if (!best || confidenceRank(e.confidence) < confidenceRank(best.confidence)) best = e;
     return best;
   }
   list() {
@@ -779,6 +793,16 @@ const regional = (r: Resource) => !!r.region && r.region !== "global";
 // Security groups only connect resources of one VPC, in one region.
 const sameNetwork = (a: Resource, b: Resource) => !(a.vpcId && b.vpcId && a.vpcId !== b.vpcId) && !(regional(a) && regional(b) && a.region !== b.region);
 
+// The security-group rule that lets `from` reach one of these ports of `to`, as evidence; undefined when none does.
+function ruleOpening(rules: Record<string, SgRule[]>, from: Resource, to: Resource, ports: number[]): string | undefined {
+  for (const sg of to.securityGroups ?? [])
+    for (const r of Object.hasOwn(rules, sg) ? rules[sg] : []) {
+      const group = ruleAdmits(r, ports) ? r.groups.find((g) => from.securityGroups?.includes(g)) : undefined;
+      if (group) return `security group ${sg} allows ${group}`;
+    }
+  return undefined;
+}
+
 export function infer(input: InferInput): Inferred {
   const notes: string[] = [];
   const all = input.results.flatMap((r) => r.resources ?? []);
@@ -861,6 +885,8 @@ export function infer(input: InferInput): Inferred {
   }
   for (const l of [...pending, ...rest]) place(l, true);
 
+  // "from\0to" → the ports the settings of `from` name for `to`; an undefined one = a setting that names no port.
+  const dialled = new Map<string, Set<number | undefined>>();
   input.results.forEach((res, i) => {
     const provider = input.providerOf?.(i) ?? "inventory";
     for (const m of (res.mentions ?? []) as Mention[]) {
@@ -873,6 +899,8 @@ export function infer(input: InferInput): Inferred {
           const engine = kind === "sql" || kind === "cache" ? engineOf(target) ?? (target.kind === "aws-resource" ? target.resourceType?.split(":")[0] : target.kind) : undefined;
           const label = engine ? `${engine}${hit.port ? `:${hit.port}` : ""}` : routingLabel(hit.routing);
           edges.add({ from: m.from, to: hit.key, kind, label, evidence: [m.via], confidence: "mentioned", routing: hit.routing });
+          const pair = `${m.from}\0${hit.key}`;
+          (dialled.get(pair) ?? dialled.set(pair, new Set()).get(pair)!).add(hit.dials);
         }
       }
     }
@@ -881,7 +909,8 @@ export function infer(input: InferInput): Inferred {
   // Security groups: the target allows traffic from one of the source's groups (same VPC). The shared rules of
   // src/lib/discover.ts, so the ECS views and the map agree: no service ↔ service mesh from a self-referencing group
   // (its members get facts.peerGroups instead), service → database / cache kept, at most 50 guesses into one target.
-  // When the two are already connected (a route, a connection string), the rule only adds its evidence to that edge.
+  // When the two are already connected (a route, a connection string), the rule only adds its evidence to that edge —
+  // and to one only a setting names, only when it opens a port the setting names.
   const rules = sgRulesOf(input);
   if (Object.keys(rules).length) {
     const nodes: NodeRef[] = [];
@@ -901,11 +930,16 @@ export function infer(input: InferInput): Inferred {
         r.facts = { ...(r.facts ?? {}), peerGroups: [...new Set([...had, fact])] };
       }
     }
+    const support = (e: Edge, evidence: string) => {
+      const ports = e.confidence === "mentioned" ? dialled.get(`${e.from}\0${e.to}`) : undefined;
+      const opening = ports && !ports.has(undefined) ? ruleOpening(rules, ix.byKey.get(e.from)!, ix.byKey.get(e.to)!, [...ports] as number[]) : evidence;
+      if (opening) edges.add({ from: e.from, to: e.to, kind: e.kind, evidence: [opening], confidence: "allowed" });
+    };
     // Two members of one self-referencing group connected some other way: the group's rule is evidence too.
     for (const e of edges.list()) {
       const shared = peerOf.get(e.from)?.find((g) => peerOf.get(e.to)?.includes(g));
       const a = ix.byKey.get(e.from), b = ix.byKey.get(e.to);
-      if (shared && a && b && sameNetwork(a, b)) edges.add({ from: e.from, to: e.to, kind: e.kind, evidence: [`security group ${shared} allows ${shared}`], confidence: "allowed" });
+      if (shared && a && b && sameNetwork(a, b)) support(e, `security group ${shared} allows ${shared}`);
     }
     const fresh = new Map<string, typeof c.edges>();
     for (const e of c.edges) {
@@ -914,7 +948,7 @@ export function infer(input: InferInput): Inferred {
       if (b.kind === "lambda") continue; // a function in a VPC takes no inbound connections: its SG rules mean nothing as a target
       if (TARGET_ONLY.has(a.kind)) continue;
       const known = edges.between(e.from, e.to);
-      if (known) edges.add({ from: known.from, to: known.to, kind: known.kind, evidence: [e.source], confidence: "allowed" });
+      if (known) support(known, e.source);
       else fresh.set(e.to, [...(fresh.get(e.to) ?? []), e]);
     }
     for (const [to, list] of fresh) {

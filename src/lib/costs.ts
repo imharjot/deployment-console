@@ -30,12 +30,13 @@ export function fargateHourly(cpuUnits: number, memMiB: number, arm = false, r: 
 
 // The table holds the price of the "large" size per family; other sizes scale linearly (xlarge = 2 × large,
 // micro = large / 8, …).
-const SIZE: Record<string, number> = { nano: 1 / 16, micro: 1 / 8, small: 1 / 4, medium: 1 / 2, large: 1, xlarge: 2, "2xlarge": 4, "4xlarge": 8, "8xlarge": 16, "12xlarge": 24, "16xlarge": 32, "24xlarge": 48 };
+const SIZE: Record<string, number> = { nano: 1 / 16, micro: 1 / 8, small: 1 / 4, medium: 1 / 2, large: 1, xlarge: 2 };
 
 function sized(table: Record<string, number>, type: string): number | undefined {
   const i = type.lastIndexOf(".");
   const base = table[type.slice(0, i)];
-  const mult = SIZE[type.slice(i + 1)];
+  const size = type.slice(i + 1), n = /^(\d+)xlarge$/.exec(size);
+  const mult = n ? 2 * Number(n[1]) : SIZE[size];
   return base !== undefined && mult !== undefined ? base * mult : undefined;
 }
 
@@ -45,9 +46,11 @@ export const ec2Hourly = (instanceType: string, r: Rates = DEFAULT_RATES) => {
   return p === undefined ? undefined : p * r.multiplier;
 };
 
-// PostgreSQL single-AZ list price; Multi-AZ doubles it. Storage and I/O are not included.
-export const rdsHourly = (instanceClass: string, multiAz = false, r: Rates = DEFAULT_RATES) => {
-  const p = sized(prices(r).rds, instanceClass);
+// Single-AZ list price of the database's own engine (`Engine` as RDS reports it); Multi-AZ doubles it. An engine the
+// table doesn't have (Oracle, SQL Server, Db2) has no price: its licence can cost more than the instance. Storage and I/O
+// are not included.
+export const rdsHourly = (instanceClass: string, engine: string, multiAz = false, r: Rates = DEFAULT_RATES) => {
+  const p = sized(prices(r).rds[engine] ?? {}, instanceClass);
   return p === undefined ? undefined : p * (multiAz ? 2 : 1) * r.multiplier;
 };
 
@@ -139,10 +142,12 @@ export function estimateRunRate(input: { services: EstService[]; hosts: EstHost[
     items.push({ kind: "host", id: h.id, name: h.name, detail: `${h.type} · EC2`, monthly: !running ? 0 : p === undefined ? null : monthly(p), note: running ? undefined : `${h.state} — EBS volumes still billed` });
   }
   for (const d of input.databases) {
-    const p = rdsHourly(d.instanceClass, d.multiAz, r);
+    const p = rdsHourly(d.instanceClass, d.engine, d.multiAz, r);
     const stopped = STOPPED_DB.has(d.status);
     const detail = `${d.instanceClass}${d.multiAz ? " · Multi-AZ" : ""} · ${d.engine}`;
-    items.push({ kind: "database", id: d.id, name: d.id, detail, monthly: stopped ? 0 : p === undefined ? null : monthly(p), note: stopped ? "stopped — storage still billed, AWS restarts it after 7 days" : undefined });
+    const known = prices(r).rds[d.engine] !== undefined;
+    const note = stopped ? "stopped — storage still billed, AWS restarts it after 7 days" : known ? undefined : `${d.engine} isn't in the price table`;
+    items.push({ kind: "database", id: d.id, name: d.id, detail, monthly: stopped ? 0 : p === undefined ? null : monthly(p), note });
   }
   for (const c of input.caches) {
     const p = c.nodeType ? cacheHourly(c.nodeType, c.engine, r) : undefined;

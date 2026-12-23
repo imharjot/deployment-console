@@ -1,9 +1,9 @@
 // Outbound notifications. `emit()` is fire-and-forget: it never throws and never blocks the caller.
 // Each enabled notify integration whose subscription matches gets the event (5 s timeout, one retry); every attempt is
-// recorded in `deliveries`. The same event key is suppressed per integration for 60 s (flapping protection).
+// recorded in `deliveries`. The same news goes to an integration at most once a minute (flapping protection, createGate).
 // State lives on globalThis: Next bundles instrumentation and routes separately, and both must share one cache.
 import "server-only";
-import { ciFailedEvent, createDeduper, describe, eventKey, newFailures, route, type ConsoleEvent, type Subscription } from "../plugins/events.ts";
+import { ciFailedEvent, createGate, describe, newFailures, route, type ConsoleEvent, type ServiceEventType, type Subscription } from "../plugins/events.ts";
 import { PLUGINS } from "../plugins/registry.ts";
 import type { Config, Plugin } from "../plugins/types.ts";
 import type { CiRun } from "../types.ts";
@@ -37,9 +37,9 @@ const CACHE_MS = 10_000;
 const TIMEOUT_MS = 5_000;
 const KEEP_MS = 14 * 24 * 3600_000;
 
-type EventsState = { targets?: { at: number; list: Promise<Target[]> }; dedupe: ReturnType<typeof createDeduper>; prunedAt: number };
+type EventsState = { targets?: { at: number; list: Promise<Target[]> }; gate: ReturnType<typeof createGate>; prunedAt: number };
 const g = globalThis as { __consoleEvents?: EventsState };
-const st = (g.__consoleEvents ??= { dedupe: createDeduper(60_000), prunedAt: 0 });
+const st = (g.__consoleEvents ??= { gate: createGate(60_000), prunedAt: 0 });
 
 async function loadTargets(): Promise<Target[]> {
   const rows = await readAll();
@@ -89,9 +89,17 @@ async function deliver(t: Target, e: ConsoleEvent): Promise<boolean> {
   return false;
 }
 
-async function dispatch(e: ConsoleEvent) {
-  const key = eventKey(e);
-  const due = route(await targets(), e).filter((t) => st.dedupe(t.id, key));
+// What is known beside the event. current: what is true about its resource later on. reached: the worst that was said of
+// the incident before.
+interface Context { current?: () => ConsoleEvent | undefined; reached?: ServiceEventType }
+// `only`: that integration asks again.
+async function dispatch(e: ConsoleEvent, ctx: Context, only?: string) {
+  const due = route(await targets(), e).filter((t) => {
+    if (only && t.id !== only) return false;
+    const wait = st.gate(t.id, e, Date.now(), !!only, ctx.reached && { type: ctx.reached, heard: t.subscription.types.includes(ctx.reached) });
+    if (wait) setTimeout(() => void tell(ctx.current ? ctx.current() : e, ctx, t.id), wait).unref?.();
+    return wait === 0;
+  });
   await Promise.all(due.map((t) => deliver(t, e)));
   if (due.length && Date.now() - st.prunedAt > 3600_000) {
     st.prunedAt = Date.now();
@@ -108,13 +116,12 @@ export async function deliverEvent(e: ConsoleEvent, only?: string): Promise<{ de
   return { delivered: results.filter(([, ok]) => ok).map(([id]) => id), failed: results.filter(([, ok]) => !ok).map(([id]) => id) };
 }
 
-export function emit(e: ConsoleEvent): void {
-  try {
-    dispatch(e).catch((err) => console.error(JSON.stringify({ level: 40, msg: "event dispatch failed", type: e.type, err: errText(err) })));
-  } catch {
-    /* never let a notification break the caller */
-  }
-}
+const tell = (e: ConsoleEvent | undefined, ctx: Context, only?: string): void => {
+  if (e) dispatch(e, ctx, only).catch((err) => console.error(JSON.stringify({ level: 40, msg: "event dispatch failed", type: e.type, err: errText(err) })));
+};
+
+// `ctx.current` is asked when the event has to wait for its turn (the same was said less than a minute ago).
+export const emit = (e: ConsoleEvent, ctx: Context = {}): void => tell(e, ctx);
 
 // Admin "Send test": bypasses subscriptions and dedupe, records the attempt, and throws so the UI can show why.
 export async function sendTest(p: Plugin, cfg: Config, actor: string): Promise<string> {

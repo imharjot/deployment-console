@@ -22,6 +22,10 @@ export interface Column<T> {
   label?: string;
   slot?: CardSlot;
   className?: string;
+  /** Numbers to compare down the column. */
+  align?: "right";
+  /** Left out of a table narrower than 64rem; a card still has it. */
+  wide?: boolean;
   /** Return null/undefined/"" for "no value": the table shows a dash, the card leaves the line out. */
   cell(row: T, index: number): ReactNode;
 }
@@ -42,28 +46,32 @@ const SLOT: Record<CardSlot, string> = {
 
 const META_LABEL = "@max-2xl:before:mr-1 @max-2xl:before:content-[attr(data-label)]";
 
+const WIDE = "@min-2xl:@max-5xl:hidden";
 const isEmpty = (v: ReactNode) => v === null || v === undefined || v === "" || v === false;
 
-export function DataTable<T>({ rows, rowKey, columns, label, fresh, still, rowClassName }: {
+export function DataTable<T>({ rows, rowKey, columns, label, fresh, still, dense, rowClassName }: {
   rows: readonly T[];
   rowKey(row: T, index: number): string;
   columns: Column<T>[];
   /** Accessible name of the table. */
   label: string;
-  /** Keys of rows that just arrived (from useFresh): they tint in instead of fading up. */
+  /** Keys of rows that just arrived (from useFresh): only these animate in, with a tint. */
   fresh?: ReadonlySet<string>;
   /** Render rows without motion (large tables). */
   still?: boolean;
+  /** Tighter cells, for a table with many columns that is read at a glance. */
+  dense?: boolean;
   rowClassName?(row: T): string | false | undefined;
 }) {
   return (
     // overflow-x-auto: a row that's still wider than the card (a long URL, a narrow window) scrolls instead of being cut.
-    <div className="@container overflow-x-auto">
+    // relative: text for screen readers only is positioned, and would widen the page from outside this scroller.
+    <div className="@container relative overflow-x-auto">
       <table aria-label={label} className="w-full text-[14px] @max-2xl:block">
         <thead className="eyebrow border-b border-line text-left @max-2xl:hidden">
           <tr>
             {columns.map((c) => (
-              <th key={c.key} scope="col" className="px-4 py-2.5 font-medium">
+              <th key={c.key} scope="col" className={clsx("font-medium", dense ? "whitespace-nowrap px-2 py-2 first:pl-3 last:pr-3" : "px-4 py-2.5", c.align && "text-right", c.wide && WIDE)}>
                 {c.header}
               </th>
             ))}
@@ -74,7 +82,7 @@ export function DataTable<T>({ rows, rowKey, columns, label, fresh, still, rowCl
             {rows.map((r, i) => {
               const key = rowKey(r, i);
               return (
-                <Row as="tr" key={key} index={i} fresh={fresh?.has(key)} still={still} className={clsx("transition-colors duration-150 hover:bg-panel-2/60", CARD, rowClassName?.(r))}>
+                <Row as="tr" key={key} fresh={fresh?.has(key)} still={still} className={clsx("transition-colors duration-150 hover:bg-panel-2/60", CARD, rowClassName?.(r))}>
                   {columns.map((c) => {
                     const slot = c.slot ?? "field";
                     const value = c.cell(r, i);
@@ -84,7 +92,7 @@ export function DataTable<T>({ rows, rowKey, columns, label, fresh, still, rowCl
                       <td
                         key={c.key}
                         data-label={cardLabel}
-                        className={clsx("px-4 py-2.5 align-middle @max-2xl:p-0", SLOT[slot], slot === "meta" && cardLabel && META_LABEL, c.className, empty && "@max-2xl:hidden")}
+                        className={clsx(dense ? "px-2 py-1.5 @min-2xl:first:pl-3 @min-2xl:last:pr-3" : "px-4 py-2.5", "align-middle @max-2xl:p-0", c.align && "@min-2xl:text-right", c.wide && WIDE, SLOT[slot], slot === "meta" && cardLabel && META_LABEL, c.className, empty && "@max-2xl:hidden")}
                       >
                         {empty ? <span className="text-fg-3">—</span> : slot === "field" ? <div className="min-w-0 @max-2xl:flex-1">{value}</div> : value}
                       </td>

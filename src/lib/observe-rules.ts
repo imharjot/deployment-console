@@ -1,22 +1,34 @@
 // Pure rules behind the Metrics page (src/lib/server/observe.ts): which CloudWatch series each chart asks for, how Sum
-// buckets become per-minute values, how load balancer traffic is attributed to services, deploy markers from ECS
-// events and GitHub, release steps and the activity cap. No AWS calls here, so every rule is unit-tested.
-import { albSpecs, elasticacheSpecs, perMinuteScale, periodFor, rdsSpecs, type ChartMetricSpec } from "./metric-specs.ts";
-import type { ObsChart, ReleaseStep } from "./types.ts";
+// buckets become per-minute values, how load balancer traffic is attributed to services, and the steps
+// between releases. No AWS calls here, so every rule is unit-tested.
+import { ec2Specs, ecsSpecs, elasticacheSpecs, perMinuteScale, rdsSpecs, withMaximum, type ChartMetricSpec } from "./metric-specs.ts";
+import type { MetricWindow } from "./metric-window.ts";
+import type { ObsChart, ObsSeries, RawService, ReleaseStep } from "./types.ts";
 
-// ---------- windows and caching (F28, F60) ----------
+// ---------- caching ----------
 
-// The windows the Metrics page offers. Any other value is snapped to the nearest, so a client can't mint a cache key
-// (and a CloudWatch bill) per float.
-export const RANGES = [60, 360, 1440, 10_080] as const;
-export function snapMinutes(m: unknown): number {
-  const v = Number(m);
-  if (!Number.isFinite(v)) return 60;
-  return RANGES.reduce((best, r) => (Math.abs(r - v) < Math.abs(best - v) ? r : best), RANGES[0] as number);
+const MIN = 60_000;
+
+// How long an answer from CloudWatch is kept: half a bucket, from 1 to 5 minutes. A window is part of its cache key and
+// ends at the last finished bucket, so this only bounds how late a number that arrived afterwards shows up.
+export const metricTtlMs = (periodSec: number) => Math.min(5 * MIN, Math.max(MIN, periodSec * 500));
+
+// Request performance from access logs scans every line of the window, billed by the GB: a window that follows the clock is
+// read again no more often than every hundredth of its length (at least a minute).
+export const logTtlMs = (w: MetricWindow) => Math.max(MIN, Math.round((w.end - w.start) / 100));
+
+// Does the window end at the newest finished bucket, so it moves on with the clock? One that ended earlier can't go stale.
+export const isLive = (w: MetricWindow, now = Date.now()) => now - w.end < w.period * 1000 + 2 * MIN;
+
+// The first bucket of a window a log group can still answer for: what was written before it has expired, or the group
+// didn't exist yet, so nothing there is not zero. undefined: unknown, because the group couldn't be read and the window
+// is older than the shortest retention there is, a day.
+export function heldFrom(w: MetricWindow, group: { createdAt?: number; retentionDays?: number } | undefined, now = Date.now()): number | undefined {
+  const DAY = 86_400_000, step = w.period * 1000;
+  if (!group) return w.start >= now - DAY - step ? w.start : undefined;
+  const since = Math.max(group.createdAt ?? 0, group.retentionDays ? now - group.retentionDays * DAY : 0);
+  return Math.max(w.start, Math.floor(since / step) * step);
 }
-
-// Request performance re-scans the whole window: refresh it no more often than 1/100 of the window (at least 60 s).
-export const perfTtlMs = (minutes: number) => Math.max(60_000, minutes * 600);
 
 // ---------- numbers ----------
 
@@ -33,45 +45,84 @@ export function sumSeries(list: [number, number][][]): [number, number][] {
   return [...m.entries()].sort((a, b) => a[0] - b[0]);
 }
 
+// A count CloudWatch published only for the buckets in which something happened: zero for the others, on the window's own
+// buckets, up to `until` (by default the newest point). What comes after may simply not have arrived, so it stays empty.
+export function zeroFill(points: [number, number][], w: MetricWindow, until = points.at(-1)?.[0]): [number, number][] {
+  if (until === undefined) return [];
+  const had = new Map(points);
+  const out: [number, number][] = [];
+  for (let t = w.start; t < w.end && t <= until; t += w.period * 1000) out.push([t, had.get(t) ?? 0]);
+  return out;
+}
+
 // ---------- load balancer attribution (R22) ----------
 
 export const tgDim = (arn: string) => arn.split(":").pop() ?? arn; // "targetgroup/<name>/<id>"
 export const lbDim = (arn: string | undefined) => arn?.split(":loadbalancer/")[1]; // "app/<name>/<id>"
 export const lbName = (dim: string) => dim.split("/")[1] ?? dim;
 
-export interface TrafficTarget {
+// What requests are measured for: one container and port of a service. Usually the service itself; a service whose
+// containers are behind different target groups (an API and a sidecar) is several, because one of them holding requests
+// open would otherwise read as the other being slow.
+export interface RequestTarget {
+  id: string;
   service: string; // ECS service name
-  label: string; // display name
-  tgArn: string;
+  label: string;
+  arns: string[]; // its target groups: more than one when two of them send to the same container and port
 }
 
-export interface Attributed extends TrafficTarget {
-  tg: string; // TargetGroup dimension
-  lb?: string; // its OWN load balancer's LoadBalancer dimension; undefined when the lookup failed
+export function requestTargets(services: (Pick<RawService, "name" | "targetGroupArns" | "servedBy"> & { label: string })[]): RequestTarget[] {
+  const out: (RequestTarget & { of: string })[] = [];
+  for (const s of services) {
+    const mine = new Map<string, { name: string; port?: number; arns: string[] }>();
+    for (const arn of new Set(s.targetGroupArns)) {
+      const by = s.servedBy?.[arn];
+      const key = by ? `${by.container}:${by.port}` : arn;
+      const t = mine.get(key) ?? { name: by?.container ?? tgDim(arn).split("/")[1] ?? arn, ...(by ? { port: by.port } : {}), arns: [] };
+      t.arns.push(arn);
+      mine.set(key, t);
+    }
+    const list = [...mine].sort(([a], [b]) => a.localeCompare(b));
+    for (const [key, t] of list) {
+      const ports = list.filter(([, x]) => x.name === t.name).length > 1 && t.port ? `:${t.port}` : "";
+      out.push({
+        id: list.length > 1 ? `${s.name}/${key}` : s.name, service: s.name, label: list.length > 1 ? `${t.name}${ports}` : s.label, arns: t.arns,
+        of: s.label,
+      });
+    }
+  }
+  const taken = (label: string) => out.filter((t) => t.label === label).length > 1;
+  return out.map(({ of, ...t }) => ({ ...t, label: taken(t.label) && of !== t.label ? `${of} · ${t.label}` : t.label }));
+}
+
+export interface Attributed extends RequestTarget {
+  groups: { tg: string; lb?: string }[]; // TargetGroup and LoadBalancer dimensions; no lb = its lookup failed
 }
 
 // Each target group with the load balancer in front of IT (not the env's first one), and the distinct load balancers.
-export function attribute(targets: TrafficTarget[], tglb: Record<string, string>): { targets: Attributed[]; lbs: string[] } {
-  const out = targets.map((t) => {
-    const lb = Object.hasOwn(tglb, t.tgArn) ? lbDim(tglb[t.tgArn]) : undefined;
-    return { ...t, tg: tgDim(t.tgArn), ...(lb ? { lb } : {}) };
-  });
-  return { targets: out, lbs: [...new Set(out.flatMap((t) => (t.lb ? [t.lb] : [])))].sort() };
+export function attribute(targets: RequestTarget[], tglb: Record<string, string>): { targets: Attributed[]; lbs: string[] } {
+  const out = targets.map((t) => ({
+    ...t,
+    groups: t.arns.map((arn) => {
+      const lb = Object.hasOwn(tglb, arn) ? lbDim(tglb[arn]) : undefined;
+      return { tg: tgDim(arn), ...(lb ? { lb } : {}) };
+    }),
+  }));
+  return { targets: out, lbs: [...new Set(out.flatMap((t) => t.groups.flatMap((g) => g.lb ?? [])))].sort() };
 }
 
 // ---------- the Metrics page (observability) ----------
 
 export interface ObsSpec extends Omit<ChartMetricSpec, "unit"> {
   id: string;
-  sum?: string; // series sharing a `sum` key are added into one line with that label
+  resource: string; // "service:api", "database:acme-db": whose series it is
+  peakOf?: string; // this Maximum belongs to the average with that id
 }
 
 export interface ObsInput {
-  minutes: number;
+  window: MetricWindow;
   cluster: string;
   apps: { id: string; name: string }[];
-  traffic: Attributed[];
-  lbs: string[];
   databases: { id: string }[];
   caches: { id: string; memberClusters?: string[] }[];
   hosts: { id: string; name?: string }[];
@@ -80,9 +131,6 @@ export interface ObsInput {
 const CHARTS: Record<string, { title: string; unit: string }> = {
   cpu: { title: "CPU", unit: "%" },
   mem: { title: "Memory", unit: "%" },
-  req: { title: "Requests", unit: "/min" },
-  "5xx": { title: "5xx responses", unit: "/min" },
-  p95: { title: "Latency p95", unit: "ms" },
   dbcpu: { title: "CPU", unit: "%" },
   dbconn: { title: "Connections", unit: "" },
   dblat: { title: "Latency", unit: "ms" },
@@ -99,159 +147,98 @@ const CHARTS: Record<string, { title: string; unit: string }> = {
   boxnet: { title: "Network", unit: "MB/min" },
 };
 
-// Every series the page shows. Sum statistics are per CloudWatch bucket (1 min, 5 min or 1 h by window), so they are
-// multiplied by 60 / period to be true per-minute values at every window (F03).
-export function obsSpecs(o: ObsInput): ObsSpec[] {
-  const perMin = perMinuteScale(periodFor(o.minutes));
+// Every averaged gauge is asked for twice, average and maximum: the average of five minutes or an hour hides a CPU that
+// was at 100 %. Sums are per CloudWatch bucket, so they are scaled to true per-minute values at every window.
+export function readable(specs: (ChartMetricSpec & { resource: string })[], periodSec: number): ObsSpec[] {
   const out: ObsSpec[] = [];
-  const add = (s: Omit<ObsSpec, "id">) => out.push({ ...s, id: `m${out.length}`, ...(s.stat === "Sum" ? { scale: (s.scale ?? 1) * perMin } : {}) });
-  const fromChart = (s: ChartMetricSpec, extra: Partial<ObsSpec> = {}) => {
-    const { unit: _unit, ...rest } = s; // a display unit, never sent to CloudWatch
-    void _unit;
-    add({ ...rest, ...extra });
-  };
-
-  for (const m of o.apps) {
-    const dims = { ClusterName: o.cluster, ServiceName: m.id };
-    add({ chart: "cpu", label: m.name, namespace: "AWS/ECS", metric: "CPUUtilization", dims, stat: "Average" });
-    add({ chart: "mem", label: m.name, namespace: "AWS/ECS", metric: "MemoryUtilization", dims, stat: "Average" });
-  }
-
-  // Traffic per service from its target group on its OWN load balancer (R22). RequestCount, not RequestCountPerTarget
-  // (that one is divided by the number of targets) — except when the load balancer couldn't be resolved: then the
-  // per-target count is all CloudWatch can give for the target group alone, and the series says so.
-  for (const t of o.traffic) {
-    if (!t.lb) {
-      add({ chart: "req", label: `${t.label} (per target)`, namespace: "AWS/ApplicationELB", metric: "RequestCountPerTarget", dims: { TargetGroup: t.tg }, stat: "Sum" });
-      continue;
+  for (const { resource, ...one } of specs) {
+    for (const { unit: _unit, ...s } of withMaximum([one])) { // a display unit, never sent to CloudWatch
+      void _unit;
+      const id = `m${out.length}`;
+      out.push({
+        ...s, id, resource, ...(s.stat === "Sum" ? { scale: (s.scale ?? 1) * perMinuteScale(periodSec) } : {}),
+        ...(s.stat === "Maximum" ? { label: one.label, peakOf: `m${out.length - 1}` } : {}),
+      });
     }
-    for (const s of albSpecs(t.tg, t.lb, t.label)) if (s.chart !== "rejected") fromChart(s, { label: t.label });
-  }
-  // The whole of each distinct load balancer, once: the total (no double counting when services share one) and the
-  // requests it answered itself with 503 because no target was healthy.
-  if (o.traffic.length > 1 || o.lbs.length > 1) {
-    for (const lb of o.lbs) add({ chart: "req", label: "Total", sum: "Total", namespace: "AWS/ApplicationELB", metric: "RequestCount", dims: { LoadBalancer: lb }, stat: "Sum" });
-  }
-  for (const lb of o.lbs) {
-    add({ chart: "5xx", label: "Rejected by load balancer (503)", sum: "Rejected by load balancer (503)", namespace: "AWS/ApplicationELB", metric: "HTTPCode_ELB_503_Count", dims: { LoadBalancer: lb }, stat: "Sum" });
-  }
-
-  const manyDb = o.databases.length > 1;
-  for (const db of o.databases) for (const s of rdsSpecs(db.id, manyDb ? db.id : undefined)) fromChart(s);
-
-  const nodes = o.caches.flatMap((c) => (c.memberClusters?.length ? c.memberClusters : [c.id]));
-  for (const n of nodes) for (const s of elasticacheSpecs(n, nodes.length > 1 ? n : undefined)) fromChart(s);
-
-  const multi = o.hosts.length > 1;
-  for (const h of o.hosts) {
-    const d = { InstanceId: h.id };
-    const l = (x: string) => (multi ? `${h.name ?? h.id} ${x}` : x);
-    add({ chart: "boxcpu", label: l("CPU"), namespace: "AWS/EC2", metric: "CPUUtilization", dims: d, stat: "Average" });
-    add({ chart: "boxcred", label: l("Credit balance"), namespace: "AWS/EC2", metric: "CPUCreditBalance", dims: d, stat: "Average" });
-    add({ chart: "boxnet", label: l("In"), namespace: "AWS/EC2", metric: "NetworkIn", dims: d, stat: "Sum", scale: 1 / 1e6 });
-    add({ chart: "boxnet", label: l("Out"), namespace: "AWS/EC2", metric: "NetworkOut", dims: d, stat: "Sum", scale: 1 / 1e6 });
   }
   return out;
+}
+
+const cacheNodes = (c: { id: string; memberClusters?: string[] }) => (c.memberClusters?.length ? [...c.memberClusters].sort() : [c.id]);
+
+export const databaseSpecs = (id: string, label?: string) => rdsSpecs(id, label).map((s) => ({ ...s, resource: `database:${id}` }));
+// ElastiCache publishes per node, so a replication group is its member nodes.
+export const cacheSpecs = (c: ObsInput["caches"][number], named: boolean) =>
+  cacheNodes(c).flatMap((n, _, all) => elasticacheSpecs(
+    n, named || all.length > 1 ? n : undefined,
+  ).map((s) => ({ ...s, resource: `cache:${c.id}` })));
+export const hostSpecs = (id: string, label?: string) => ec2Specs(id, label).map((s) => ({ ...s, resource: `box:${id}` }));
+
+// Every series the page shows below its requests.
+export function obsSpecs(o: ObsInput): ObsSpec[] {
+  return readable([
+    ...o.apps.flatMap((m) => ecsSpecs(o.cluster, m.id, m.name).map((s) => ({ ...s, resource: `service:${m.id}` }))),
+    ...o.databases.flatMap((d) => databaseSpecs(d.id, o.databases.length > 1 ? d.id : undefined)),
+    ...o.caches.flatMap((c) => cacheSpecs(c, o.caches.length > 1)),
+    ...o.hosts.flatMap((h) => hostSpecs(h.id, o.hosts.length > 1 ? (h.name ?? h.id) : undefined)),
+  ], o.window.period);
 }
 
 const slug = (s: string) => s.replace(/[^a-z0-9]/gi, "_").toLowerCase();
+type Pts = [number, number][];
 
-// One chart from the specs that belong to it: scaled, three significant digits, `sum` groups added up.
-export function obsChart(id: string, specs: ObsSpec[], data: Record<string, [number, number][]>, stepSec: number, note?: string): ObsChart {
-  const mine = specs.filter((s) => s.chart === id);
-  const scaled = (s: ObsSpec) => (data[s.id] ?? []).map(([t, v]) => [t, v * (s.scale ?? 1)] as [number, number]);
-  const lines: { label: string; points: [number, number][] }[] = [];
-  const sums = new Map<string, [number, number][][]>();
-  for (const s of mine) {
-    if (s.sum) (sums.get(s.sum) ?? sums.set(s.sum, []).get(s.sum)!).push(scaled(s));
-    else lines.push({ label: s.label, points: scaled(s) });
-  }
-  for (const [label, parts] of sums) lines.push({ label, points: sumSeries(parts) });
+// One spec's points as shown: scaled, three significant digits, and zero where a count wasn't published.
+export function shownPoints(s: Pick<ObsSpec, "id" | "stat" | "scale">, data: Record<string, Pts>, w: MetricWindow): Pts {
+  const pts = (data[s.id] ?? []).map(([t, v]): [number, number] => [t, sig3(v * (s.scale ?? 1))]);
+  return s.stat === "Sum" ? zeroFill(pts, w) : pts;
+}
+
+// What a line comes to over the whole window, for the legend: an average with its highest value, or the lowest value of
+// what is only worrying when it runs out (free storage, memory, credits).
+export function windowOf(stat: ObsSpec["stat"], points: Pts, peak: Pts = points): NonNullable<ObsSeries["window"]> {
+  if (!points.length) return [];
+  if (stat === "Minimum") return [{ label: "lowest", value: points.reduce((a, p) => Math.min(a, p[1]), Infinity) }];
+  return [
+    { label: "avg", value: sig3(points.reduce((a, p) => a + p[1], 0) / points.length) },
+    { label: "max", value: (peak.length ? peak : points).reduce((a, p) => Math.max(a, p[1]), -Infinity) },
+  ];
+}
+
+// One chart from the specs that belong to it.
+export function obsChart(id: string, specs: ObsSpec[], data: Record<string, Pts>, w: MetricWindow): ObsChart {
+  const peaks = new Map(specs.flatMap((s) => (s.peakOf ? [[s.peakOf, s] as const] : [])));
   const meta = CHARTS[id] ?? { title: id, unit: "" };
   return {
-    id, title: meta.title, unit: meta.unit, stepSec, ...(note ? { note } : {}),
-    series: lines.map((l) => ({ id: slug(`${id}-${l.label}`), label: l.label, points: l.points.map(([t, v]) => [t, sig3(v)] as [number, number]) })),
+    id, title: meta.title, unit: meta.unit, stepSec: w.period,
+    series: specs.filter((s) => s.chart === id && !s.peakOf).map((s): ObsSeries => {
+      const points = shownPoints(s, data, w);
+      const max = peaks.get(s.id);
+      const peak = max ? shownPoints(max, data, w) : undefined;
+      return {
+        id: slug(`${id}-${s.label}`), label: s.label, resource: s.resource, points, ...(peak ? { peak } : {}), window: windowOf(s.stat, points, peak),
+      };
+    }),
   };
 }
 
-export function obsSections(o: ObsInput, specs: ObsSpec[], data: Record<string, [number, number][]>): { title: string; charts: ObsChart[] }[] {
-  const step = periodFor(o.minutes);
-  const c = (id: string, note?: string) => obsChart(id, specs, data, step, note);
-  const perTarget = o.traffic.filter((t) => !t.lb).map((t) => t.label);
-  const sections: { title: string; charts: ObsChart[] }[] = [{ title: "Services", charts: [c("cpu"), c("mem")] }];
-  if (o.traffic.length) {
-    const note = perTarget.length ? `${perTarget.join(", ")}: load balancer unknown — requests per target, not the service's total` : undefined;
-    sections.push({ title: "Traffic", charts: [c("req", note), c("5xx"), c("p95")] });
-  } else {
-    sections.push({ title: "Traffic", charts: [{ id: "req", title: "Requests", unit: "/min", stepSec: step, series: [], note: "No load balancer in this environment — see Request performance above (from access logs), or Logs → Insights." }] });
-  }
-  if (o.databases.length) sections.push({ title: o.databases.length > 1 ? "Databases" : "Database", charts: ["dbcpu", "dbconn", "dblat", "dbiops", "dbmem", "dbdisk"].map((id) => c(id)) });
-  if (o.caches.length) sections.push({ title: "Cache", charts: ["cachecpu", "cacheengine", "cachemem", "cacheconn", "cacheevict"].map((id) => c(id)) });
-  if (o.hosts.length) sections.push({ title: o.hosts.length > 1 ? "EC2 hosts" : "EC2 host", charts: [c("boxcpu"), c("boxcred"), c("boxnet")] });
+export function obsSections(o: ObsInput, specs: ObsSpec[], data: Record<string, Pts>): { title: string; charts: ObsChart[] }[] {
+  const c = (...ids: string[]) => ids.map((id) => obsChart(id, specs, data, o.window));
+  const sections: { title: string; charts: ObsChart[] }[] = [];
+  if (o.apps.length) sections.push({ title: "Services", charts: c("cpu", "mem") });
+  if (o.databases.length) sections.push({
+    title: o.databases.length > 1 ? "Databases" : "Database", charts: c("dbcpu", "dbconn", "dblat", "dbiops", "dbmem", "dbdisk"),
+  });
+  if (o.caches.length) sections.push({ title: "Cache", charts: c("cachecpu", "cacheengine", "cachemem", "cacheconn", "cacheevict") });
+  if (o.hosts.length) sections.push({ title: o.hosts.length > 1 ? "EC2 hosts" : "EC2 host", charts: c("boxcpu", "boxcred", "boxnet") });
   return sections;
 }
 
-// ---------- deploy markers (F12) ----------
-
-export interface Marker {
-  at: number;
-  service: string;
-  sha?: string;
-  title: string;
-  url?: string;
-  source: "github" | "ecs";
-  kind: "deploy" | "rollback";
-}
-
-const DEPLOY_DONE = /\(deployment ([^)\s]+)\) deployment completed/i;
-const ROLLBACK = /rolling back|circuit breaker/i;
-const ROLLBACK_TO = /rolling back to (?:deployment )?([\w/-]+)/i;
-
-// ECS's own record of deployments: "(service api) (deployment ecs-svc/123) deployment completed." is a deploy;
-// anything rolling back (the circuit breaker, a failed deployment) is a rollback. The rollback target's own
-// "deployment completed" that follows is part of the rollback, not another deploy.
-export function ecsMarkers(service: string, events: { id: string; at: number; message: string }[], since: number): Marker[] {
-  const asc = [...events].filter((e) => e.at >= since).sort((a, b) => a.at - b.at);
-  const rolledBackTo = new Set<string>(); // deployments a rollback named as its target
-  let unnamedUntil = -Infinity; // a rollback that named no target: the next completion within 15 min is it finishing
-  const out: Marker[] = [];
-  for (const e of asc) {
-    const msg = e.message.replace(/^\(service [^)]+\) /, "");
-    if (ROLLBACK.test(msg)) {
-      const to = ROLLBACK_TO.exec(msg)?.[1];
-      if (to) rolledBackTo.add(to);
-      else unnamedUntil = e.at + 15 * 60_000;
-      if (out.some((m) => m.kind === "rollback" && e.at - m.at < 60_000)) continue; // one marker per rollback
-      out.push({ at: e.at, service, title: `Rolled back · ${msg}`.slice(0, 200), source: "ecs", kind: "rollback" });
-      continue;
-    }
-    const done = DEPLOY_DONE.exec(msg);
-    if (!done) continue;
-    if (rolledBackTo.delete(done[1])) continue;
-    if (e.at <= unnamedUntil) {
-      unnamedUntil = -Infinity;
-      continue;
-    }
-    out.push({ at: e.at, service, title: "Deployment completed", source: "ecs", kind: "deploy" });
-  }
-  return out;
-}
-
-// A successful GitHub deploy run lends its commit, link and title to the ECS deploy of the same service within
-// 10 minutes of it; one with no such ECS deploy (events unreadable, or already rotated out) is its own marker.
-export function mergeMarkers(ecs: Marker[], runs: { at: number; service: string; sha: string; title: string; url: string }[], windowMs = 10 * 60_000): Marker[] {
-  const out = ecs.map((m) => ({ ...m }));
-  for (const r of [...runs].sort((a, b) => a.at - b.at)) {
-    let best: Marker | undefined;
-    for (const m of out) {
-      if (m.source !== "ecs" || m.kind !== "deploy" || m.service !== r.service || m.sha || Math.abs(m.at - r.at) > windowMs) continue;
-      if (!best || Math.abs(m.at - r.at) < Math.abs(best.at - r.at)) best = m;
-    }
-    if (best) Object.assign(best, { sha: r.sha, url: r.url, title: r.title });
-    else out.push({ at: r.at, service: r.service, sha: r.sha, title: r.title, url: r.url, source: "github", kind: "deploy" });
-  }
-  return out.sort((a, b) => a.at - b.at);
-}
+// The sections of one resource; a section with nothing of it goes.
+export const focusSections = (sections: { title: string; charts: ObsChart[] }[], resource: string) =>
+  sections.map((s) => ({
+    ...s, charts: s.charts.map((c) => ({ ...c, series: c.series.filter((x) => x.resource === resource) })).filter((c) => c.series.length),
+  }))
+    .filter((s) => s.charts.length);
 
 // ---------- releases (F07, F08) ----------
 
@@ -272,20 +259,3 @@ export function releaseStep(
   }
   return step;
 }
-
-// ---------- activity (F11) ----------
-
-// At most `cap` entries per service, counted after steady-state noise is dropped, newest kept.
-export function capPerService<T extends { service?: string; at: number }>(items: T[], cap = 50): T[] {
-  const count = new Map<string, number>();
-  return [...items]
-    .sort((a, b) => b.at - a.at)
-    .filter((i) => {
-      const k = i.service ?? "";
-      const n = (count.get(k) ?? 0) + 1;
-      count.set(k, n);
-      return n <= cap;
-    });
-}
-
-export const isSteady = (message: string) => /steady state/i.test(message);

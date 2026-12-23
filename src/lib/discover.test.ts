@@ -83,6 +83,7 @@ test("hosts from env values: URLs with credentials, host:port, AWS endpoints —
     { name: "REDIS_URL", value: "redis://127.0.0.1:6379/1" },
     { name: "UPSTREAM", value: "billing:8080" },
     { name: "GREETING", value: "hello world" },
+    { name: "TRUSTED_PROXIES", value: "proxy.acme.example:8080" }, // who may call it, not a connection of its own
   ]);
   assert.deepEqual(h.map((x) => `${x.host}:${x.port ?? ""}:${x.via}`).sort(), [
     "127.0.0.1:6379:REDIS_URL",

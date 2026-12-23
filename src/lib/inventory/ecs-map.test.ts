@@ -439,7 +439,7 @@ interface Out {
   elb: { us: Resource[]; usLinks: { from: string; to: string; kind: string; label?: string }[]; eu: number; notes: string[] };
   rds: { us: string[]; eu: string[] };
   declared: { key: string; provider: string }[];
-  details: { external: unknown; rds: { titles: string[]; metrics: number }; cache: { titles: string[]; metrics: number }; lb: string[] };
+  details: { external: unknown; rds: { titles: string[]; metrics: number }; cache: { titles: string[]; metrics: number }; lb: string[]; charts: Record<"lb" | "ec2", { label: string; unit?: string; stepMs: number }[]> };
   ecsDown: { keys: string[]; health: string; notes: string[] };
   parked: { health: string; reason?: string; labels: string[] };
   closed: { services: number; envFileVias: number; notes: string[] };
@@ -476,6 +476,9 @@ test("providers on the simulated account: ELB independent of ECS, eu RDS, extern
     const cacheR = (await by.elasticache.discover(ctx("us-east-1"))).resources[0];
     const detail = async (p, r) => { const d = await p.detail(r, ctx(r.region === "global" ? "us-east-1" : r.region)); return { titles: d.sections.map((s) => s.title), metrics: d.metrics?.length ?? 0 }; };
     const lbD = await by.elb.detail(us.resources[0], ctx("us-east-1"));
+    const { ec2Provider } = await mod("providers/ec2.ts");
+    const box = (await ec2Provider.discover(ctx("us-east-1"))).resources.find((r) => r.health === "ok");
+    const drawn = (d) => (d.metrics ?? []).map((m) => ({ label: m.label, unit: m.unit, stepMs: m.points[1][0] - m.points[0][0] }));
 
     // F01: park billing (desired 0). Once its task is gone, its empty group is idle: the ALB stays ok and the route
     // edge says "no targets" (while the task drains, the group is still active — the binding rule of status.ts).
@@ -511,7 +514,7 @@ test("providers on the simulated account: ELB independent of ECS, eu RDS, extern
       elb: { us: us.resources, usLinks: us.links, eu: eu.resources.length, notes },
       rds: { us: rdsUs.resources.map((r) => r.key), eu: rdsEu.resources.map((r) => r.key) },
       declared: dec.resources.map((r) => ({ key: r.key, provider: r.provider })),
-      details: { external: await by.ecs.detail(ext, ctx("us-east-1")), rds: await detail(by.rds, pg), cache: await detail(by.elasticache, cacheR), lb: lbD.sections.map((s) => s.title) },
+      details: { external: await by.ecs.detail(ext, ctx("us-east-1")), rds: await detail(by.rds, pg), cache: await detail(by.elasticache, cacheR), lb: lbD.sections.map((s) => s.title), charts: { lb: drawn(lbD), ec2: drawn(await ec2Provider.detail(box, ctx("us-east-1"))) } },
       ecsDown: { keys: down.resources.map((r) => r.key), health: down.resources[0]?.health, notes: downNotes },
       parked, closed: closedOut,
     };
@@ -547,6 +550,11 @@ test("providers on the simulated account: ELB independent of ECS, eu RDS, extern
   assert.ok(out.elb.usLinks.some((l) => l.to === "ecs:service/acme-production/api" && l.kind === "route" && l.label === "api.acme.dev"));
   assert.ok(out.elb.usLinks.some((l) => l.to === "arn:aws:s3:::acme-logs" && l.label === "access logs"));
   assert.deepEqual(out.details.lb.slice(0, 2), ["Listener rules", "Target groups"]);
+  // Recent five-minute series in the panels an incident opens, not the daily idle-check ones.
+  const { lb, ec2 } = out.details.charts;
+  assert.ok(["Requests", "Target 5xx", "Load balancer 5xx", "Latency p95"].every((l) => lb.some((m) => m.label === l)), JSON.stringify(lb));
+  assert.deepEqual(ec2.map((m) => [m.label, m.unit]), [["CPU", "%"], ["CPU max", "%"]]);
+  assert.ok([...lb, ...ec2].every((m) => m.stepMs === 5 * 60_000), `errors are zero where CloudWatch published none: ${JSON.stringify(out.details.charts)}`);
   // R16: the internal ops ALB has no ECS service behind it; its health comes from its own target, which fails.
   const ops = out.elb.us.find((r) => r.key === "elb:acme-ops-internal");
   assert.ok(ops && ops.health !== "ok" && ops.facts?.public === false, JSON.stringify(ops && [ops.health, ops.healthReason, ops.facts]));

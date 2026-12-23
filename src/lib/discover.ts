@@ -1,5 +1,6 @@
 // Discovery rules, pure (no AWS calls) so they can be unit-tested and read in one place.
 // Inputs are raw describes; outputs are environments, attributions and inferred connections.
+import { listsCallers } from "./caller-lists.ts";
 import type { EdgeKind, RawTask } from "./types.ts";
 
 // ---------- environments from ECS clusters ----------
@@ -197,7 +198,7 @@ export function hostsFromEnv(vars: { name: string; value: string }[]): HostRef[]
     out.push({ host: h, port: port ? Number(port) : undefined, via });
   };
   for (const { name, value } of vars) {
-    if (!value || value.length > 2000) continue;
+    if (!value || value.length > 2000 || listsCallers(name)) continue; // who may call it, not whom it calls
     for (const m of value.matchAll(/[a-z][a-z0-9+.-]*:\/\/(?:[^@\s/]*@)?([a-z0-9.-]+)(?::(\d{2,5}))?/gi)) push(m[1], m[2], name);
     for (const m of value.matchAll(/(?:^|[\s,;=])([a-z0-9][a-z0-9.-]*):(\d{2,5})(?=$|[\s,;/])/gi)) push(m[1], m[2], name);
     for (const m of value.matchAll(/\b([a-z0-9.-]+\.amazonaws\.com)\b/gi)) push(m[1], undefined, name);
@@ -256,12 +257,14 @@ const fromSg = (e: InferredEdge) => e.source.startsWith("security group");
 // host wasn't read (or a service with no live task) leaves it unknown.
 const shareHost = (a: NodeRef, b: NodeRef) =>
   a.instances?.some((i) => b.instances?.includes(i)) ? "yes" : a.placedAll && b.placedAll && a.instances?.length && b.instances?.length ? "no" : "unknown";
-// Does a rule admit any port a database or cache listens on? A rule without ports (all traffic) admits every one, and
-// a target whose ports aren't known is admitted by any rule. Services are never checked: with bridge networking their
-// rules name host ports, not the container ports they declare.
+// Does a rule's port range hold one of these ports? A rule without ports (all traffic) holds every one.
+export const ruleAdmits = (r: Pick<SgRule, "fromPort" | "toPort">, ports: readonly number[]) =>
+  r.fromPort === undefined || r.fromPort < 0 || ports.some((p) => p >= r.fromPort! && p <= (r.toPort === undefined || r.toPort < 0 ? r.fromPort! : r.toPort));
+// Does a rule admit any port a database or cache listens on? A target whose ports aren't known is admitted by any
+// rule. Services are never checked: with bridge networking their rules name host ports, not the container ports they
+// declare.
 export const ruleReaches = (r: Pick<SgRule, "fromPort" | "toPort">, to: Pick<NodeRef, "kind" | "ports">) =>
-  to.kind === "service" || !to.ports.length || r.fromPort === undefined || r.fromPort < 0 ||
-  to.ports.some((p) => p >= r.fromPort! && p <= (r.toPort === undefined || r.toPort < 0 ? r.fromPort! : r.toPort));
+  to.kind === "service" || !to.ports.length || ruleAdmits(r, to.ports);
 
 // Connections between nodes, from security-group rules and from environment values that name another node.
 // - Each group is indexed to its members once, so a rule only visits the members of the groups it names

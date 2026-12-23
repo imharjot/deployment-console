@@ -16,11 +16,12 @@ import { CreateHttpNamespaceCommand, GetOperationCommand, ListNamespacesCommand,
 import { DescribeParametersCommand, GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { DescribeSecretCommand, GetSecretValueCommand, PutSecretValueCommand, SecretsManagerClient } from "@aws-sdk/client-secrets-manager";
 import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
-import { DescribeImagesCommand, DescribeRepositoriesCommand, ECRClient } from "@aws-sdk/client-ecr";
+import { DescribeImagesCommand, DescribeRepositoriesCommand, ECRClient, type ImageDetail } from "@aws-sdk/client-ecr";
 import {
-  CloudWatchLogsClient, DescribeLogStreamsCommand, FilterLogEventsCommand, GetLogEventsCommand, GetQueryResultsCommand, StartQueryCommand,
+  CloudWatchLogsClient, DescribeLogGroupsCommand, DescribeLogStreamsCommand, FilterLogEventsCommand, GetLogEventsCommand, GetQueryResultsCommand, StartQueryCommand,
+  type GetQueryResultsCommandOutput,
 } from "@aws-sdk/client-cloudwatch-logs";
-import { CloudWatchClient, GetMetricDataCommand } from "@aws-sdk/client-cloudwatch";
+import { CloudWatchClient, DescribeAlarmsCommand, GetMetricDataCommand } from "@aws-sdk/client-cloudwatch";
 import {
   AuthorizeSecurityGroupIngressCommand, CreateSecurityGroupCommand, DeleteSecurityGroupCommand, DescribeInstanceAttributeCommand, DescribeInstancesCommand, DescribeRegionsCommand,
   DescribeSecurityGroupsCommand, DescribeSubnetsCommand, EC2Client, RevokeSecurityGroupIngressCommand, RunInstancesCommand, StartInstancesCommand, StopInstancesCommand, TerminateInstancesCommand, type Instance, type RunInstancesCommandInput,
@@ -39,12 +40,13 @@ import {
   allPages, appendMetrics, cachesOf, chunk, clientToken, clusterTasks, dbOf, decisionsOf, ECS_DIMENSION, ecrTarget, ecsResourceId, ENV_FILE_CHANGED,
   eventOf, isPreconditionFailed, lastPart, lbConfigOf, mainHint, mapLimit, ms, primaryTaskDef, revisionOf, SCALABLE_BATCH, scalableTargetsOf, SECRET_CHANGED,
   securityGroupOf, serviceOf, taggedHostFilters, taggedHostOf, tagMap, targetHealthOf, taskDefOf, versionWithStage,
-  type LbConfig, type SdkRule, type SdkScalableTarget, type SdkScalingPolicy, type TargetHealthDetail,
+  type ImageCheck, type LbConfig, type SdkRule, type SdkScalableTarget, type SdkScalingPolicy, type TargetHealthDetail,
 } from "../aws-mapping.ts";
 import { combineTargets, roleArnFromCaller, type SimDecision } from "../capability-rules.ts";
 import { LIMITS } from "../config.ts";
 import { jsonKeyValue, parseSecretRef, withJsonKey } from "../envvars.ts";
-import { periodFor } from "../metric-specs.ts";
+import { describeFound } from "../inventory/ecr.ts";
+import { readAround } from "../log-around.ts";
 import type { InsightsResult, RawBox, RawDb, RawRevision, RawService } from "../types.ts";
 import { limitedClient } from "./aws-limiter.ts";
 import { cached, memo } from "./cache.ts";
@@ -63,6 +65,9 @@ function clientsFor(region: string) {
     ecs: limitedClient(new ECSClient(cfg(region)), "ecs", region),
     ecr: limitedClient(new ECRClient(cfg(region)), "ecr", region),
     logs: limitedClient(new CloudWatchLogsClient(cfg(region)), "logs", region),
+    // Reading lines as they are has a client of its own: once AWS throttles one call, adaptive retry slows down every
+    // call of that client, and a throttled search must not slow the live tail.
+    tail: limitedClient(new CloudWatchLogsClient(cfg(region)), "logs", region),
     cw: limitedClient(new CloudWatchClient(cfg(region)), "cloudwatch", region),
     ec2: limitedClient(new EC2Client(cfg(region)), "ec2", region),
     rds: limitedClient(new RDSClient(cfg(region)), "rds", region),
@@ -88,7 +93,7 @@ function clientsFor(region: string) {
 }
 type Clients = ReturnType<typeof clientsFor>;
 
-const t = () => ({ abortSignal: AbortSignal.timeout(LIMITS.awsTimeoutMs) });
+const t = (timeoutMs = LIMITS.awsTimeoutMs) => ({ abortSignal: AbortSignal.timeout(timeoutMs) });
 const tw = () => ({ abortSignal: AbortSignal.timeout(LIMITS.awsWriteTimeoutMs) });
 const CONCURRENCY = 4; // describes in flight per call (the limiter bounds the region as a whole)
 
@@ -116,9 +121,14 @@ function toBox(i: Instance, agentConnected?: boolean): RawBox {
 // Task definitions are immutable per ARN → cache forever. Environment values and secrets never leave taskDefOf.
 // `main`: the container a service names as itself (mainHint) — mapped (and cached) separately, only when it differs.
 const taskDef = (k: Clients, arn: string, main?: string) =>
-  memo(`td:${arn}${main ? `#${main}` : ""}`, async () => taskDefOf((await k.ecs.send(new DescribeTaskDefinitionCommand({ taskDefinition: arn }), t())).taskDefinition!, main));
+  memo(`td:${arn}${main ? `#${main}` : ""}`, async () => taskDefOf(await rawTaskDef(k, arn), main));
 
-// The full task definition, including environment values — used only to re-register it with edited variables.
+// As AWS sends it, environment values included: they leave this file through containerEnv only. A revision never changes, so
+// it is asked for once, for the services, the revisions and the variables alike.
+const rawTaskDef = (k: Clients, arn: string) =>
+  memo(`tdraw:${arn}`, async () => (await k.ecs.send(new DescribeTaskDefinitionCommand({ taskDefinition: arn }), t())).taskDefinition!);
+
+// The same with its tags, to register the next revision from it.
 const fullTaskDef = (k: Clients, arn: string) =>
   memo(`tdfull:${arn}`, async () => {
     const r = await k.ecs.send(new DescribeTaskDefinitionCommand({ taskDefinition: arn, include: ["TAGS"] }), t());
@@ -207,6 +217,7 @@ async function listAll(k: Clients, cluster: string) {
 // also lists "api-worker"), and DESC sorts by family name before revision, so every longer family sharing the prefix
 // comes first: page past them, up to REVISION_PAGES.
 const REVISION_PAGES = 10;
+const REVISIONS_LISTED = 30;
 async function familyRevisions(k: Clients, family: string, want: number): Promise<string[]> {
   const mine: string[] = [];
   let nextToken: string | undefined;
@@ -464,13 +475,9 @@ function cloudOf(region: string): Cloud {
 
     targetHealth,
 
-    // Period from metric-specs.ts periodFor (F03); each batch is read to its last NextToken page (F29). A series that
-    // still isn't Complete is logged, never padded.
-    async metrics(specs, minutes) {
+    // Each batch is read to its last NextToken page. A series that still isn't Complete is logged, never padded.
+    async metrics(specs, window) {
       if (!specs.length) return {};
-      const end = new Date();
-      const start = new Date(end.getTime() - minutes * 60_000);
-      const period = periodFor(minutes);
       const out: Record<string, [number, number][]> = {};
       const status = new Map<string, string>();
       for (const batch of chunk(specs, 500)) {
@@ -478,8 +485,8 @@ function cloudOf(region: string): Cloud {
         do {
           const r = await k.cw.send(
             new GetMetricDataCommand({
-              StartTime: start,
-              EndTime: end,
+              StartTime: new Date(window.start),
+              EndTime: new Date(window.end),
               ScanBy: "TimestampAscending",
               NextToken,
               MetricDataQueries: batch.map((s) => ({
@@ -487,7 +494,7 @@ function cloudOf(region: string): Cloud {
                 ReturnData: true,
                 MetricStat: {
                   Metric: { Namespace: s.namespace, MetricName: s.metric, Dimensions: Object.entries(s.dims).map(([Name, Value]) => ({ Name, Value })) },
-                  Period: period,
+                  Period: window.period,
                   Stat: s.stat,
                 },
               })),
@@ -503,10 +510,18 @@ function cloudOf(region: string): Cloud {
       return out;
     },
 
+    async alarmsFiring() {
+      const list = await allPages(async (NextToken) => {
+        const r = await k.cw.send(new DescribeAlarmsCommand({ AlarmTypes: ["MetricAlarm", "CompositeAlarm"], StateValue: "ALARM", MaxRecords: 100, NextToken }), t());
+        return { items: [r], next: r.NextToken };
+      });
+      return { metric: list.items.flatMap((r) => r.MetricAlarms ?? []), composite: list.items.flatMap((r) => r.CompositeAlarms ?? []) };
+    },
+
     async revisions(family) {
-      const mine = await familyRevisions(k, family, 30);
-      const defs = await mapLimit(mine, CONCURRENCY, (a) => taskDef(k, a));
-      return defs.map((d): RawRevision => revisionOf(d));
+      const mine = await familyRevisions(k, family, REVISIONS_LISTED + 1); // one more, to know whether there are more
+      const defs = await mapLimit(mine.slice(0, REVISIONS_LISTED), CONCURRENCY, (a) => taskDef(k, a));
+      return defs.map((d, i): RawRevision => ({ ...revisionOf(d), ...(i === REVISIONS_LISTED - 1 && mine.length > REVISIONS_LISTED ? { older: true } : {}) }));
     },
 
     async imageTags(repositoryName) {
@@ -545,6 +560,27 @@ function cloudOf(region: string): Cloud {
         if (name === "ImageNotFoundException" || name === "RepositoryNotFoundException") return { exists: false };
         throw e;
       }
+    },
+
+    async imagesExist(repository, refs) {
+      const where = ecrTarget(repository, region);
+      if (!where) return refs.map(() => null);
+      const ask = async (batch: { tag?: string; digest?: string }[]) =>
+        (await ecrIn(where.region).send(
+          new DescribeImagesCommand({ repositoryName: where.repositoryName, registryId: where.registryId, imageIds: batch.map((r) => (r.digest ? { imageDigest: r.digest } : { imageTag: r.tag ?? "latest" })) }),
+          t(),
+        )).imageDetails ?? [];
+      let found: ImageDetail[] = [];
+      try {
+        // One image that is gone fails its whole call: describeFound asks again in halves.
+        found = (await mapLimit(chunk(refs, 100), CONCURRENCY, (batch) => describeFound(batch, ask))).flat();
+      } catch (e) {
+        if ((e as { name?: string }).name !== "RepositoryNotFoundException") throw e;
+      }
+      return refs.map((ref): ImageCheck => {
+        const d = found.find((x) => (ref.digest ? x.imageDigest === ref.digest : x.imageTags?.includes(ref.tag ?? "latest")));
+        return d ? { exists: true, ...(d.imageDigest ? { digest: d.imageDigest } : {}), pushedAt: ms(d.imagePushedAt) } : { exists: false };
+      });
     },
 
     async events(cluster, service) {
@@ -608,29 +644,43 @@ function cloudOf(region: string): Cloud {
 
     lbConfig,
 
-    async logAround(group, stream, ts, n) {
-      const [b, a] = await Promise.all([
-        k.logs.send(new GetLogEventsCommand({ logGroupName: group, logStreamName: stream, endTime: ts, startFromHead: false, limit: n }), t()),
-        k.logs.send(new GetLogEventsCommand({ logGroupName: group, logStreamName: stream, startTime: ts, startFromHead: true, limit: n + 1 }), t()),
-      ]);
-      const map = (e: { timestamp?: number; message?: string }) => ({ ts: e.timestamp ?? 0, msg: e.message ?? "" });
-      return { before: (b.events ?? []).map(map), after: (a.events ?? []).map(map) };
+    async logAround(group, stream, ts, n, gate = (read) => read()) {
+      return readAround((o) => gate(() => this.logEvents(group, stream, o)), ts, n);
     },
 
+    // Whole seconds, and the last one is included to its end.
     async insightsStart(groups, query, start, end, limit) {
-      const r = await k.logs.send(
-        new StartQueryCommand({ logGroupNames: groups, queryString: query, startTime: Math.floor(start / 1000), endTime: Math.ceil(end / 1000), limit }),
-        t(),
-      );
+      const [startTime, endTime] = [Math.floor(start / 1000), Math.floor(end / 1000)];
+      const r = await k.logs.send(new StartQueryCommand({ logGroupNames: groups, queryString: query.text, startTime, endTime, limit }), t());
       return r.queryId!;
     },
 
+    // A page of results holds 10,000 rows at most; a query can have asked for ten times that.
     async insightsResults(id): Promise<InsightsResult> {
-      const r = await k.logs.send(new GetQueryResultsCommand({ queryId: id }), t());
+      const rows: InsightsResult["rows"] = [];
+      let first: GetQueryResultsCommandOutput | undefined;
+      let nextToken: string | undefined;
+      do {
+        const r = await k.logs.send(new GetQueryResultsCommand({ queryId: id, nextToken }), t());
+        first ??= r;
+        for (const row of r.results ?? []) rows.push(Object.fromEntries(row.filter((f) => f.field).map((f) => [f.field!, f.value ?? ""])));
+        nextToken = r.status === "Complete" ? r.nextToken : undefined;
+      } while (nextToken);
+      const s = first.statistics;
       return {
-        status: (r.status as InsightsResult["status"]) ?? "Unknown",
-        rows: (r.results ?? []).map((row) => Object.fromEntries(row.filter((f) => f.field && f.field !== "@ptr").map((f) => [f.field!, f.value ?? ""]))),
-        stats: r.statistics ? { recordsMatched: r.statistics.recordsMatched ?? 0, recordsScanned: r.statistics.recordsScanned ?? 0, bytesScanned: r.statistics.bytesScanned ?? 0 } : undefined,
+        status: (first.status as InsightsResult["status"]) ?? "Unknown",
+        rows,
+        stats: s ? { recordsMatched: s.recordsMatched ?? 0, recordsScanned: s.recordsScanned ?? 0, bytesScanned: s.bytesScanned ?? 0 } : undefined,
+      };
+    },
+
+    // By prefix, in the order of their names: the group itself comes before the longer names that start with its own.
+    async logGroup(name) {
+      const r = await k.logs.send(new DescribeLogGroupsCommand({ logGroupNamePrefix: name, limit: 1 }), t());
+      const g = r.logGroups?.find((x) => x.logGroupName === name);
+      if (!g) throw new Error(`log group ${name} not found`);
+      return {
+        ...(g.creationTime ? { createdAt: g.creationTime } : {}), ...(g.retentionInDays ? { retentionDays: g.retentionInDays } : {}),
       };
     },
 
@@ -654,12 +704,13 @@ function cloudOf(region: string): Cloud {
     },
 
     async logEvents(group, stream, o) {
-      const r = await k.logs.send(
+      const r = await k.tail.send(
         new GetLogEventsCommand({
           logGroupName: group,
           logStreamName: stream,
           nextToken: o.token,
-          startFromHead: o.token ? undefined : o.fromHead,
+          startFromHead: o.fromHead,
+          startTime: o.token ? undefined : o.start,
           endTime: o.token ? undefined : o.end,
           limit: o.limit,
         }),
@@ -673,26 +724,27 @@ function cloudOf(region: string): Cloud {
     },
 
     async filterLogs(group, o) {
-      const r = await k.logs.send(
+      const r = await (o.pattern ? k.logs : k.tail).send(
         new FilterLogEventsCommand({
           logGroupName: group,
           startTime: o.start,
           endTime: o.end,
           filterPattern: o.pattern,
           logStreamNamePrefix: o.prefix,
+          startFromHead: o.newestFirst ? false : undefined,
           nextToken: o.token,
           limit: o.limit,
         }),
-        t(),
+        t(o.timeoutMs),
       );
       return {
-        events: (r.events ?? []).map((e) => ({ ts: e.timestamp ?? 0, msg: e.message ?? "", stream: e.logStreamName ?? "" })),
+        events: (r.events ?? []).map((e) => ({ id: e.eventId ?? "", ts: e.timestamp ?? 0, msg: e.message ?? "", stream: e.logStreamName ?? "" })),
         next: r.nextToken,
       };
     },
 
     async containerEnv(arn) {
-      const { td } = await fullTaskDef(k, arn);
+      const td = await rawTaskDef(k, arn);
       return (td.containerDefinitions ?? []).map((c) => ({
         container: c.name ?? "",
         environment: (c.environment ?? []).map((e) => ({ name: e.name ?? "", value: e.value ?? "" })),

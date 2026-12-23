@@ -5,18 +5,20 @@
 // save over it deliberately. Also: duplicate, delete, and "Set as my home page".
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Copy, House, LayoutDashboard, Lock, Pencil, Plus, Trash2, TriangleAlert, Users } from "lucide-react";
+import { Clock, Copy, House, LayoutDashboard, Lock, Pencil, Plus, Trash2, TriangleAlert, Users, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSWRConfig } from "swr";
 import { useConfirm } from "@/components/confirm";
+import { TimeRangePicker } from "@/components/time-range";
 import { useToast } from "@/components/toast";
-import { Button, Chip, Empty, Segmented, Skeleton, TimeAgo, cx } from "@/components/ui";
+import { Button, Chip, Empty, IconButton, Segmented, Skeleton, TimeAgo, cx } from "@/components/ui";
 import { ROLE_INFO } from "@/components/user-menu";
 import { WORKSPACE_LIMITS, moveWidget, snapSize, type Dashboard, type Visibility, type Widget } from "@/lib/dashboards";
 import { ROLES, type Role } from "@/lib/rbac";
-import { Page } from "@/app/_components/page-frame";
+import { last } from "@/lib/timerange";
+import { PAGE_TITLE, Page } from "@/app/_components/page-frame";
 import { WidgetDialog } from "./config-form";
-import { SendError, send, useApi, usePrefs, useRefresh } from "./data";
+import { SendError, send, useApi, useBoardRange, usePrefs, useRefresh } from "./data";
 import { DashboardGrid } from "./grid";
 import { Select } from "@/components/select";
 
@@ -71,6 +73,7 @@ export function DashboardView({ id, home, startEditing }: { id: string; home?: b
   const router = useRouter();
   const refresh = useRefresh();
   const { mutate } = useSWRConfig();
+  const [range, setRange, rangeProblem] = useBoardRange();
   const dirty = !!draft && !!d && !same(draft, d);
 
   // Opened in edit mode (a new blank dashboard), once it has loaded.
@@ -185,7 +188,7 @@ export function DashboardView({ id, home, startEditing }: { id: string; home?: b
 
   return (
     <Page width="wide">
-      <header className="flex flex-wrap items-end justify-between gap-x-8 gap-y-4">
+      <header className="flex flex-wrap items-start justify-between gap-x-8 gap-y-3">
         {draft ? (
           <div className="grid w-full min-w-0 max-w-2xl gap-2">
             <input
@@ -193,7 +196,7 @@ export function DashboardView({ id, home, startEditing }: { id: string; home?: b
               value={draft.name}
               maxLength={WORKSPACE_LIMITS.nameChars}
               onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-              className="w-full min-w-0 rounded-lg border border-line bg-panel-2 px-3 py-1 font-display text-[30px] leading-tight outline-none focus:border-accent sm:text-[34px]"
+              className={cx("w-full min-w-0 rounded-lg border border-line bg-panel-2 px-3 py-1 font-display outline-none focus:border-accent", PAGE_TITLE)}
             />
             <input
               aria-label="Description"
@@ -206,11 +209,11 @@ export function DashboardView({ id, home, startEditing }: { id: string; home?: b
           </div>
         ) : (
           <div className="min-w-0 max-w-2xl">
-            <h1 className="text-[34px] leading-none [overflow-wrap:anywhere] sm:text-[40px]">{d.name}</h1>
-            {d.description && <p className="mt-2 text-[14px] leading-relaxed text-fg-3">{d.description}</p>}
-            <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[12.5px] text-fg-3">
+            <h1 className={cx("[overflow-wrap:anywhere]", PAGE_TITLE)}>{d.name}</h1>
+            {d.description && <p className="mt-0.5 text-[14px] leading-relaxed text-fg-3">{d.description}</p>}
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12.5px] text-fg-3">
               <ShareChip d={d} />
-              {isHome && <Chip tone="ok"><House className="size-3" aria-hidden /> Your home page</Chip>}
+              {isHome && <Chip tone="accent"><House className="size-3" aria-hidden /> Your home page</Chip>}
               {!d.mine && <span>by {d.owner.email ?? "a teammate"}</span>}
               <span>· updated <TimeAgo at={d.updatedAt} /></span>
               {home && (
@@ -232,6 +235,18 @@ export function DashboardView({ id, home, startEditing }: { id: string; home?: b
             </>
           ) : (
             <>
+              {range ? (
+                <span className="flex min-w-0 items-center gap-0.5">
+                  <TimeRangePicker value={range} onChange={setRange} problem={rangeProblem} />
+                  <IconButton label="Give each widget its own time range again" onClick={() => setRange(undefined)}>
+                    <X className="size-3.5" />
+                  </IconButton>
+                </span>
+              ) : (
+                <Button variant="ghost" onClick={() => setRange(last(360))} title="Show every chart, log and activity widget over the same time range">
+                  <Clock className="size-3.5" aria-hidden /> One time range
+                </Button>
+              )}
               {d.canEdit && (
                 <Button variant="secondary" onClick={() => setDraft(draftOf(d))}>
                   <Pencil className="size-3.5" aria-hidden /> Edit
@@ -299,6 +314,7 @@ export function DashboardView({ id, home, startEditing }: { id: string; home?: b
       <DashboardGrid
         widgets={widgets}
         edit={edit || undefined}
+        range={draft ? undefined : range}
         empty={
           <div className="rounded-2xl border border-dashed border-line-strong">
             <Empty

@@ -13,7 +13,7 @@ import { stamp } from "@/lib/client/format";
 import type { Note } from "@/lib/inventory/types";
 import { NOTE_LIMITS, TAG_RE, isEdited, linkify, normalizeTag, sameAuthor, sortNotes, suggestTags, type NotePatch } from "@/lib/notes";
 import { roleFor } from "@/lib/rbac";
-import { useConfirm } from "./confirm";
+import { useConfirm, useDiscard } from "./confirm";
 import { Swap, enter, exit } from "./motion";
 import { useToast } from "./toast";
 import { Button, Chip, Empty, IconButton, Skeleton, TimeAgo, cx } from "./ui";
@@ -26,12 +26,39 @@ interface Draft {
   tags: string[];
   pinned: boolean;
 }
+const BLANK: Draft = { body: "", tags: [], pinned: false };
 
 export const notesUrl = (key: string) => `/api/notes?key=${encodeURIComponent(key)}`;
 export const useNotes = (key: string | undefined) => useSWR<List>(key ? notesUrl(key) : null, { refreshInterval: 60_000 });
 // For tab labels and badges; shares the list request with <Notes>.
 export const useNoteCount = (key: string | undefined) => useNotes(key).data?.notes.length ?? 0;
 export const useNoteTags = (enabled = true) => useSWR<{ tags: TagCount[] }>(enabled ? "/api/notes/tags" : null, { revalidateOnFocus: false }).data?.tags ?? [];
+
+// Notes being written, by note id ("new" for the composer). The panel holds them, not the tab, so looking at another
+// tab keeps the text; `unsaved` says whether closing the panel would lose any (useUnsaved in confirm.tsx).
+export interface NoteDrafts {
+  get(id: string): Draft | undefined;
+  set(id: string, d: Draft | null, saved?: Draft): void; // `saved`: the note as it is now, for one being edited
+  putBack(id: string, d: Draft, saved?: Draft): void; // after a save the server refused; never over something typed since
+  dirty(id: string): boolean; // whether dropping this one would lose something typed
+  unsaved: boolean; // any of them
+}
+export function useNoteDrafts(): NoteDrafts {
+  const [all, setAll] = useState<Readonly<Record<string, { draft: Draft; saved: Draft }>>>({});
+  const dirty = (id: string) => !!all[id] && changed(all[id].draft, all[id].saved);
+  return {
+    get: (id) => all[id]?.draft,
+    set: (id, draft, saved) =>
+      setAll((m) => {
+        const { [id]: was, ...rest } = m;
+        return draft ? { ...rest, [id]: { draft, saved: saved ?? was?.saved ?? BLANK } } : rest;
+      }),
+    putBack: (id, draft, saved = BLANK) => setAll((m) => (m[id] && changed(m[id].draft, m[id].saved) ? m : { ...m, [id]: { draft, saved } })),
+    dirty,
+    unsaved: Object.keys(all).some(dirty),
+  };
+}
+const changed = (d: Draft, saved: Draft) => d.body.trim() !== saved.body.trim() || d.tags.join() !== saved.tags.join();
 
 // PATCH / DELETE with the CSRF header (postJson covers POST only).
 async function send<T>(method: "PATCH" | "DELETE", url: string, body?: unknown): Promise<T> {
@@ -88,7 +115,7 @@ export function NoteTags({ tags, onTag, className }: { tags: string[]; onTag?(t:
 
 // ---------- the panel ----------
 
-export function Notes({ resourceKey, resourceName, env }: { resourceKey: string; resourceName: string; env?: string }) {
+export function Notes({ resourceKey, resourceName, env, drafts }: { resourceKey: string; resourceName: string; env?: string; drafts: NoteDrafts }) {
   const me = useMe().data;
   const { data, error, isLoading, mutate } = useNotes(resourceKey);
   const { mutate: mutateAll } = useSWRConfig();
@@ -168,7 +195,19 @@ export function Notes({ resourceKey, resourceName, env }: { resourceKey: string;
   const state = isLoading ? "loading" : error && !data ? "error" : notes.length ? "list" : "empty";
   return (
     <section aria-label={`Notes on ${resourceName || resourceKey}`} className="mx-auto w-full max-w-3xl space-y-4">
-      <NoteEditor key="new" label={`New note on ${resourceName || "this resource"}`} submitLabel="Add note" tagsInUse={tagsInUse} disabledWhy={disabledWhy} onSubmit={create} clearOnSubmit />
+      <NoteEditor
+        label={`New note on ${resourceName || "this resource"}`}
+        submitLabel="Add note"
+        draft={drafts.get("new") ?? BLANK}
+        onDraft={(d) => drafts.set("new", d)}
+        tagsInUse={tagsInUse}
+        disabledWhy={disabledWhy}
+        // The note shows in the list at once; its text comes back when the server refuses it.
+        onSubmit={async (d) => {
+          drafts.set("new", null);
+          if (!(await create(d))) drafts.putBack("new", d);
+        }}
+      />
       <Swap id={state}>
         {state === "loading" ? (
           <div className="space-y-2">{[0, 1].map((i) => <Skeleton key={i} className="h-20 rounded-2xl" />)}</div>
@@ -181,7 +220,7 @@ export function Notes({ resourceKey, resourceName, env }: { resourceKey: string;
             <AnimatePresence initial={false}>
               {notes.map((n) => (
                 <motion.li key={n.id} layout="position" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0, transition: enter }} exit={{ opacity: 0, transition: exit }}>
-                  <NoteItem n={n} me={me?.user.email} canEdit={mine(n)} tagsInUse={tagsInUse} onUpdate={update} onDelete={remove} />
+                  <NoteItem n={n} me={me?.user.email} canEdit={mine(n)} drafts={drafts} tagsInUse={tagsInUse} onUpdate={update} onDelete={remove} />
                 </motion.li>
               ))}
             </AnimatePresence>
@@ -198,10 +237,11 @@ export function Notes({ resourceKey, resourceName, env }: { resourceKey: string;
   );
 }
 
-function NoteItem({ n, me, canEdit, tagsInUse, onUpdate, onDelete }: { n: Note; me?: string; canEdit: boolean; tagsInUse: TagCount[]; onUpdate(n: Note, p: NotePatch): Promise<boolean>; onDelete(n: Note): void }) {
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState<Draft | null>(null); // what was typed, when a save failed
+function NoteItem({ n, me, canEdit, drafts, tagsInUse, onUpdate, onDelete }: { n: Note; me?: string; canEdit: boolean; drafts: NoteDrafts; tagsInUse: TagCount[]; onUpdate(n: Note, p: NotePatch): Promise<boolean>; onDelete(n: Note): void }) {
+  const draft = drafts.get(n.id); // set while it is being edited
+  const saved: Draft = { body: n.body, tags: n.tags, pinned: n.pinned };
   const [expanded, setExpanded] = useState(false);
+  const discard = useDiscard();
   const pending = n.id.startsWith("tmp-");
   const long = n.body.length > 700 || n.body.split("\n").length > 10;
   const you = !!me && sameAuthor(n.author, me);
@@ -223,18 +263,16 @@ function NoteItem({ n, me, canEdit, tagsInUse, onUpdate, onDelete }: { n: Note; 
               <Loader2 className="size-3 animate-spin" aria-hidden /> saving…
             </span>
           ) : (
-            <span title={stamp(n.createdAt)}>
-              <TimeAgo at={n.createdAt} />
-            </span>
+            <TimeAgo at={n.createdAt} />
           )}
           {isEdited(n) && <span title={`edited ${stamp(n.updatedAt)}`}>· edited</span>}
         </div>
-        {canEdit && !editing && !pending && (
+        {canEdit && !draft && !pending && (
           <div className="-my-1 -mr-2 flex flex-none items-center transition-opacity duration-150 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 pointer-coarse:opacity-100">
             <IconButton label={n.pinned ? "Unpin note" : "Pin to the top"} aria-pressed={n.pinned} onClick={() => onUpdate(n, { pinned: !n.pinned })}>
               {n.pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
             </IconButton>
-            <IconButton label="Edit note" onClick={() => setEditing(true)}>
+            <IconButton label="Edit note" onClick={() => drafts.set(n.id, saved, saved)}>
               <Pencil className="size-3.5" />
             </IconButton>
             <IconButton label="Delete note" onClick={() => onDelete(n)} className="enabled:hover:!text-down">
@@ -243,26 +281,20 @@ function NoteItem({ n, me, canEdit, tagsInUse, onUpdate, onDelete }: { n: Note; 
           </div>
         )}
       </header>
-      {editing ? (
+      {draft ? (
         <div className="mt-2">
           <NoteEditor
             label="Edit note"
             submitLabel="Save"
-            base={{ body: n.body, tags: n.tags, pinned: n.pinned }}
-            initial={draft ?? undefined}
+            saved={saved}
+            draft={draft}
+            onDraft={(d) => drafts.set(n.id, d)}
             tagsInUse={tagsInUse}
             autoFocus
-            hidePin
-            onCancel={() => {
-              setDraft(null);
-              setEditing(false);
-            }}
+            onCancel={() => discard(drafts.dirty(n.id) ? "your changes to this note" : undefined, () => drafts.set(n.id, null))}
             onSubmit={async (d) => {
-              setEditing(false); // optimistic: the list shows the new text at once, and rolls back on error
-              const ok = await onUpdate(n, { body: d.body, tags: d.tags });
-              setDraft(ok ? null : d);
-              if (!ok) setEditing(true);
-              return ok;
+              drafts.set(n.id, null); // optimistic: the list shows the new text at once, and rolls back on error
+              if (!(await onUpdate(n, { body: d.body, tags: d.tags }))) drafts.putBack(n.id, d, saved);
             }}
           />
         </div>
@@ -286,50 +318,34 @@ function NoteItem({ n, me, canEdit, tagsInUse, onUpdate, onDelete }: { n: Note; 
 const FIELD =
   "w-full rounded-lg border border-line bg-panel-2 text-[14px] text-fg outline-none transition-[border-color,box-shadow] duration-200 placeholder:text-fg-3 hover:border-line-strong focus:border-accent/70 focus:shadow-[0_0_0_3px_var(--accent-soft)] disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:border-line";
 
-// `base` is the saved note when editing (Save stays off until something differs); `initial` what the form starts with.
-function NoteEditor({ label, submitLabel, base, initial = base, tagsInUse, disabledWhy, autoFocus, hidePin, clearOnSubmit, onSubmit, onCancel }: {
+// `saved` is the note being edited (Save stays off until something differs); a new note has none, and can be pinned.
+function NoteEditor({ label, submitLabel, saved, draft, onDraft, tagsInUse, disabledWhy, autoFocus, onSubmit, onCancel }: {
   label: string;
   submitLabel: string;
-  base?: Draft;
-  initial?: Draft;
+  saved?: Draft;
+  draft: Draft;
+  onDraft(d: Draft): void;
   tagsInUse: TagCount[];
   disabledWhy?: string;
   autoFocus?: boolean;
-  hidePin?: boolean;
-  clearOnSubmit?: boolean;
-  onSubmit(d: Draft): Promise<boolean>;
+  onSubmit(d: Draft): Promise<void>;
   onCancel?(): void;
 }) {
-  const [body, setBody] = useState(initial?.body ?? "");
-  const [tags, setTags] = useState<string[]>(initial?.tags ?? []);
-  const [pinned, setPinned] = useState(initial?.pinned ?? false);
+  const { body, tags, pinned } = draft;
   const [busy, setBusy] = useState(false);
   const area = useRef<HTMLTextAreaElement>(null);
   const id = useId();
   const disabled = !!disabledWhy;
   const len = body.trim().length;
   const over = len > NOTE_LIMITS.body;
-  const unchanged = !!base && body.trim() === base.body && tags.join() === base.tags.join();
-  const valid = len > 0 && !over && !busy && !disabled && !unchanged;
+  const valid = len > 0 && !over && !busy && !disabled && (!saved || changed(draft, saved));
 
   async function submit() {
     if (!valid) return;
-    const draft = { body, tags, pinned };
     setBusy(true);
-    if (clearOnSubmit) {
-      // Optimistic: the note shows in the list at once; the text comes back if the server refuses it.
-      setBody("");
-      setTags([]);
-      setPinned(false);
-    }
-    const ok = await onSubmit(draft);
+    await onSubmit(draft);
     setBusy(false);
-    if (!ok && clearOnSubmit) {
-      setBody((b) => b || draft.body);
-      setTags((t) => (t.length ? t : draft.tags));
-      setPinned(draft.pinned);
-    }
-    if (clearOnSubmit) area.current?.focus();
+    area.current?.focus();
   }
 
   useEffect(() => {
@@ -344,7 +360,8 @@ function NoteEditor({ label, submitLabel, base, initial = base, tagsInUse, disab
       e.preventDefault();
       submit();
     } else if (e.key === "Escape") {
-      // Keep the surrounding panel open: Esc cancels an edit, or just leaves a half-written note.
+      // Keep the surrounding panel open: Esc cancels an edit (onCancel asks when it changed something), or just leaves
+      // a half-written note.
       if (onCancel) {
         e.stopPropagation();
         onCancel();
@@ -362,7 +379,7 @@ function NoteEditor({ label, submitLabel, base, initial = base, tagsInUse, disab
         e.preventDefault();
         submit();
       }}
-      className={cx("space-y-2", !base && "rounded-2xl border border-line bg-panel p-3 shadow-card")}
+      className={cx("space-y-2", !saved && "rounded-2xl border border-line bg-panel p-3 shadow-card")}
     >
       <label htmlFor={`${id}-body`} className="sr-only">
         {label}
@@ -371,7 +388,7 @@ function NoteEditor({ label, submitLabel, base, initial = base, tagsInUse, disab
         id={`${id}-body`}
         ref={area}
         value={body}
-        onChange={(e) => setBody(e.target.value)}
+        onChange={(e) => onDraft({ ...draft, body: e.target.value })}
         onKeyDown={onKey}
         disabled={disabled}
         rows={3}
@@ -381,14 +398,14 @@ function NoteEditor({ label, submitLabel, base, initial = base, tagsInUse, disab
         aria-invalid={over || undefined}
         className={cx(FIELD, "block max-h-[50vh] min-h-[84px] resize-y px-3 py-2 leading-relaxed [field-sizing:content]", over && "!border-down/60")}
       />
-      <TagInput id={`${id}-tags`} tags={tags} setTags={setTags} all={tagsInUse} disabled={disabled} />
+      <TagInput id={`${id}-tags`} tags={tags} setTags={(t) => onDraft({ ...draft, tags: t })} all={tagsInUse} disabled={disabled} />
       <div className="flex flex-wrap items-center gap-2">
-        {!hidePin && (
+        {!saved && (
           <button
             type="button"
             aria-pressed={pinned}
             disabled={disabled}
-            onClick={() => setPinned((p) => !p)}
+            onClick={() => onDraft({ ...draft, pinned: !pinned })}
             className={cx(
               "press inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium pointer-coarse:h-10 disabled:opacity-45",
               pinned ? "border-accent/40 bg-accent-soft text-accent" : "border-line text-fg-3 enabled:hover:border-line-strong enabled:hover:text-fg",

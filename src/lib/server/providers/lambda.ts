@@ -32,12 +32,13 @@ import {
   type RawMapping,
 } from "../../inventory/serverless-lambda.ts";
 import type { Resource, ResourceDetail } from "../../inventory/types.ts";
+import { lastMinutes } from "../../metric-window.ts";
 import type { JsonSchema } from "../ops/types.ts";
 import {
   simConcurrency, simDeploy, simDestinations, simFn, simFunctionConfiguration, simInvoke, simListFunctions, simMappings, simPublish, simReserved, simSetEnv,
   simTags, simUpdateAlias, simUrl,
 } from "./mock/lambda.ts";
-import { HOUR, series } from "./mock/serverless-sim.ts";
+import { series } from "./mock/serverless-sim.ts";
 import { budget, conflict, enrich, invalid, own, paged, perRegion, sdkConfig, simDelay, softly, t } from "./serverless-util.ts";
 import type { ActionContext, Provider, ProviderAction, ProviderContext } from "./types.ts";
 
@@ -169,7 +170,7 @@ interface DetailInput {
   aliases: RawAlias[];
   mappings: RawMapping[];
   triggers: { principal: string; source?: string }[];
-  metrics?: { errors: [number, number][]; throttles: [number, number][]; invocations: [number, number][] };
+  metrics?: Record<"errors" | "throttles" | "invocations" | "duration", [number, number][]>; // five-minute points
 }
 
 const short = (sha?: string) => (sha ? `${sha.slice(0, 12)}…` : "—");
@@ -188,7 +189,7 @@ function statusRows(d: DetailInput): ResourceDetail["sections"][number] {
       { label: "Exists", value: f ? "yes" : "not found — it may have been deleted" },
       { label: P.deploy, value: f ? deployLabel({ ...f, deployState: "ok" }) + (f.StateReason && f.State !== "Active" ? ` — ${clip(f.StateReason, 160)}` : f.LastUpdateStatusReason && f.LastUpdateStatus === "Failed" ? ` — ${clip(f.LastUpdateStatusReason, 160)}` : "") : "not read" },
       {
-        label: "Runtime health (last 3 hours)",
+        label: "Runtime health (last 6 hours)",
         value: !d.metrics ? "not read (CloudWatch metrics)" : !inv && !thr ? "no invocations" : `${fmtCount(err)} errors in ${plural(inv, "invocation")}${inv ? ` (${+((err / inv) * 100).toFixed(2)} %)` : ""} · ${fmtCount(thr)} throttled`,
       },
     ],
@@ -249,22 +250,27 @@ function buildDetail(key: string, d: DetailInput, now: number): ResourceDetail {
     key,
     sections,
     metrics: d.metrics ? [
+      { id: "invocations", label: "Invocations (5 min)", points: d.metrics.invocations },
       { id: "errors", label: "Errors (5 min)", points: d.metrics.errors },
+      { id: "duration", label: "Duration p95", unit: "ms", points: d.metrics.duration },
       { id: "throttles", label: "Throttles (5 min)", points: d.metrics.throttles },
     ] : undefined,
   };
 }
 
-async function errorMetrics(region: string, name: string, ctx: ProviderContext): Promise<DetailInput["metrics"]> {
-  const end = new Date();
-  const start = new Date(end.getTime() - 3 * HOUR);
-  const q = (id: string, metric: string) => ({ Id: id, MetricStat: { Metric: { Namespace: "AWS/Lambda", MetricName: metric, Dimensions: [{ Name: "FunctionName", Value: name }] }, Period: 300, Stat: "Sum" } });
-  const r = await cloudwatch(region).send(new GetMetricDataCommand({ StartTime: start, EndTime: end, ScanBy: "TimestampAscending", MetricDataQueries: [q("errors", "Errors"), q("throttles", "Throttles"), q("invocations", "Invocations")] }), t(ctx));
+// The last six hours in five-minute buckets, like the other panels (charts.ts).
+async function runtimeMetrics(region: string, name: string, ctx: ProviderContext): Promise<DetailInput["metrics"]> {
+  const w = lastMinutes(360);
+  const q = (id: string, metric: string, stat = "Sum") => ({ Id: id, MetricStat: { Metric: { Namespace: "AWS/Lambda", MetricName: metric, Dimensions: [{ Name: "FunctionName", Value: name }] }, Period: w.period, Stat: stat } });
+  const r = await cloudwatch(region).send(new GetMetricDataCommand({
+    StartTime: new Date(w.start), EndTime: new Date(w.end), ScanBy: "TimestampAscending",
+    MetricDataQueries: [q("errors", "Errors"), q("throttles", "Throttles"), q("invocations", "Invocations"), q("duration", "Duration", "p95")],
+  }), t(ctx));
   const pts = (id: string): [number, number][] => {
     const m = r.MetricDataResults?.find((x) => x.Id === id);
     return (m?.Timestamps ?? []).map((ts, i) => [ts.getTime(), m?.Values?.[i] ?? 0]);
   };
-  return { errors: pts("errors"), throttles: pts("throttles"), invocations: pts("invocations") };
+  return { errors: pts("errors"), throttles: pts("throttles"), invocations: pts("invocations"), duration: pts("duration") };
 }
 
 async function allVersions(c: LambdaClient, FunctionName: string, ctx?: { signal?: AbortSignal }): Promise<FunctionConfiguration[]> {
@@ -299,7 +305,7 @@ async function realDetail(r: Resource, ctx: ProviderContext): Promise<ResourceDe
     softly(ctx, "lambda aliases")(() => allAliases(c, FunctionName, ctx)),
     softly(ctx, "lambda event source mappings")(() => c.send(new ListEventSourceMappingsCommand({ FunctionName, MaxItems: 100 }), t(ctx))),
     softly(ctx, "lambda resource policy")(() => c.send(new GetPolicyCommand({ FunctionName }), t(ctx))),
-    softly(ctx, "lambda metrics")(() => errorMetrics(region, FunctionName, ctx)),
+    softly(ctx, "lambda metrics")(() => runtimeMetrics(region, FunctionName, ctx)),
     softly(ctx, "lambda reserved concurrency")(() => c.send(new GetFunctionConcurrencyCommand({ FunctionName }), t(ctx))),
   ]);
   return buildDetail(r.key, {
@@ -317,7 +323,7 @@ function mockDetail(r: Resource): ResourceDetail {
   const f = simFn(r.key);
   if (!f) return { key: r.key, sections: [{ title: "Not found", note: "This function no longer exists in the simulated account." }] };
   const now = Date.now();
-  const inv = series(`${r.key}:inv`, now, 36, 300_000, f.rate / 12);
+  const inv = series(`${r.key}:inv`, now, 72, 300_000, f.rate / 12);
   const errors = inv.map(([ts, v], i) => [ts, Math.round(v * f.errorShare * (1 + ((i * 7) % 5)))] as [number, number]);
   const throttles = inv.map(([ts]) => [ts, f.reserved === 0 ? 3 : 0] as [number, number]);
   return buildDetail(r.key, {
@@ -327,7 +333,7 @@ function mockDetail(r: Resource): ResourceDetail {
     aliases: f.aliases,
     mappings: simMappings().filter((m) => m.FunctionArn && lambdaBase(m.FunctionArn) === r.key),
     triggers: f.triggers,
-    metrics: { invocations: inv, errors, throttles },
+    metrics: { invocations: inv, errors, throttles, duration: series(`${r.key}:duration`, now, 72, 300_000, 180) },
   }, now);
 }
 

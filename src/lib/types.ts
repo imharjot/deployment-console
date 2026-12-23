@@ -1,5 +1,7 @@
 // Shared types. Raw* shapes are what a Cloud source returns (AWS or mock); *View shapes are what the UI renders.
 import type { Freshness } from "./freshness.ts";
+import type { MetricWindow } from "./metric-window.ts";
+import type { RevisionDiff } from "./revision-diff.ts";
 export type { Completeness, EvidenceState, Freshness } from "./freshness.ts";
 
 // Environments are discovered (one per ECS cluster, or as mapped in console.config.json), so any slug is valid here.
@@ -49,6 +51,9 @@ export interface RawTask {
   startedAt?: number;
   stoppedAt?: number;
   stoppedReason?: string;
+  stopCode?: string; // EssentialContainerExited | ServiceSchedulerInitiated | UserInitiated | TaskFailedToStart …
+  containerReason?: string; // the container's own ("OutOfMemoryError: …"), which the task's reason leaves out
+  startedBy?: string; // the deployment that started it ("ecs-svc/123")
   exitCode?: number;
   cpu?: string;
   memory?: string;
@@ -77,8 +82,12 @@ export interface RawContainer {
   logGroup?: string; // awslogs driver only
   logRegion?: string; // awslogs-region, when the group lives in another region than the service
   logStreamPrefix?: string; // streams are "<prefix>/<container>/<task-id>"
+  logDriver?: string; // when it isn't awslogs: where its output goes instead
   healthcheck?: string; // its health check command, when it has one
   envHosts: { host: string; port?: number; via: string }[]; // hostnames named in environment values (never the values)
+  cpu?: number; // its own CPU units, memory limit and reservation (MiB), when it has them
+  memory?: number;
+  memoryReservation?: number;
 }
 
 export interface RawTaskDef {
@@ -87,7 +96,8 @@ export interface RawTaskDef {
   revision: number;
   image: string;
   cpu?: string;
-  memory?: string;
+  memory?: string; // the task's, or the main container's own limit when the task sets none
+  memoryLimit?: number; // the main container's own hard limit (MiB); unset = it may use all the task has
   memoryReservation?: number;
   arch?: "arm64"; // runtimePlatform.cpuArchitecture ARM64 (Graviton); unset = x86_64 — Fargate prices differ
   networkMode?: string;
@@ -115,7 +125,10 @@ export interface RawService {
   tasks: RawTask[];
   taskDef: RawTaskDef | null;
   targetGroupArns: string[];
+  servedBy?: Record<string, { container: string; port: number }>; // target group ARN → the container behind it
   circuitBreaker: boolean;
+  minHealthyPercent?: number; // share of `desired` ECS keeps running through a rollout; 0 = it may stop every old task first
+  circuitBreakerRollback?: boolean; // false = it stops a failing rollout but doesn't go back to the last good one
   createdAt?: number;
   tags: Record<string, string>;
   securityGroups: string[]; // awsvpc services only
@@ -243,7 +256,10 @@ export interface RawRevision {
   image: string;
   registeredAt?: number;
   status: "ACTIVE" | "INACTIVE";
-  containers?: { name: string; image: string; essential?: boolean }[]; // every container, for image checks (R24)
+  cpu?: string;
+  memory?: string;
+  containers?: { name: string; image: string; essential?: boolean; cpu?: number; memory?: number; memoryReservation?: number }[]; // every container, for image checks and what a switch changes
+  older?: true; // on the last of a cut list: the family has older ones
 }
 
 export interface RawEvent {
@@ -276,6 +292,8 @@ export interface Signals {
 export interface Derived {
   state: State;
   reasons: string[];
+  serving?: false; // DEPLOYING with nothing answering: expected, but not good uptime
+  signals?: ResourceSignal[]; // what stands beside the state: a rollout that failed and is over
 }
 
 // ---------- views ----------
@@ -284,7 +302,8 @@ export type EditKind = "desired" | "revision" | "power";
 
 export interface PropertyItem {
   label: string;
-  value: string;
+  value: string; // may be empty when `at` says it all
+  at?: number; // a moment that belongs after the value; the browser writes it in the viewer's time zone
   mono?: boolean;
   copy?: boolean;
   href?: string;
@@ -336,7 +355,10 @@ export interface ResourceView {
   commit?: CommitInfo;
   behindBy?: number;
   stats: { label: string; value: string }[];
-  spark?: number[]; // cpu % last hour, for cards
+  trends?: Trend[]; // the live numbers of its card, each with the last hour behind it
+  signals?: ResourceSignal[]; // what else says something is wrong with it, whatever its state
+  deployedAt?: number; // services: when the current deployment finished (not while one runs)
+  runningSince?: number; // services: when the oldest running task started
   properties: PropertyGroup[];
   actions: ActionSpec[];
   tabs: ("overview" | "revisions" | "variables" | "events" | "logs" | "metrics" | "containers")[];
@@ -350,6 +372,35 @@ export interface ResourceView {
   operations?: OperationNote[]; // recent console changes to this resource, newest first, with their verification
   placed?: string[]; // boxes: keys of the services with tasks on this host (its Containers tab)
   maybePlaced?: string[]; // boxes: services whose tasks' hosts weren't read — they may run here
+}
+
+export interface Trend {
+  label: string; // "CPU"
+  value: string; // "2%"
+  points: number[];
+}
+
+// A firing CloudWatch alarm on a resource, or requests to it that fail.
+export interface ResourceSignal {
+  source: "alarm" | "requests" | "rollout"; // rollout: the last one failed, and what runs now is judged without it
+  text: string;
+  since?: number; // when an alarm began to fire, or the rollout failed
+}
+
+// Something that needs a look, one per resource (GET /api/issues). `state` UNKNOWN: the console couldn't tell.
+export interface Issue {
+  env: EnvName; // "" for an alarm that watches nothing in any environment, and for regions that couldn't be read
+  envLabel: string;
+  protected: boolean;
+  key: string;
+  kind: string; // a resource's kind; "env" (the whole environment wasn't checked), "alarm" or "region"
+  name: string;
+  state: State;
+  source: "state" | ResourceSignal["source"]; // what raised it; its other reasons follow
+  reasons: string[];
+  since?: number; // when it began, if the console or CloudWatch saw that
+  seenSince?: number; // otherwise: at least since then
+  href?: string; // where it opens, when that isn't the resource's panel
 }
 
 // A console change and how far its outcome is known: accepted = AWS accepted it and the sampler is verifying.
@@ -369,7 +420,8 @@ export type ServiceView = ResourceView;
 export interface UptimeView {
   pct: number | null; // share of samples that were UP or intentionally stopped; null = no samples yet
   bars: (State | null)[]; // oldest → newest buckets
-  since?: number; // when the current state began, if seen
+  since?: number; // when the current state began, only if the console watched it change
+  seenSince?: number; // otherwise: it has been in this state at least since the console first looked
   windowMs: number;
   coveredMs: number;
   basis?: string; // what the percentage measures (operational state over observed time, not customer availability)
@@ -396,7 +448,7 @@ export interface TopoEdge {
   label: string;
   kind: EdgeKind;
   source: string; // where this dependency is documented
-  rate?: { value: number; unit: string }; // measured traffic, only where a real metric exists
+  rate?: { value: number; unit: string; from: number; to: number }; // measured over that window traffic, only where a real metric exists
 }
 
 export interface EnvOverview {
@@ -430,6 +482,8 @@ export interface RevisionView {
   digest?: string; // image digest when known (F68)
   mutableTag?: boolean; // the image is referenced by a tag that can move (latest, v1.2) rather than a sha or digest
   mutableTagWhy?: string;
+  diff?: RevisionDiff; // what a switch to it would change; not on the live one
+  older?: true; // on the last one listed: there are older ones, which aren't
 }
 
 export interface MetricSeries {
@@ -437,6 +491,8 @@ export interface MetricSeries {
   label: string;
   unit: string;
   points: [number, number][]; // [ts, value]
+  peak?: [number, number][]; // the highest sample of each bucket, for an averaged gauge
+  window?: MetricWindow; // what was asked for: the chart's time axis and bucket size
 }
 
 // ---------- CI ----------
@@ -474,6 +530,7 @@ export interface CiRun {
   conclusion: string | null;
   attempt: number;
   createdAt: string;
+  startedAt?: string; // when this attempt began; createdAt stays with the first attempt
   updatedAt: string;
   url: string;
   workflowPath?: string; // ".github/workflows/deploy.yml" — binds a run to a deployment target (R03)
@@ -499,7 +556,85 @@ export interface TestReport {
 
 // ---------- logs ----------
 
-export type LogLine = [ts: number, stream: number, message: string];
+// `source` is an index into the page's `sources`.
+export type LogLine = [ts: number, source: number, message: string];
+
+// Where lines come from: one log stream. The server says it, because names can't be guessed from the stream: two services
+// can both call their container "app".
+export interface LogSource {
+  service: string; // service id; "a, b" when two services write to the same place; the group's name for a log group opened on its own
+  container?: string;
+  task?: string; // ECS task id
+  group: string;
+  stream: string;
+}
+
+// Why a service's lines (or some of them) are not in a page. The other services' lines still are.
+export interface LogProblem {
+  service: string;
+  container?: string;
+  message: string;
+}
+
+export interface LogWindow {
+  from: number; // ms, inclusive
+  to: number; // ms, inclusive
+}
+
+// A query CloudWatch is still working on: ask again with the same filter and the page's `window`.
+export interface LogPending {
+  elapsedMs: number; // since CloudWatch has it, or since it was asked for while `queued`
+  queued?: boolean; // the console runs as many searches as it may; this one waits its turn
+  scannedRecords?: number;
+  scannedBytes?: number;
+}
+
+// One page of log lines, from every reader (live, range, older).
+export interface LogPage {
+  lines: LogLine[]; // oldest first; every millisecond in it is whole, so pages can be merged by stream, time, text and copy
+  sources: LogSource[];
+  window: LogWindow; // what was asked for, as fixed moments
+  covered: LogWindow; // the part this page holds completely (services in `problems` aside)
+  complete: boolean; // nothing older in the window, and no service is missing from it
+  older: string | null; // GET /api/logs/older?cursor=; null = the start of the window (or of what CloudWatch keeps)
+  cursor: string | null; // live only: GET /api/logs/tail?cursor= for what comes next
+  problems: LogProblem[];
+  quiet: { service: string; container?: string; lastAt?: number }[]; // no line in `covered`; lastAt: its newest one before that
+  kept?: LogRetention[]; // a range: the services whose log group has already deleted the lines of its beginning
+  searching?: { service: string; container?: string }[]; // nothing found yet and not all of it looked at: `older` goes on
+  matched?: number; // lines in the whole window that match, when CloudWatch counted them
+  note?: string; // what the reader should know about the result ("Chosen by level: …")
+  pending?: LogPending; // no lines yet
+  scannedBytes?: number; // what a range query read (billed)
+  more?: boolean; // live: lines are waiting, ask again at once
+  gap?: LogWindow; // live: lines of these moments were not read (the page was away too long)
+  everyMs?: number; // live: how far apart the reads of the slowest service are, when more than 5 s
+}
+
+// How far back a service's log group goes: nothing older than `from` is kept.
+export interface LogRetention {
+  service: string;
+  container?: string;
+  days: number;
+  from: number;
+}
+
+// The lines around one line.
+export interface LogContext extends LogPage {
+  anchor: number | null; // index of the exact line in `lines`; null on a further page, or when it is gone
+  newer: string | null; // GET /api/logs/context?cursor=, like `older`
+}
+
+export interface LogHistogram {
+  window: LogWindow;
+  binMs: number;
+  bins: [start: number, counts: number[]][]; // counts by level 0–6 (loglevel.ts); every bar of the window, empty ones too
+  matched: number;
+  problems: LogProblem[];
+  note?: string;
+  pending?: LogPending;
+  scannedBytes?: number;
+}
 
 export interface InsightsResult {
   status: "Scheduled" | "Running" | "Complete" | "Failed" | "Cancelled" | "Timeout" | "Unknown";
@@ -510,7 +645,7 @@ export interface InsightsResult {
 export interface ActivityItem {
   id: string;
   at: number;
-  kind: "ci" | "deploy" | "ecs" | "action";
+  kind: "deploy" | "problem" | "action" | "ci" | "ecs"; // deploy includes rollbacks; ecs = one raw event, only on request
   tone: "ok" | "bad" | "warn" | "info";
   title: string;
   detail?: string;
@@ -518,6 +653,19 @@ export interface ActivityItem {
   env?: EnvName;
   url?: string;
   user?: string;
+  events?: RawEvent[]; // what ECS said about it, oldest first
+}
+
+// One environment's changes in a time range, newest first (GET /api/activity).
+export interface ActivityFeed {
+  env: EnvName;
+  from: number;
+  to: number;
+  items: ActivityItem[];
+  omitted: number; // older items in the range that were left out
+  history: { service: string; since: number }[]; // services whose ECS events are missing before this moment in the range
+  hint?: string; // why there are no commits or CI runs, when GitHub isn't connected
+  freshness: Freshness; // partial, with the reasons, when a source couldn't be read
 }
 
 export interface ReleaseCommit {
@@ -532,8 +680,20 @@ export interface ReleaseStage {
   label: string;
   protected: boolean;
   sha?: string;
+  tag?: string; // the image's tag, when it carries no commit
   revision?: number;
   state: State;
+  deployedAt?: number; // when the deployment it runs finished; when it began, if that is all that is known
+}
+
+// One deployment in a service's recent history on the Releases page.
+export interface ReleaseDeploy {
+  id: string;
+  at: number;
+  title: string; // "Deployed · revision 60 · 1a2b3c4"
+  detail?: string;
+  tone: "ok" | "bad" | "warn" | "info";
+  url?: string;
 }
 
 // One hop in the promotion chain (envs in order): what `to` would get if it took what `from` runs.
@@ -555,13 +715,25 @@ export interface ReleaseView {
   repo?: string;
   stages: ReleaseStage[]; // envs where the service runs, in promotion order
   steps: ReleaseStep[]; // consecutive pairs of stages
+  recent?: ReleaseDeploy[]; // the last deployments, for a service that runs in one environment only: nothing to compare
   note?: string;
+}
+
+// GET /api/releases.
+export interface ReleasesView {
+  items: ReleaseView[];
+  unread: string[]; // environments (or regions) that couldn't be read: whether a service runs there is unknown
+  freshness: Freshness; // partial, with the reasons, when something couldn't be read
 }
 
 export interface ObsSeries {
   id: string;
   label: string;
   points: [number, number][];
+  peak?: [number, number][]; // the highest sample of each bucket, for an averaged gauge
+  window?: { label: string; value: number; count?: boolean }[]; // what the line comes to over the whole window ("avg", "max", "p99", "total")
+  resource?: string; // whose it is: "service:api", "database:acme-db"
+  hue?: number; // its place in the palette, when that must not follow from its place in this chart
 }
 
 export interface ObsChart {
@@ -569,35 +741,62 @@ export interface ObsChart {
   title: string;
   unit: string;
   series: ObsSeries[];
-  note?: string;
+  note?: string; // shown instead of an empty chart
   stepSec?: number; // bucket width; Sum values are normalised per displayed unit (F70)
 }
 
-export interface PerfTiles {
-  rps: number | null;
-  avg: number | null;
-  p50: number | null;
-  p90: number | null;
-  p99: number | null;
+export type LatencyKey = "avg" | "p50" | "p90" | "p95" | "p99";
+export type ElbError = "500" | "502" | "503" | "504" | "other"; // what a load balancer answers itself
+
+// Requests over the whole window: everything's, or one target's.
+export interface PerfRow extends Record<LatencyKey, number | null> { // latency in ms; null = no requests
+  id: string;
+  label: string;
+  resource?: string; // "service:api"
+  requests: number;
+  rps: number | null; // mean over the window
+  peakRps: number | null; // the busiest bucket's
+  errors5xx: number; // everything's row includes the load balancer's own
+  elb5xx?: number; // the load balancer's own part of errors5xx
   errPct: number | null;
-  requests: number | null; // total in the window
-  errors5xx?: number | null;
-  rejected?: number | null; // ELB 503s: requests the load balancer could not route
+  errors4xx?: number; // absent = not measured (access logs)
+  err4xxPct?: number | null; // of the requests and those the load balancer refused itself; absent with errors4xx
 }
 
 export interface Performance {
   env: EnvName;
-  minutes: number;
+  window: MetricWindow;
+  since?: number; // the access log goes back no further: every number starts at this bucket, not with the window
   source: "alb" | "access-logs" | "none";
   note?: string;
-  scopes: { id: string; label: string }[]; // "all" first, then services
-  rps: ObsChart; // one series per service + "Total"
-  latency: Record<string, ObsChart>; // per scope: avg, p50, p90, p99 (ms)
-  errors: ObsChart; // 5xx share of requests, % per service + total
-  tiles: Record<string, PerfTiles>; // last ~5 minutes per scope
-  rejected?: ObsChart;
-  stepSec?: number;
+  latencyOf: "window" | "worst-bucket"; // what the rows' percentiles are: of all requests in the window, or its worst bucket's
+  total: PerfRow;
+  targets: PerfRow[]; // one per container and port behind a load balancer, or per host in the access log
+  requests: ObsChart; // rps per target, and the total
+  latency: Record<LatencyKey, ObsChart>; // one line per target
+  errors: ObsChart; // 5xx per bucket: targets', then the load balancer's own by code
+  clientErrors?: ObsChart; // 4xx per bucket
   freshness?: Freshness;
+}
+
+// One resource's requests over the last hour, as a row of the Overview shows them; null = no requests.
+export interface ResourceRequests {
+  perMin: number | null; // mean
+  errPct: number | null;
+  errors: number; // 5xx answers; the load balancer's row counts its own too
+  elb5xx?: number; // only on the load balancer's row: the 5xx it answered itself (502, 503, 504), which are in no service's count
+  p99: number | null; // ms
+}
+
+// GET /api/overview/requests: one read of the last hour per environment, shared by everyone who has the Overview open.
+export interface OverviewRequests {
+  env: EnvName;
+  window: MetricWindow;
+  source: Performance["source"];
+  latencyOf: Performance["latencyOf"];
+  note?: string;
+  resources: Record<string, ResourceRequests>; // by resource key: "service:api", "loadbalancer:alb"
+  freshness: Freshness;
 }
 
 export interface RawLbTarget {
@@ -645,23 +844,12 @@ export interface RawLb {
 
 export interface Observability {
   env: EnvName;
-  minutes: number;
+  window: MetricWindow;
+  resources: { key: string; label: string; kind: ResourceKind }[]; // what the page can be narrowed to (?r=)
   sections: { title: string; charts: ObsChart[] }[];
-  deploys: { at: number; service: string; sha?: string; title: string; url?: string; source?: "github" | "ecs"; kind?: "deploy" | "rollback" }[];
+  deploys: { at: number; service: string; sha?: string; title: string; url?: string; source?: "github" | "ecs"; kind?: "deploy" | "rollback" | "failed"; revision?: number }[];
   deploysNote?: string;
   freshness?: Freshness;
-}
-
-export interface LogPage {
-  lines: LogLine[];
-  streams: string[];
-  cursor: string | null;
-  older: string | null;
-  truncated?: boolean;
-  note?: string;
-  streamsTailed?: number;
-  streamsTotal?: number;
-  scanned?: number; // FilterLogEvents pages read
 }
 
 // ---------- audit ----------
@@ -682,6 +870,34 @@ export interface AuditEntry {
   region?: string;
   verify?: "verified" | "failed" | null; // the operation's verification (ECS operations): null = AWS accepted, verifying
   verifyDetail?: string;
+}
+
+// One action in the audit log: its intent and result rows as one. running = no result yet, and too soon to expect one;
+// unrecorded = none ever came, so nobody knows whether it took effect.
+export interface AuditOperation {
+  id: string; // the operation's id, else its first row's
+  at: number;
+  endedAt?: number;
+  user: string;
+  env: EnvName;
+  region?: string;
+  target: string;
+  action: string;
+  reason?: string;
+  outcome: "ok" | "error" | "unknown" | "running" | "unrecorded";
+  detail?: string;
+  params: Record<string, unknown>;
+  operationId?: string;
+  verify?: AuditEntry["verify"];
+  verifyDetail?: string;
+  entries: AuditEntry[]; // the rows as they were written, oldest first
+}
+
+// A page of the audit log, newest first (GET /api/audit).
+export interface AuditLogPage {
+  rows: AuditOperation[];
+  next?: string; // the cursor of the page after this one
+  earlier?: number; // nothing more in the range, but the filters match something older: when
 }
 
 // The safe fields of an operation record (listOperations): never params, input hashes or results.

@@ -13,7 +13,7 @@ import { Swap } from "@/components/motion";
 import { useToast } from "@/components/toast";
 import { Chip, Empty, Skeleton, Tabs } from "@/components/ui";
 import { useMe } from "@/components/user-menu";
-import { parseAutomationHash, type AutomationTab } from "@/components/agents/rules";
+import { AUTOMATION_TABS, AUTOMATION_TAB_LABEL, parseAutomationHash, type AutomationTab } from "@/components/agents/rules";
 import { Page, PageHeader } from "../_components/page-frame";
 import { AgentsTab } from "./agents-tab";
 import { ApprovalsTab, refreshApprovals } from "./approvals-tab";
@@ -114,7 +114,7 @@ export default function AutomationPage() {
         actions={
           <>
             {admin && <StopButton />}
-            <Link href="/docs/automation" className="press inline-flex h-9 items-center gap-1.5 rounded-lg border border-line bg-panel px-3.5 text-[14px] font-medium text-fg shadow-card hover:border-line-strong hover:bg-panel-2 max-sm:flex-1 max-sm:justify-center pointer-coarse:h-10">
+            <Link href="/docs/automation" className="press inline-flex h-9 items-center whitespace-nowrap gap-1.5 rounded-lg border border-line bg-panel px-3.5 text-[14px] font-medium text-fg shadow-card hover:border-line-strong hover:bg-panel-2 max-sm:flex-1 max-sm:justify-center pointer-coarse:h-10">
               <BookOpen className="size-4" /> Agents &amp; API docs
             </Link>
           </>
@@ -125,16 +125,11 @@ export default function AutomationPage() {
         id="automation"
         value={tab}
         onChange={select}
-        tabs={[
-          { value: "approvals", label: "Approvals", badge: pending > 0 ? <Chip tone="accent" className="tabular-nums">{pending}</Chip> : undefined },
-          { value: "runs", label: "Runs" },
-          { value: "workflows", label: "Workflows" },
-          { value: "agents", label: "Agents" },
-          { value: "connections", label: "Connections" },
-          { value: "connect", label: "Connect your agent" },
-          { value: "tokens", label: "API tokens" },
-          { value: "operations", label: "Operations" },
-        ]}
+        tabs={AUTOMATION_TABS.map((t) => ({
+          value: t,
+          label: AUTOMATION_TAB_LABEL[t],
+          badge: t === "approvals" && pending > 0 ? <Chip tone="accent" className="tabular-nums">{pending}</Chip> : undefined,
+        }))}
       />
       <Swap id={deciding ? "deciding" : tab}>
         {deciding ? (

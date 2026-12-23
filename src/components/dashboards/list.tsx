@@ -11,10 +11,11 @@ import { useConfirm } from "@/components/confirm";
 import { Modal } from "@/components/motion";
 import { useToast } from "@/components/toast";
 import { Button, Chip, Empty, IconButton, Skeleton, TimeAgo, cx } from "@/components/ui";
-import { WORKSPACE_LIMITS, incidentWidgets, logsHref, viewHref, type Dashboard, type DashboardSummary, type IssueLike, type LogQueryPayload, type SavedItem, type TemplateId, type TemplateInfo, type ViewPayload } from "@/lib/dashboards";
+import { WORKSPACE_LIMITS, incidentWidgets, logsHref, viewHref, type Dashboard, type DashboardSummary, type LogQueryPayload, type SavedItem, type TemplateId, type TemplateInfo, type ViewPayload } from "@/lib/dashboards";
+import { requestEnvs } from "@/lib/incident";
 import { Page, PageHeader, SectionTitle } from "@/app/_components/page-frame";
 import { ShareChip } from "./dashboard-view";
-import { send, useApi, usePrefs, useRefresh } from "./data";
+import { send, useApi, useIssues, usePrefs, useRefresh } from "./data";
 import { WidgetIcon } from "./widgets";
 
 const CARD = "press lift group flex h-full min-w-0 flex-col gap-2 rounded-2xl border border-line bg-panel p-4 shadow-card hover:border-line-strong [--press-scale:0.99]";
@@ -36,7 +37,7 @@ function DashboardCard({ d, home, last }: { d: DashboardSummary; home: boolean; 
     <Link href={`/dashboards/${d.id}`} className={CARD}>
       <span className="flex min-w-0 items-start gap-2">
         <span className="min-w-0 flex-1 truncate text-[16px] font-medium tracking-[-0.01em]">{d.name}</span>
-        {home && <House className="mt-0.5 size-4 flex-none text-up" aria-label="Your home page" />}
+        {home && <House className="mt-0.5 size-4 flex-none text-accent" aria-label="Your home page" />}
       </span>
       {d.description && <span className="line-clamp-2 text-[13.5px] leading-snug text-fg-3">{d.description}</span>}
       <span className="mt-auto flex flex-wrap items-center gap-1.5 pt-1 text-[12.5px] text-fg-3">
@@ -53,12 +54,12 @@ function DashboardCard({ d, home, last }: { d: DashboardSummary; home: boolean; 
 }
 
 function Grid({ children }: { children: ReactNode }) {
-  return <div className="stagger grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{children}</div>;
+  return <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{children}</div>;
 }
 
 const TEMPLATE_ICON: Record<TemplateId, ReactNode> = {
   "team-overview": <Users className="size-4" aria-hidden />,
-  incident: <Siren className="size-4 text-down" aria-hidden />,
+  incident: <Siren className="size-4" aria-hidden />,
 };
 
 function NewDialog({ templates, initial, onClose }: { templates: TemplateInfo[]; initial: TemplateId | "blank"; onClose: () => void }) {
@@ -69,13 +70,13 @@ function NewDialog({ templates, initial, onClose }: { templates: TemplateInfo[];
   const router = useRouter();
   const refresh = useRefresh();
   const { mutate } = useSWRConfig();
-  const issues = useApi<IssueLike[]>(from === "incident" ? "/api/issues" : null, 0);
+  const { issues, envs } = useIssues();
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setErr(null);
     try {
-      const body = from === "blank" ? { name } : { name, template: from, ...(from === "incident" ? { widgets: incidentWidgets(Array.isArray(issues.data) ? issues.data : []) } : {}) };
+      const body = from === "blank" ? { name } : { name, template: from, ...(from === "incident" ? { widgets: incidentWidgets(requestEnvs(issues, envs)) } : {}) };
       const out = await send<{ dashboard: Dashboard }>("POST", "/api/dashboards", body);
       await Promise.all([refresh("/api/dashboards"), mutate("/api/dashboards")]);
       router.push(`/dashboards/${out.dashboard.id}${from === "blank" ? "?edit=1" : ""}`);

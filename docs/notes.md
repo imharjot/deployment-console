@@ -39,7 +39,11 @@ changing its text or tags does.
 - Plain text, up to **10,000 characters**, line breaks kept. Leading and trailing blank space is trimmed.
 - Up to **10 tags**: 1–32 lower-case letters, digits or dashes (`traffic`, `incident-42`). Type a tag and press
   Enter, comma or space; tags already used elsewhere are suggested.
-- **⌘/Ctrl+Enter** saves, **Esc** cancels an edit (or leaves a half-written note without closing the panel).
+- **⌘/Ctrl+Enter** saves. **Esc** cancels an edit, asking first when you changed something; in a new note it only leaves
+  the field, and the text stays.
+- A note you are writing or editing stays while the panel is open, also when you look at another tab (a dot on **Notes**
+  marks it in a service's panel). Closing the panel, opening another resource, following a link, Back and reloading ask
+  before it is lost.
 - Saving is instant on screen; if the server refuses (validation, permissions, limits) the change is rolled back and
   the reason shown.
 

@@ -1,12 +1,17 @@
 "use client";
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { usePathname, useSearchParams } from "next/navigation";
+import { Suspense, createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import useSWR from "swr";
+import { chooseEnv, envParam, ownEnvFilter, type EnvChoice } from "@/lib/env-choice";
 import type { CapabilityView, EnvInfo, EnvName, EnvOverview, State } from "@/lib/types";
 import { ApiError, getJson } from "./api";
 import { savedViewHref } from "./format";
+import { leave } from "./unsaved";
+import { writeSearch } from "./url-state";
 
-// /api/envs adds the sampler's state; `stale` = the sampler hasn't read the env lately (its worst is then UNKNOWN).
-export type EnvListItem = EnvInfo & { worst?: State; summary?: Record<State, number>; sampledAt?: number; stale?: boolean; staleReason?: string };
+// /api/envs adds the newest look at each: when it began, `stale` = nobody has looked lately (its worst is then UNKNOWN),
+// and what that look couldn't read.
+export type EnvListItem = EnvInfo & { worst?: State; summary?: Record<State, number>; sampledAt?: number; stale?: boolean; staleReason?: string; unread?: string[] };
 
 const Ctx = createContext<{ env: EnvName; setEnv: (e: EnvName) => void; missing?: string; dismissMissing: () => void }>({ env: "", setEnv: () => {}, dismissMissing: () => {} });
 const KEY = "console.env";
@@ -56,57 +61,77 @@ export function useEnvList() {
   return useSWR<EnvListItem[]>("/api/envs", envList, { refreshInterval: 15_000, keepPreviousData: true });
 }
 
-// The selected environment is shared by every page; ?env= in a link wins, then the last choice, then the first env.
-// A ?env= that names no environment (renamed, ignored, another console's link) is remembered so the shell can say so
-// instead of silently showing another one (F05).
+// The last choice: this tab's (a reload keeps it, whatever another tab did since), else the browser's.
+function savedEnv(): string | null {
+  try {
+    return sessionStorage.getItem(KEY) ?? localStorage.getItem(KEY);
+  } catch {
+    return null; // storage blocked
+  }
+}
+
+// The selected environment is shared by every page, and ?env= decides it on every navigation (src/lib/env-choice.ts has
+// the rules). It is settled while rendering, so a page never draws, or asks the server, with the environment of the page
+// before it. The prerendered pages have no query: until the browser has it, the children render without an environment.
 export function EnvProvider({ children }: { children: ReactNode }) {
-  const [env, set] = useState<EnvName>("");
-  const [missing, setMissing] = useState<string | undefined>();
+  return (
+    <Suspense fallback={children}>
+      <EnvFromUrl>{children}</EnvFromUrl>
+    </Suspense>
+  );
+}
+
+function EnvFromUrl({ children }: { children: ReactNode }) {
+  const path = usePathname();
+  const url = envParam(path, useSearchParams());
   const envs = useEnvList().data;
+  const [choice, setChoice] = useState<EnvChoice>({ env: "", url: null });
+  const next = chooseEnv(choice, url, envs?.map((e) => e.id) ?? [], savedEnv);
+  if (next !== choice) setChoice(next);
+  const { env, missing } = next;
   useEffect(() => {
-    if (!envs?.length) return;
-    const fromUrl = new URLSearchParams(window.location.search).get("env");
-    let saved: string | null = null;
+    if (!env || missing) return; // a stand-in for a missing environment isn't a choice
     try {
-      saved = localStorage.getItem(KEY);
+      sessionStorage.setItem(KEY, env);
+      localStorage.setItem(KEY, env); // where the next visit starts, also when a link chose it
     } catch {
       /* storage blocked */
     }
-    const ok = (v: string | null) => !!v && envs.some((e) => e.id === v);
-    const pick = ok(env) ? env : ok(fromUrl) ? fromUrl! : ok(saved) ? saved! : envs[0].id;
-    if (pick === env) return;
-    // Browser-only inputs (URL, localStorage) can only be read after hydration, and the list arrives async.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    set(pick);
-    if (!env && fromUrl && !ok(fromUrl)) {
-      setMissing(fromUrl);
-      try {
-        const u = new URL(window.location.href);
-        u.searchParams.set("env", pick);
-        window.history.replaceState(window.history.state, "", u);
-      } catch {
-        /* no history (embedded or sandboxed) */
-      }
-    }
-  }, [envs, env]);
-  const setEnv = useCallback((e: EnvName) => {
-    set(e);
-    setMissing(undefined);
-    try {
-      localStorage.setItem(KEY, e);
-    } catch {
-      /* storage blocked */
-    }
-    const u = new URL(window.location.href);
-    u.searchParams.set("env", e);
-    u.searchParams.delete("r");
-    window.history.replaceState(null, "", u);
-  }, []);
-  const dismissMissing = useCallback(() => setMissing(undefined), []);
-  return <Ctx.Provider value={{ env, setEnv, missing, dismissMissing }}>{children}</Ctx.Provider>;
+  }, [env, missing]);
+  // A ?env= that names no environment (renamed, ignored, its region not answering, another console's link): the shell says
+  // so, and the URL is corrected to what the page shows. The link's resource goes too: it isn't the one with that name
+  // here.
+  useEffect(() => {
+    if (missing && missing === url) writeSearch({ env, r: null, tab: null, line: null });
+  }, [missing, url, env]);
+  const setEnv = useCallback(
+    (e: EnvName) => {
+      const choose = () => setChoice((c) => ({ env: e, url: c.url }));
+      if (ownEnvFilter(path)) return choose(); // the page's ?env= is its own filter: its URL and open panel stay
+      // The open resource, or log line, belongs to the environment it was opened in.
+      leave(() => {
+        choose();
+        writeSearch({ env: e, r: null, tab: null, line: null });
+      });
+    },
+    [path, setChoice],
+  );
+  const dismissMissing = useCallback(() => setChoice(({ env, url }) => ({ env, url })), [setChoice]);
+  const value = useMemo(() => ({ env, setEnv, missing, dismissMissing }), [env, setEnv, missing, dismissMissing]);
+  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 
 export const useEnv = () => useContext(Ctx);
+
+// For a page that shows one environment: puts it in the address when the link there didn't (the sidebar's), so a saved view,
+// a copied link and a reload all name it. `on` = false while the page shows something else (a home dashboard).
+export function useEnvInUrl(on = true) {
+  const { env } = useEnv();
+  const named = !!useSearchParams().get("env");
+  useEffect(() => {
+    if (on && env && !named) writeSearch({ env });
+  }, [on, env, named]);
+}
 
 // Info for one env (protected flag, label, branch). Unknown while loading → treated as protected (fail safe).
 export function useEnvInfo(env: EnvName): EnvListItem | undefined {
@@ -116,12 +141,10 @@ export function useEnvInfo(env: EnvName): EnvListItem | undefined {
 export const overviewKey = (env: EnvName) => (env ? `/api/overview?env=${env}` : null);
 
 // One overview request per env, shared by the canvas, palette and panels (SWR de-dupes by key). Polls every 10 s:
-// only the pages that show an overview call this.
+// only the pages that show an overview call this. Without keepPreviousData: another environment that is still loading has
+// none, where this one's services, with their buttons, would stand under its name.
 export function useOverview(env: EnvName) {
-  return useSWR<EnvOverview>(overviewKey(env), overview, {
-    refreshInterval: 10_000,
-    keepPreviousData: true,
-  });
+  return useSWR<EnvOverview>(overviewKey(env), overview, { refreshInterval: 10_000 });
 }
 
 // The overview if a page already loaded it, never a request of its own (F48): the shell's env dot reads the cache
@@ -146,7 +169,7 @@ async function fetchCapability(url: string): Promise<CapabilityView | null> {
   return v && typeof v.readOnly === "boolean" ? (v as CapabilityView) : null;
 }
 export function useCapability() {
-  return useSWR<CapabilityView | null>("/api/capability", fetchCapability, { refreshInterval: 5 * 60_000, revalidateOnFocus: true, shouldRetryOnError: false }).data ?? undefined;
+  return useSWR<CapabilityView | null>("/api/capability", fetchCapability, { refreshInterval: 5 * 60_000, revalidateOnFocus: true }).data ?? undefined;
 }
 
 // ---------- saved views and dashboards (b-dashboards' APIs; hidden until they exist) ----------

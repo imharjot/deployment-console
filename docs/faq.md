@@ -69,6 +69,13 @@ own.
 
 No, only Amazon ECS (Fargate and EC2 capacity). See [Limitations](limitations.md).
 
+## Which time zone are the times in?
+
+Yours, on a 24-hour clock. Anything from the last day reads as an age ("3h ago"), older moments as "21 Dec 14:02"; point
+at a time to see it in your own zone and in UTC. To see everything in UTC, choose it under **Settings → Interface → Time
+zone** (time-range controls have the same switch): the choice is kept in your browser and applies to every page. Text
+that AWS wrote itself, such as an alarm's reason, stays in UTC.
+
 ## Can an AI agent break production?
 
 An agent uses an API token that acts for the person who created it, never with more than that person's role. A change

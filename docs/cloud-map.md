@@ -13,12 +13,14 @@ Storage → External**. Which services are listed, and the IAM permissions each 
 
 ## Using the map
 
-Open **Cloud map** in the sidebar (or press `g`), the **Cloud map** link on an environment's overview, or ⌘K.
+Open **Resources → Map** (or press `g` twice), the **Cloud map** link beside an environment's own map on the Overview, or ⌘K.
 
 - **Layers.** The flow (edge & DNS, compute, messaging, data, storage, external) is always drawn. Support layers —
   Network, Security & identity, Monitoring & logs, Build & delivery, Other services — are switched on in **Layers**
   (counts per layer; your choice is remembered in this browser, and a link carries it). Other services is on by
-  default: generic resources the console has no dedicated reader for, grouped per lane and AWS service. Hidden rows
+  default: generic resources the console has no dedicated reader for, grouped per lane and AWS service. A search,
+  *Problems only* and *Idle only* look in every layer, on or off, so a failing alarm shows even while Monitoring is off.
+  Hidden rows
   (AWS-managed keys, service roles, table-only types) are never drawn; they are listed in All resources. So is an
   untouched default VPC — the one AWS creates in every region — with its subnets, internet gateway and default security
   group, as long as nothing else is in it and no network interface uses that group: with every region read, each empty
@@ -29,17 +31,21 @@ Open **Cloud map** in the sidebar (or press `g`), the **Cloud map** link on an e
 - **Folding.** Resources that belong to another (subnets to their VPC, a NAT gateway to its subnet, Aurora members to
   their cluster) fold into it ("+3 inside"); the panel's Relationships section shows them and *Show the N inside on
   the map* unfolds them (a chip on the map folds them back).
-- **Lines.** Solid: read from AWS configuration. Dashed: allowed by a security group. Dotted: a setting names the
-  resource. The dot marks the receiving end. Hover or focus a resource to trace its paths; click a line to see how the
-  console knows it.
-- **Connections.** Filters lines by how sure the console is (config, allowed, mentioned); it never hides resources. A
+- **Lines.** Solid: read from AWS configuration, or confirmed (a setting names the resource and a security group lets
+  it through). Dashed: possible (a rule allows it, nothing says it's used). Dotted: only a setting names it. The dot
+  marks the receiving end. Hover or focus a resource to trace its paths; click a line to see how the console knows it.
+- **Connections.** Filters lines by how sure the console is (config, confirmed, possible, mentioned); it never hides
+  resources. A
   Cloud Map service, VPC endpoint, NAT gateway or RDS proxy between two resources on the map is drawn as a label on the
   joined line ("via acme-production-pg-proxy") unless its layer is on, it has a problem or it matches the search. DNS
   routing shows on the line ("weighted 50", "failover primary", "latency"). On a map with more than 400 lines, only the
   lines of the resource you hover, focus or open (and of search matches) are drawn until *Show all N connections*.
 - **Filters.** Environment (one environment also shows the shared resources wired to it), region (with several
   regions), kinds, search (name, key, `tag=value`, endpoint, alias), *Idle only*, *Problems only*. On phones they live
-  under **Filters**.
+  under **Filters**. All resources uses the same rules: a search, *Idle only*, *Problems only* or picked kinds give the
+  same number on both pages, whatever layers are on, and the links between the pages keep them. The table has no layers,
+  so without one of those it lists more than the map: everything on the layers that are off, too. A search says how many
+  more matches the map never draws, with a link to them.
 - **Badges.** A ring marks a problem when names are too small to read; a group says how many members have one; a siren
   marks a resource a CloudWatch alarm in ALARM watches (target-tracking scaling alarms never do); a dashed node is a
   reference to another account or region, or a resource the last complete read didn't list ("not seen since … —
@@ -50,25 +56,35 @@ Open **Cloud map** in the sidebar (or press `g`), the **Cloud map** link on an e
   fits, `/` searches, Esc closes.
 - **Resource panel.** On desktop the panel sits beside the live map: click another resource to switch, Escape closes
   it. Overview, Connections, Details (for S3: browse folders; files download through an audited 5-minute link, people
-  only), Actions, Notes. It shows pins, facts (shared self-referencing security groups, idle evidence…), what wasn't read
-  (tags not read count as protected), relationships, *Open metrics* (RDS, load balancers, ElastiCache), a *Coverage*
-  link to Settings → AWS permissions, and for each action its summary, how to undo it and when it counts as done (IAM
-  actions under Details). ECS services link to their full service panel.
+  only), Actions, Notes. It shows pins, facts (shared self-referencing security groups, idle evidence…), what wasn't
+  read (tags not read count as protected), relationships, *Open metrics* (ECS services, RDS, load balancers,
+  ElastiCache: the Metrics page narrowed to it), *Open logs* (ECS services, Lambda functions, CodeBuild projects and
+  log groups: the Logs page on the group they write to; one link per group when there are several), a *Coverage* link
+  to Settings → AWS permissions, and for each action its summary, how to undo it and when it counts as done (IAM
+  actions under Details). ECS services link to their full service panel. Details draws the last six hours of what an
+  incident needs: a load balancer's requests, latency and 5xx (its targets' and its own), a function's invocations,
+  errors, throttles and p95 duration, an instance's CPU (average and maximum), a database's or cache's load. The daily
+  series behind an idle mark shows beside the mark, or where a service has no other chart.
 - **Actions.** Every action shows its plan first (a dry run); nothing changes until you confirm. Dangerous actions, and
   any action on a resource that counts as protected ([see below](#which-resources-count-as-protected)), ask for the
   resource name and a reason.
 - **All resources.** `/resources` (also `/map?view=table`) lists every row, including hidden and generic ones:
-  sortable, filterable by kind, service, category, region, environment, health, source and hidden; pin a row with its
+  sortable, filterable by kind, service, category, region, environment, health, source, idle and hidden; a search always
+  covers the hidden rows; pin a row with its
   star; export CSV; **Save view** keeps the filters under a name (it opens the command palette's save dialog; find it
-  under ⌘K). Slim rows load their properties when opened.
+  under ⌘K). Hidden and generic rows load their properties when opened.
 - **Sources footer.** What discovery read; a denied source lists the exact IAM actions to add (Settings →
   Permissions). **Refresh** re-reads the account (rate-limited; developer role and up — viewers don't see the button).
 - **New service.** The toolbar's **New service** (operator role and up) starts a service from an image, or a copy of
   one, in the environment the map shows — the same dialog and plan as the overview's **New** menu ([Create &
   scale](provisioning.md#new-service)). Once created the map discovers again and opens it.
 - **Links.** The URL carries the view: `q`, `env`, `kinds`, `problems=1`, `idle=1`, `region`, `layers` (comma list or
-  `none`), `conn` (confidences), `lanes` (`env`, `vpc`, `region`, `none`), `view` (`map`, `list`, `table`),
-  `edges=all` and `r` (the open resource). A link to a resource that's gone says so.
+  `none`), `conn` (comma list of `config`, `confirmed`, `possible` and `mentioned`; `allowed` in an older link means
+  confirmed and possible), `lanes` (`env`, `vpc`, `region`, `none`), `view` (`map`, `list`, `table`),
+  `edges=all` and `r` (the open resource). A link to a resource the filters leave out turns its layer on and clears
+  those filters for this view (the layers and the region you chose are remembered as they were; `region=all` in the
+  address says every region is shown), then centres it; the panel says so when the map never draws it, and a link to a
+  resource that's gone says that.
 
 ## Where the data comes from
 
@@ -104,7 +120,7 @@ its route table), NAT and internet gateways, endpoints, peerings, transit gatewa
 status) and Elastic IPs attached to nothing (billed hourly). A subnet named private that routes 0.0.0.0/0 to an internet
 gateway, or that is running out of addresses, is a warning. Security groups: open to the internet on anything but
 80/443 is a warning; a group is marked unused only when no network interface uses it and no other group references it
-— both known to be zero (default groups never are); their rules draw the *allowed* lines, and a publicly addressable
+— both known to be zero (default groups never are); their rules draw the *possible* lines, and a publicly addressable
 resource in a subnet routed to the internet whose network ACL lets the port in gets an exposure error (see
 [Health across resources](#health-across-resources)). Cloud Map: namespaces and services with their DNS names, linked to
 the ECS services registered in them; a service with no instances is stopped. EBS: volumes fold into their instance; an
@@ -186,12 +202,13 @@ Every line on the map says how the console knows about it — its **confidence**
 | Confidence | Meaning | Examples of evidence |
 |---|---|---|
 | **config** | Read from AWS configuration: this path is set up | `listener HTTPS:443 rule 10 → api-prod`, `CloudFront origin assets (S3)`, `event source mapping (enabled, batch 10)`, `Route 53 alias A www.acme.example → d1….cloudfront.net`, a connection in `console.config.json` |
-| **allowed** | A security group lets traffic through; nothing says it's actually used | `security group sg-db allows sg-api` |
+| **confirmed** | A setting names the target *and* a security group (on the port the setting names) or IAM policy lets it through: neither proves use alone, together they do | `env DATABASE_URL` with `security group sg-db allows sg-api` |
+| **possible** (`allowed` in the API) | A security group or IAM policy allows it; nothing says it's actually used | `security group sg-db allows sg-api` |
 | **mentioned** | A setting names the other resource — usually an environment variable | `env DATABASE_URL`, `env ORDERS_QUEUE_URL`, `env file` |
 
-When two kinds of evidence describe the same line they're merged, and the strongest confidence wins: an API service
-whose `DATABASE_URL` names the database *and* whose security group is allowed in shows one `sql` line with both
-pieces of evidence.
+When two kinds of evidence describe the same line they're merged into one that lists both: an API service whose
+`DATABASE_URL` names the database *and* whose security group is allowed in shows one **confirmed** `sql` line. Otherwise
+the strongest confidence wins, in the order of the table.
 
 **What a line means** (its kind): `route` (DNS, CDN, gateway or load balancer sends requests to it), `invoke` (calls or
 triggers it), `event` (delivers events: S3 notifications, EventBridge targets, SNS subscriptions), `poll` (pulls from it:
@@ -217,6 +234,11 @@ Names only count when they're unambiguous: at least three characters, not a comm
 also sets the kind: `ORDERS_QUEUE_URL` → **writes** to the queue, `EVENTS_TOPIC_ARN` → **writes** to the topic,
 `SESSIONS_TABLE` / `UPLOADS_BUCKET` → **uses**; databases are `sql`, caches `cache`.
 
+A list of who may call a service is not a connection: hostnames, URLs and addresses are ignored in variables whose name
+marks one in whole words — `WEBHOOK_IGNORE_SENDER_IPS`, `TRUSTED_PROXIES`, `CORS_ORIGIN`, `ALLOWED_HOSTS`, `IP_WHITELIST`,
+`SOURCE_IP`. A name that ends in one place to call still counts (`CORS_PROXY_URL`, `BLOCKLIST_SERVICE_URL`,
+`BLOCK_STORE_HOST`; not `ALLOWED_HOST`), and so does an ARN in any variable.
+
 The evidence is only ever the variable's **name** (`env DATABASE_URL`). Values never leave the server — see
 [What's never shown](#whats-never-shown).
 
@@ -226,14 +248,16 @@ while it can't tell which service it is. A read-only setup gets connections from
 
 ### Security groups
 
-Two resources in the same VPC are connected as **allowed** when an inbound rule of one's security group names the
+Two resources in the same VPC are connected as **possible** when an inbound rule of one's security group names the
 other's security group — the same rule the environment pages use. Into a database, cache or search domain the rule
 must also admit a port it listens on (a group admitting 5432 says nothing about OpenSearch on 443 in the same group);
-when that port isn't known, any rule counts. File systems are only ever the receiving end. ECS services on `host` or
-`bridge` networking share their instance's groups, so a rule can't say which service on the host is meant; the map
-leaves those out rather than guess. A security group that admits itself (members may reach each other) draws no
-connections between services — the panel lists it under the resource's facts. When the two resources are already
-connected (a listener rule, a connection string), the rule only adds its evidence to that line.
+when that port isn't known, any rule counts. A rule confirms a setting only when it opens the port the setting names
+(`http://10.0.0.9:8080`, or the scheme's own port): a group that opens only 22 leaves that line **mentioned**. File
+systems are only ever the receiving end. ECS services on `host` or `bridge` networking share their instance's groups,
+so a rule can't say which service on the host is meant; the map leaves those out rather than guess. A security group
+that admits itself (members may reach each other) draws no connections between services — the panel lists it under the
+resource's facts. When the two resources are already connected (a listener rule, a connection string), the rule only
+adds its evidence to that line, and confirms it when a setting was all there was.
 
 ### DNS, origins and outside systems
 
@@ -260,7 +284,7 @@ never lower it:
 | Alarms | a non-scaling alarm in ALARM warns what it watches; a composite alarm leaves its child alarms alone |
 | KMS keys | a key pending deletion warns what it encrypts (an error inside 7 days); a disabled key warns too |
 | Certificates | expired or expiring within 7 days is an error on what serves it; within 30 days without auto-renewal, a warning |
-| Exposure | a resource is **reachable from the internet** when it is publicly addressable, one of its subnets routes to an internet gateway (unknown counts as yes) and that subnet's network ACL lets the port in: a security group open to 0.0.0.0/0 on a port other than 80/443 is then an error, with a line from **Internet**. Open but not reachable is a warning that says why: "not publicly addressable today", "no internet route or network ACL lets it in today", or "whether it is publicly addressable is unknown". A rule naming another VPC's CIDR becomes one *allowed* line from that VPC (through the peering, when there is one) |
+| Exposure | a resource is **reachable from the internet** when it is publicly addressable, one of its subnets routes to an internet gateway (unknown counts as yes) and that subnet's network ACL lets the port in: a security group open to 0.0.0.0/0 on a port other than 80/443 is then an error, with a line from **Internet**. Open but not reachable is a warning that says why: "not publicly addressable today", "no internet route or network ACL lets it in today", or "whether it is publicly addressable is unknown". A rule naming another VPC's CIDR becomes one *possible* line from that VPC (through the peering, when there is one) |
 | Secrets | a secret scheduled for deletion warns the resources that read or use it (not the key that encrypts it or a stack that manages it) |
 | Unused | a security group nothing uses or references, a certificate no service uses, an IAM role never used — idle, not unhealthy |
 | Cloud Map | a service with no instances registered while its ECS service wants tasks: discovery can't find them (warning) |
@@ -428,7 +452,7 @@ rule ([permissions](connect-aws.md#what-each-permission-is-for)).
 
 | What | Value |
 |---|---|
-| Map refresh | cached for 2 minutes; the next load after that shows the cached map and refreshes in the background. **Refresh** (`?refresh=1`) re-discovers everything, at most once every 20 seconds; because a full pass costs AWS calls (and CloudWatch money), it needs the developer role. After an action only that provider runs again, and the next load waits for it. Each source has its own freshness (2 minutes by default; an empty region is asked again after 30 minutes). The home region and global services come first; other regions are merged in within two minutes and the map says which are still being read. The browser revalidates with an ETag, so an unchanged map isn't sent again; hidden and generic rows are sent without their properties (the panel loads them). |
+| Map refresh | cached for 2 minutes; the next load after that shows the cached map and refreshes in the background. **Refresh** (`?refresh=1`) re-discovers everything, at most once every 20 seconds; because a full pass costs AWS calls (and CloudWatch money), it needs the developer role. After an action only that provider runs again, and the next load waits for it. Each source has its own freshness (2 minutes by default, 10 to 30 for what rarely changes, such as S3 bucket settings, ElastiCache, Cloud Map, IAM and KMS; an empty region is asked again after 30 minutes). The home region and global services come first; other regions are merged in within two minutes and the map says which are still being read. The browser revalidates with an ETag, so an unchanged map isn't sent again; hidden and generic rows are sent without their properties (the panel loads them). |
 | Deleted resources | a resource missing from a complete read stays one more refresh, health unknown, "not seen since 14:02 UTC — confirming", and goes after the second complete read without it. A read that was cut short, capped, refused or failed never removes anything (a refused or failed source keeps showing what it found for 30 minutes, with the time) |
 | Per provider | 25 seconds from when its run starts (at most 12 runs at a time). A provider that lists first and then enriches shows what it listed when time runs out, marked partial; one that fails keeps showing what it found for 30 minutes, with the time. A region where a service isn't offered is skipped, not an error |
 | AWS calls | bounded per service and region where each call is sent, and at most 16 at a time overall (`CONSOLE_AWS_CONCURRENCY`), with adaptive retries; a provider's deadline cancels its queued calls |

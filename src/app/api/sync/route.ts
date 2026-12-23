@@ -1,5 +1,6 @@
 // "Refresh now": sync with AWS at once (cached reads dropped, a full background sync run and awaited), and the
-// background sync's state for the header. Once per 15 seconds across everyone: the sync is shared.
+// background sync's state for the header: when it ran and runs next, and whether it is or was paused (no alerts then).
+// Once per 15 seconds across everyone: the sync is shared.
 import { samplerHealth, syncNow } from "@/lib/server/console";
 import { HttpError } from "@/lib/server/errors";
 import { handle, json, userOf } from "@/lib/server/http";
@@ -10,7 +11,10 @@ const g = globalThis as { __consoleSyncNowAt?: number };
 
 const status = () => {
   const s = samplerHealth();
-  return { lastSyncAt: s.lastTickAt ?? null, nextSyncAt: s.nextAt ?? null, running: s.running, intervalMs: s.intervalMs, pendingChanges: s.pending, lastActiveAt: lastActiveAt() || null };
+  return {
+    lastSyncAt: s.lastTickAt ?? null, nextSyncAt: s.nextAt ?? null, running: s.running, intervalMs: s.intervalMs, pendingChanges: s.pending,
+    paused: s.paused, lastPause: s.lastPause ?? null, lastActiveAt: lastActiveAt() || null,
+  };
 };
 
 export const GET = handle(async (req) => {

@@ -1,33 +1,43 @@
 "use client";
-// The Incident view (/incident, or the home page when chosen): the built-in Incident template, read-only for everyone —
-// open issues, firing alarms, failing CI, deploys and rollbacks in the last 6 hours, a CPU chart for each unhealthy
-// service (worked out live from /api/issues) and pending approvals. Each widget shows only what the viewer may see.
+// The Incident view (/incident, or the home page when chosen): one page for whoever is on call, over every environment and
+// read-only for everyone. A block per open issue (firing alarms are issues, so there is one count), then the requests,
+// errors and latency of the environments they are in, deployments, failing CI and approvals, over one time range. Each part
+// shows only what the viewer may see.
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { CopyPlus, House, Siren } from "lucide-react";
+import { CircleCheck, CopyPlus, House, Siren } from "lucide-react";
 import { useMemo } from "react";
 import { useSWRConfig } from "swr";
+import { TimeRangePicker, useTimeRange } from "@/components/time-range";
 import { useToast } from "@/components/toast";
 import { Button, Chip } from "@/components/ui";
-import { incidentWidgets, unhealthyServices, type Dashboard, type IssueLike } from "@/lib/dashboards";
+import { incidentWidgets, regionMatches, type Dashboard } from "@/lib/dashboards";
+import { noIssuesText, requestEnvs } from "@/lib/incident";
+import { last } from "@/lib/timerange";
 import { Page, PageHeader } from "@/app/_components/page-frame";
-import { send, useApi, usePrefs, useRefresh } from "./data";
+import { send, useIssues, usePrefs, useRefresh, useRegionNow } from "./data";
+import { Loading, WidgetError } from "./frame";
 import { DashboardGrid } from "./grid";
+import { IssueBlocks } from "./incident-issues";
+
+const SIX_HOURS = last(360);
 
 export function IncidentView({ home }: { home?: boolean }) {
-  const issues = useApi<IssueLike[]>("/api/issues", 15_000);
-  const list = useMemo(() => (Array.isArray(issues.data) ? issues.data : []), [issues.data]);
-  // Recompute the board only when the set of unhealthy services changes, not on every poll.
-  const sig = unhealthyServices(list).map((i) => `${i.env}/${i.key}`).join(",");
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the unhealthy set
-  const widgets = useMemo(() => incidentWidgets(list), [sig]);
+  const r = useIssues();
+  const region = useRegionNow();
+  const [range, setRange, problem] = useTimeRange(SIX_HOURS);
+  const inRegion = (id: string) => regionMatches(region, r.envs.find((e) => e.id === id)?.region);
+  const issues = r.issues.filter((i) => inRegion(i.env));
+  const elsewhere = r.issues.length - issues.length;
+  // The same board until other environments are concerned, not a new one at every poll.
+  const about = r.data ? requestEnvs(issues, r.envs.filter((e) => inRegion(e.id))).join(",") : "";
+  const board = useMemo(() => incidentWidgets(about ? about.split(",") : []), [about]);
   const { prefs, set } = usePrefs();
   const isHome = prefs?.home === "incident";
   const toast = useToast();
   const router = useRouter();
   const refresh = useRefresh();
   const { mutate } = useSWRConfig();
-  const unhealthy = sig ? sig.split(",").length : 0;
 
   const setHome = async () => {
     try {
@@ -39,7 +49,7 @@ export function IncidentView({ home }: { home?: boolean }) {
   };
   const copy = async () => {
     try {
-      const out = await send<{ dashboard: Dashboard }>("POST", "/api/dashboards", { name: "Incident", template: "incident", widgets });
+      const out = await send<{ dashboard: Dashboard }>("POST", "/api/dashboards", { name: "Incident", template: "incident", widgets: board });
       await Promise.all([refresh("/api/dashboards"), mutate("/api/dashboards")]);
       router.push(`/dashboards/${out.dashboard.id}`);
     } catch (e) {
@@ -47,35 +57,28 @@ export function IncidentView({ home }: { home?: boolean }) {
     }
   };
 
+  const none = r.status === "issues" || r.status === "unread" ? undefined : r.status;
   return (
     <Page width="wide">
       <PageHeader
         title={
-          <span className="inline-flex items-center gap-3">
-            <Siren className="size-7 flex-none text-down" strokeWidth={1.5} aria-hidden /> Incident view
+          <span className="inline-flex items-center gap-2">
+            <Siren className="size-5 flex-none text-fg-3" strokeWidth={1.75} aria-hidden /> Incident view
           </span>
         }
-        description={
-          <>
-            Everything you need while something is wrong, on one screen: open issues, firing alarms, failing CI, deploys and rollbacks in the last 6 hours, a
-            chart for each unhealthy service and pending approvals. Read-only — every panel links to where you can act.
-            {home && (
-              <>
-                {" "}
-                <Link href="/?view=overview" className="text-accent hover:underline">Overview</Link>
-              </>
-            )}
-          </>
-        }
+        description="What is wrong in any environment, since when, and what changed before it."
+        status={home && <Link href="/?view=overview" className="text-accent hover:underline">Overview</Link>}
         actions={
           <>
-            {issues.data && (
-              <Chip tone={list.length ? "bad" : "ok"} className="tabular-nums">
-                {list.length ? `${list.length} open issue${list.length === 1 ? "" : "s"}` : "No open issues"}
-                {unhealthy ? ` · ${unhealthy} unhealthy service${unhealthy === 1 ? "" : "s"}` : ""}
-              </Chip>
-            )}
-            <Button variant={isHome ? "secondary" : "ghost"} aria-pressed={isHome} onClick={setHome} disabled={!prefs} title={isHome ? "Make the Overview your home page again" : "Open this view when you open the console"}>
+            {issues.length > 0 && <Chip tone="bad" className="tabular-nums">{issues.length} open issue{issues.length === 1 ? "" : "s"}</Chip>}
+            <TimeRangePicker value={range} onChange={setRange} problem={problem} />
+            <Button
+              variant={isHome ? "secondary" : "ghost"}
+              aria-pressed={isHome}
+              onClick={setHome}
+              disabled={!prefs}
+              title={isHome ? "Make the Overview your home page again" : "Open this view when you open the console"}
+            >
               <House className="size-3.5" aria-hidden /> {isHome ? "Home page" : "Set as my home page"}
             </Button>
             <Button variant="ghost" onClick={copy} title="A dashboard of your own from this board, to change">
@@ -84,7 +87,20 @@ export function IncidentView({ home }: { home?: boolean }) {
           </>
         }
       />
-      <DashboardGrid widgets={widgets} />
+      {r.error && !r.data && <WidgetError error={r.error} onRetry={r.reload} />}
+      {r.error && r.data && (
+        <p role="status" className="text-[13.5px] text-degraded">The last check of the issues failed: {r.error.message}. These are from before.</p>
+      )}
+      {issues.length > 0 ? <IssueBlocks issues={issues} />
+        : !r.data ? !r.error && <Loading rows={2} />
+          : none && (
+            <p className="flex min-h-11 items-center gap-2 rounded-2xl border border-line bg-panel px-3.5 py-2 text-[14px] text-fg-2 shadow-card">
+              {none === "clear" && <CircleCheck className="size-4 flex-none text-up" aria-hidden />} {noIssuesText(none)}
+            </p>
+          )}
+      {elsewhere > 0 && <p className="text-[13.5px] text-fg-3">{elsewhere} more in regions the region filter leaves out.</p>}
+      {/* After the issues have answered once: their blocks would push everything here down, under someone's pointer. */}
+      {(r.data || r.error) && <DashboardGrid widgets={board.filter((w) => w.type !== "issues")} range={range} />}
     </Page>
   );
 }

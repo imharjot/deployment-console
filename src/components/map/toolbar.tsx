@@ -7,14 +7,14 @@ import { AlertTriangle, ChevronDown, ChevronRight, CircleSlash, Hourglass, Layer
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { LaneBy } from "@/lib/inventory/layout";
-import { CATEGORY_LABEL, CATEGORY_ORDER, KIND_INFO, type InventoryView, type Layer, type ProviderStatus, type ResourceKind } from "@/lib/inventory/types";
+import { CATEGORY_LABEL, CATEGORY_ORDER, CONFIDENCES, KIND_INFO, type Confidence, type InventoryView, type Layer, type ProviderStatus, type ResourceKind } from "@/lib/inventory/types";
 import { regionLabel } from "@/lib/client/region";
 import { NOT_IMPLEMENTED } from "@/lib/permissions";
 import { ScrollX } from "@/app/_components/scroll-x";
 import { Modal, Portal, enter, exit, popover } from "../motion";
 import { Button, Chip, Segmented, cx } from "../ui";
 import { CONFIDENCE, KIND_ICON } from "./kinds";
-import { CONFIDENCES, SHARED, type Confidence } from "./filter";
+import { SHARED } from "./filter";
 import { LAYERS } from "./layers";
 import { Select } from "@/components/select";
 
@@ -224,7 +224,7 @@ export function KindPicker({ selected, counts, onChange }: { selected: ReadonlyS
 export function LayerList({ on, counts, onChange }: { on: ReadonlySet<Layer>; counts: Map<Layer, number>; onChange(v: Set<Layer>): void }) {
   return (
     <div className="space-y-1">
-      <p className="px-1.5 pb-1 text-[12.5px] leading-snug text-fg-3">The flow (edge, compute, messaging, data, storage) is always drawn. Support layers add what it relies on.</p>
+      <p className="px-1.5 pb-1 text-[12.5px] leading-snug text-fg-3">The flow (edge, compute, messaging, data, storage) is always drawn. Support layers add what it relies on. A search, Problems only, Idle only and the kinds you pick show whatever layers are on.</p>
       {LAYERS.map((l) => (
         <label key={l.id} className="flex cursor-pointer items-start gap-2.5 rounded-lg px-1.5 py-1.5 text-[14px] text-fg-2 hover:bg-panel-3 hover:text-fg pointer-coarse:py-2.5">
           <input
@@ -289,7 +289,7 @@ export function ConnectionList({ on, counts, onChange }: { on: ReadonlySet<Confi
 
 export function ConnectionsPicker({ on, counts, onChange }: { on: ReadonlySet<Confidence> | null; counts: Record<Confidence, number>; onChange(v: Set<Confidence> | null): void }) {
   return (
-    <PopoverButton label="Connections" icon={<Spline className="size-3.5 text-fg-3" />} active={!!on} badge={on ? `${on.size} of 3` : undefined}>
+    <PopoverButton label="Connections" icon={<Spline className="size-3.5 text-fg-3" />} active={!!on} badge={on ? `${on.size} of ${CONFIDENCES.length}` : undefined}>
       <ConnectionList on={on} counts={counts} onChange={onChange} />
     </PopoverButton>
   );

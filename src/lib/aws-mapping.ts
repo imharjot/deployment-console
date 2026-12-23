@@ -4,6 +4,7 @@
 // plain fixtures (Acme ones, or read-only CLI JSON with its timestamps parsed into Dates). The simulated account
 // (src/lib/server/mock.ts) uses the same helpers where it builds the same shapes.
 import { denialIsFinal, type SimDecision } from "./capability-rules.ts";
+import { LIMITS } from "./config.ts";
 import { hostsFromEnv, parseImageRef } from "./discover.ts";
 import type {
   RawCache, RawContainer, RawDb, RawDeployment, RawEvent, RawLb, RawLbRule, RawLbTarget, RawLbTargetGroup, RawRevision, RawSecurityGroup,
@@ -23,6 +24,7 @@ export type TargetHealthDetail = RawTargetHealth & { targets: RawLbTarget[] };
 export interface ImageCheck {
   exists: boolean;
   digest?: string;
+  pushedAt?: number; // when the image itself was pushed, whatever its tags did since
 }
 // CC-20: an ECS service's Application Auto Scaling target. policies are short labels: "target tracking (CPU 60 %)".
 export interface ScalableTarget {
@@ -157,9 +159,11 @@ export function containerOf(d: SdkContainerDef): RawContainer {
     logGroup: lo?.["awslogs-group"],
     ...(lo?.["awslogs-region"] ? { logRegion: lo["awslogs-region"] } : {}),
     logStreamPrefix: lo?.["awslogs-stream-prefix"],
+    ...(!lo && d.logConfiguration?.logDriver ? { logDriver: d.logConfiguration.logDriver } : {}),
     ...(d.healthCheck?.command?.length ? { healthcheck: d.healthCheck.command.join(" ") } : {}),
     // Values stay here: only the hostnames they mention leave (secrets via valueFrom are never visible to us at all).
     envHosts: hostsFromEnv((d.environment ?? []).map((e) => ({ name: e.name ?? "", value: e.value ?? "" }))),
+    ...defined({ cpu: d.cpu || undefined, memory: d.memory, memoryReservation: d.memoryReservation }),
   };
 }
 
@@ -178,6 +182,7 @@ export function taskDefOf(td: SdkTaskDef, main?: string): RawTaskDef {
     image: c?.image ?? "",
     cpu: td.cpu ?? (c?.cpu ? String(c.cpu) : undefined),
     memory: td.memory ?? (c?.memory ? String(c.memory) : undefined),
+    memoryLimit: c?.memory,
     memoryReservation: c?.memoryReservation,
     arch: td.runtimePlatform?.cpuArchitecture === "ARM64" ? "arm64" : undefined,
     networkMode: td.networkMode,
@@ -196,8 +201,8 @@ export function taskDefOf(td: SdkTaskDef, main?: string): RawTaskDef {
 // A revision as the switch dialog needs it: every container's image, so each essential one can be checked (R24).
 export function revisionOf(d: RawTaskDef, status: RawRevision["status"] = "ACTIVE"): RawRevision {
   return {
-    arn: d.arn, revision: d.revision, image: d.image, registeredAt: d.registeredAt, status,
-    containers: d.containers.map((c) => ({ name: c.name, image: c.image, essential: c.essential })),
+    arn: d.arn, revision: d.revision, image: d.image, registeredAt: d.registeredAt, status, ...defined({ cpu: d.cpu, memory: d.memory }),
+    containers: d.containers.map((c) => ({ name: c.name, image: c.image, essential: c.essential, ...defined({ cpu: c.cpu, memory: c.memory, memoryReservation: c.memoryReservation }) })),
   };
 }
 
@@ -214,6 +219,8 @@ export interface SdkTask {
   startedAt?: Date;
   stoppedAt?: Date;
   stoppedReason?: string;
+  stopCode?: string;
+  startedBy?: string;
   cpu?: string;
   memory?: string;
   containers?: { name?: string; reason?: string; exitCode?: number; imageDigest?: string; networkInterfaces?: { privateIpv4Address?: string }[] }[];
@@ -228,7 +235,8 @@ export function taskIpOf(t: SdkTask): string | undefined {
 }
 
 export function taskOf(t: SdkTask, td: RawTaskDef | undefined, host?: string): RawTask {
-  const c = t.containers?.find((x) => td?.main && x.name === td.main) ?? t.containers?.[0];
+  // The container that ran out of memory, whichever it is, explains the stop; else the main one.
+  const c = t.containers?.find((x) => /OutOfMemory/i.test(x.reason ?? "")) ?? t.containers?.find((x) => td?.main && x.name === td.main) ?? t.containers?.[0];
   const digests = Object.fromEntries((t.containers ?? []).filter((x) => x.name && x.imageDigest).map((x) => [x.name!, x.imageDigest!]));
   const health = t.healthStatus === "HEALTHY" || t.healthStatus === "UNHEALTHY" ? t.healthStatus : "UNKNOWN";
   return {
@@ -242,6 +250,7 @@ export function taskOf(t: SdkTask, td: RawTaskDef | undefined, host?: string): R
     startedAt: ms(t.startedAt),
     stoppedAt: ms(t.stoppedAt),
     stoppedReason: t.stoppedReason ?? c?.reason,
+    ...defined({ stopCode: t.stopCode, startedBy: t.startedBy, containerReason: c?.reason }),
     exitCode: c?.exitCode,
     cpu: t.cpu,
     memory: t.memory,
@@ -257,7 +266,6 @@ export const serviceOfGroup = (group?: string) => (group?.startsWith("service:")
 // RUNNING tasks are paged to the end, up to this many pages of 100 (5,000 tasks per cluster). Past it, a service whose
 // running count the listing doesn't reach is marked tasksComplete: false instead of looking short of tasks.
 export const RUNNING_PAGES_MAX = 50;
-export const STOPPED_KEPT = 3; // per service, newest first: enough for "last stop" reasons
 
 export interface TaskReader {
   list(desiredStatus: "RUNNING" | "STOPPED", nextToken?: string): Promise<{ taskArns?: string[]; nextToken?: string }>;
@@ -266,7 +274,7 @@ export interface TaskReader {
   instances?(containerInstanceArns: string[]): Promise<Map<string, string>>; // DescribeContainerInstances, at most 100: ARN → EC2 id
 }
 export interface ClusterTasks {
-  byService: Map<string, RawTask[]>; // running first (as listed), then the newest STOPPED_KEPT stopped ones
+  byService: Map<string, RawTask[]>; // running first (as listed), then the newest LIMITS.stoppedTasksKept stopped ones
   runningComplete: boolean;
   stoppedComplete: boolean;
 }
@@ -312,7 +320,7 @@ export async function clusterTasks(r: TaskReader, o: { concurrency?: number; max
   }
   for (const [svc, v] of byService) {
     const run = v.filter((x) => x.desiredStatus === "RUNNING");
-    const stop = v.filter((x) => x.desiredStatus !== "RUNNING").sort((a, b) => (b.stoppedAt ?? 0) - (a.stoppedAt ?? 0)).slice(0, STOPPED_KEPT);
+    const stop = v.filter((x) => x.desiredStatus !== "RUNNING").sort((a, b) => (b.stoppedAt ?? 0) - (a.stoppedAt ?? 0)).slice(0, LIMITS.stoppedTasksKept);
     byService.set(svc, [...run, ...stop]);
   }
   return { byService, runningComplete: running.complete, stoppedComplete: !stopped.nextToken };
@@ -346,8 +354,8 @@ export interface SdkService {
   launchType?: string;
   capacityProviderStrategy?: { capacityProvider?: string; weight?: number; base?: number }[];
   deployments?: SdkDeployment[];
-  loadBalancers?: { targetGroupArn?: string; containerName?: string }[];
-  deploymentConfiguration?: { deploymentCircuitBreaker?: { enable?: boolean } };
+  loadBalancers?: { targetGroupArn?: string; containerName?: string; containerPort?: number }[];
+  deploymentConfiguration?: { minimumHealthyPercent?: number; deploymentCircuitBreaker?: { enable?: boolean; rollback?: boolean } };
   deploymentController?: { type?: string };
   createdAt?: Date;
   tags?: { key?: string; value?: string }[];
@@ -409,7 +417,10 @@ export function serviceOf(cluster: string, s: SdkService, tasks: ClusterTasks, t
     tasks: mine,
     taskDef,
     targetGroupArns: (s.loadBalancers ?? []).map((l) => l.targetGroupArn!).filter(Boolean),
+    servedBy: Object.fromEntries((s.loadBalancers ?? []).flatMap((l) => (l.targetGroupArn && l.containerName ? [[l.targetGroupArn, { container: l.containerName, port: l.containerPort ?? 0 }]] : []))),
+    ...defined({ minHealthyPercent: s.deploymentConfiguration?.minimumHealthyPercent }),
     circuitBreaker: !!s.deploymentConfiguration?.deploymentCircuitBreaker?.enable,
+    circuitBreakerRollback: !!s.deploymentConfiguration?.deploymentCircuitBreaker?.rollback,
     createdAt: ms(s.createdAt),
     tags: tagMap(s.tags),
     securityGroups: vpc?.securityGroups ?? [],

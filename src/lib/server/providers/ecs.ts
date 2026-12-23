@@ -25,12 +25,12 @@ import { GetCallerIdentityCommand, STSClient } from "@aws-sdk/client-sts";
 import { LIMITS } from "../../config.ts";
 import { parseArn } from "../../inventory/arn.ts";
 import {
-  cacheArn, cacheResource, elbAction, elbLoadBalancer, elbRule, elbTargetGroup, envFileMentions, envFilesToRead, groupsOf, hostLinks, lbLinks, lbResource, lbSections, metricQueries,
-  metricSeries, rdsResource, ruleHosts, serviceWires, sgSection, targetType, type EcsJoin, type ElbListener, type ElbLoadBalancer,
+  cacheArn, cacheResource, elbAction, elbLoadBalancer, elbRule, elbTargetGroup, envFileMentions, envFilesToRead, groupsOf, hostLinks, lbLinks, lbResource, lbSections,
+  rdsResource, ruleHosts, serviceWires, sgSection, targetType, type EcsJoin, type ElbListener, type ElbLoadBalancer,
   type ElbTargetGroup, type Scaling,
 } from "../../inventory/ecs-map.ts";
-import { keys, type EnrichState, type Link, type Mention, type Prop, type Resource, type ResourceDetail } from "../../inventory/types.ts";
-import { elasticacheSpecs, rdsSpecs, type ChartMetricSpec } from "../../metric-specs.ts";
+import { keys, type EnrichState, type Link, type Mention, type Prop, type Resource } from "../../inventory/types.ts";
+import { albSpecs, elasticacheSpecs, elbErrorSpecs, rdsSpecs, type ChartMetricSpec } from "../../metric-specs.ts";
 import type { RawLb, RawService } from "../../types.ts";
 import { limitedClient } from "../aws-limiter.ts";
 import { connectionCredentials } from "../connection-credentials.ts";
@@ -40,6 +40,7 @@ import { latestOverview } from "../console.ts";
 import { inRegion, inventory, servicesOf, type Inventory } from "../discovery.ts";
 import { errText } from "../errors.ts";
 import { cloudFor, getCloud, homeRegion, type Cloud, type LbConfig } from "../sources.ts";
+import { charts } from "./charts.ts";
 import { EXISTING, S3 as MOCK_S3, STANDALONE_ALB } from "./mock-names.ts";
 import { budget, enrich, paged, perRegion, sdkConfig, softly, t } from "./serverless-util.ts";
 import { deniedAction, type Provider, type ProviderContext } from "./types.ts";
@@ -515,6 +516,13 @@ async function envFiles(ctx: ProviderContext, reads: EnvRead[], mentions: Mentio
 
 // ---------- load balancers ----------
 
+// What an incident asks of a load balancer as a whole: requests, latency, and who answered with an error — the targets,
+// or the load balancer itself (a crashed or slow target is a 502 or 504 that no target counts).
+const lbSpecs = (dims: string): ChartMetricSpec[] => [
+  ...albSpecs(undefined, dims).filter((s) => s.chart !== "rejected"),
+  ...elbErrorSpecs(dims).filter((s) => s.chart === "elb5xxall").map((s) => ({ ...s, label: "Load balancer 5xx" })),
+];
+
 const elbProvider: Provider = {
   id: "elb",
   label: "Load balancers",
@@ -635,6 +643,9 @@ const elbProvider: Provider = {
     const cloud = await getCloud(region);
     const joining = ecsJoin(region, home);
     joining.catch(() => undefined);
+    // A Network Load Balancer publishes none of these.
+    const dims = lbDims(arn);
+    const recent = dims.startsWith("app/") ? charts(ctx, cloud, lbSpecs(dims), "elb: metrics") : undefined;
     let lb: ElbLoadBalancer;
     let groups: ElbTargetGroup[];
     if (cloud.kind === "aws") {
@@ -656,17 +667,12 @@ const elbProvider: Provider = {
       groups = m.tgs;
     }
     const j = await joined(joining, Date.now() + 3_000, ctx.signal);
-    return { key: r.key, sections: lbSections(lb, groupsOf(lb, groups), j.value) };
+    const metrics = await recent;
+    return { key: r.key, sections: lbSections(lb, groupsOf(lb, groups), j.value), ...(metrics?.length ? { metrics } : {}) };
   },
 };
 
 // ---------- RDS and ElastiCache ----------
-
-// Charts for a detail panel (F16): a failure leaves the panel without them, never fails it.
-async function charts(ctx: ProviderContext, cloud: Cloud, specs: ChartMetricSpec[], label: string): Promise<ResourceDetail["metrics"]> {
-  const data = await softly(ctx, label)(() => cloud.metrics(metricQueries(specs), 360));
-  return data ? metricSeries(specs, data) : undefined;
-}
 
 const keyName = (key: string, prefix: string) => key.slice(prefix.length).replace(/@[^@]+$/, "");
 
@@ -765,6 +771,7 @@ const elasticacheProvider: Provider = {
   id: "elasticache",
   label: "ElastiCache",
   scope: "regional",
+  ttlMs: 10 * 60_000, // the environment pages read a cache's live state themselves
   multiRegionMock: true,
   kinds: ["elasticache"],
   covers: ["elasticache:replicationgroup", "elasticache:cluster"],

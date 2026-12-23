@@ -1,6 +1,6 @@
 // Concurrency at the SDK-call boundary (R19). Every AWS SDK client the server builds goes through limitedClient(), which
-// wraps its send(): a call takes its service@region slot, then one of the console's global slots, and only then goes to
-// AWS. Discovery, the inventory, the sampler and actions all share these slots, so a large account can't fan out
+// wraps its send(): a call takes its service@region slot, then one of the console's global slots (a live tail's read has
+// slots of its own instead), and only then goes to AWS. Discovery, the inventory, the sampler and actions all share these slots, so a large account can't fan out
 // unbounded calls under one outer slot, and a busy service can't starve a quiet one (src/lib/limiter.ts).
 // withCallSignal() carries a caller's cancellation (a provider's deadline) into every wrapped send() made inside it —
 // including calls nested in Cloud methods — so a cancelled run's queued calls never start and its in-flight ones abort.
@@ -18,10 +18,16 @@ import { keyedLimiter, type KeyedLimiter } from "../limiter.ts";
 
 export const GLOBAL_DEFAULT = 16; // CONSOLE_AWS_CONCURRENCY overrides it
 export const PER_SERVICE_DEFAULT = 4;
-// Services with low request quotas, or whose calls are expensive, get fewer slots per region.
+// Services with low request quotas, or whose calls are expensive, get fewer slots per region. CloudWatch Logs sets its
+// quotas per operation, so each kind of read has slots of its own (logsClass) and a search never makes a live tail wait.
 export const PER_SERVICE: Readonly<Record<string, number>> = {
-  logs: 2, cloudformation: 2, iam: 1, route53: 1, cloudcontrol: 2, tag: 2, "resource-explorer-2": 2, servicediscovery: 3, wafv2: 2,
+  "logs/tail": 6, "logs/search": 2, "logs/insights": 3, logs: 2,
+  cloudformation: 2, iam: 1, route53: 1, cloudcontrol: 2, tag: 2, "resource-explorer-2": 2, servicediscovery: 3, wafv2: 2,
 };
+
+// Someone is watching these reads, so they don't take a global slot: the cloud map fills all of those for seconds. Their
+// own cap per region (6) is what bounds them, on top of the global one.
+const OWN_SLOTS = "logs/tail";
 
 // SDK serviceId (client.config.serviceId) → the name limits and diagnostics use: the IAM prefix where it differs.
 const SERVICE_IDS: Readonly<Record<string, string>> = {
@@ -36,6 +42,14 @@ export const serviceName = (serviceId: string): string => {
   const id = serviceId.trim().toLowerCase();
   return Object.hasOwn(SERVICE_IDS, id) ? SERVICE_IDS[id] : id.replace(/\s+/g, "-") || "aws";
 };
+
+// What a CloudWatch Logs call is for: reading lines as they are (GetLogEvents, FilterLogEvents without a pattern), a
+// filter pattern scanned over a range, Logs Insights, or anything else (listing groups and streams: undefined).
+function logsClass(op: string, command: unknown): "tail" | "search" | "insights" | undefined {
+  if (op === "GetLogEvents") return "tail";
+  if (op === "FilterLogEvents") return (command as { input?: { filterPattern?: string } }).input?.filterPattern ? "search" : "tail";
+  return op === "StartQuery" || op === "GetQueryResults" ? "insights" : undefined;
+}
 
 const THROTTLED = /Throttl|TooManyRequests|RequestLimitExceeded|SlowDown|ProvisionedThroughputExceeded|RequestThrottled|PriorRequestNotComplete|BandwidthLimitExceeded/;
 const SAMPLES = 200; // latencies kept per service@region for the p95 estimate
@@ -67,11 +81,14 @@ const globalCap = () => {
   const n = Number(process.env.CONSOLE_AWS_CONCURRENCY);
   return Number.isInteger(n) && n >= 1 && n <= 256 ? n : GLOBAL_DEFAULT;
 };
+const slotName = (key: string) => key.slice(0, key.lastIndexOf("@"));
 const perKey = (key: string) => {
-  const service = key.slice(0, key.lastIndexOf("@"));
+  const service = slotName(key);
   return Object.hasOwn(PER_SERVICE, service) ? PER_SERVICE[service] : PER_SERVICE_DEFAULT;
 };
-const state = (): State => (g.__consoleAwsLimiter ??= { limiter: keyedLimiter({ global: globalCap(), perKey }), signal: new AsyncLocalStorage(), counters: new Map() });
+const state = (): State => (g.__consoleAwsLimiter ??= {
+  limiter: keyedLimiter({ global: globalCap(), perKey, ownSlots: (key) => slotName(key) === OWN_SLOTS }), signal: new AsyncLocalStorage(), counters: new Map(),
+});
 
 // ---------- cancellation ----------
 
@@ -192,10 +209,11 @@ export function limitedClient<C extends SdkClient>(client: C, service?: string, 
       const signals = [opts?.abortSignal, currentCallSignal(), switchSignal ? switched.signal : undefined].filter((s): s is AbortSignal => !!s);
       const abortSignal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
       const r = await (where ??= regionOf(c.config));
-      return await state().limiter.run(`${svc}@${r}`, async () => {
+      const op = operationOf(command);
+      const cls = svc === "logs" ? logsClass(op, command) : undefined;
+      return await state().limiter.run(`${cls ? `${svc}/${cls}` : svc}@${r}`, async () => {
         const k = counter(svc, r);
         k.requests++;
-        const op = operationOf(command);
         const t0 = performance.now();
         try {
           const out = (await send(command, abortSignal ? { ...opts, abortSignal } : opts)) as Meta;
@@ -257,10 +275,12 @@ export function awsCallStats(): AwsCallStat[] {
   for (const [key, c] of s.counters) {
     out.set(key, { service: c.service, region: c.region, requests: c.requests, attempts: c.attempts, throttled: c.throttled, errors: c.errors, p95Ms: p95(c.latencies), active: 0, queued: 0 });
   }
-  for (const [key, l] of Object.entries(live)) {
-    const at = key.lastIndexOf("@");
-    const row = out.get(key) ?? { service: key.slice(0, at), region: key.slice(at + 1), requests: 0, attempts: 0, throttled: 0, errors: 0, p95Ms: 0, active: 0, queued: 0 };
-    out.set(key, { ...row, active: l.active, queued: l.queued });
+  // One line per service and region: the kinds of CloudWatch Logs reads ("logs/tail@…") add up.
+  for (const [slot, l] of Object.entries(live)) {
+    const at = slot.lastIndexOf("@");
+    const service = slot.slice(0, at).split("/")[0], region = slot.slice(at + 1), key = `${service}@${region}`;
+    const row = out.get(key) ?? { service, region, requests: 0, attempts: 0, throttled: 0, errors: 0, p95Ms: 0, active: 0, queued: 0 };
+    out.set(key, { ...row, active: row.active + l.active, queued: row.queued + l.queued });
   }
   return [...out.values()].sort((a, b) => a.service.localeCompare(b.service) || a.region.localeCompare(b.region));
 }

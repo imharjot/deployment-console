@@ -167,7 +167,7 @@ function UsersAdmin({ me }: { me: Me }) {
       className: "whitespace-nowrap text-fg-2",
       cell: (u) => <span title={u.lastLoginAt ? stamp(u.lastLoginAt) : undefined}>{u.lastLoginAt ? <TimeAgo at={u.lastLoginAt} /> : <span className="text-fg-3">never</span>}</span>,
     },
-    { key: "added", header: "Added", label: "Added", slot: "meta", className: "whitespace-nowrap text-fg-2", cell: (u) => <span title={stamp(u.createdAt)}><TimeAgo at={u.createdAt} /></span> },
+    { key: "added", header: "Added", label: "Added", slot: "meta", className: "whitespace-nowrap text-fg-2", cell: (u) => <TimeAgo at={u.createdAt} /> },
     {
       key: "actions",
       header: <span className="sr-only">Actions</span>,

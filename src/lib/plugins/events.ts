@@ -5,7 +5,7 @@ import type { State } from "../types.ts";
 type Base = { at: number; url: string /* deep link into the console */ };
 export type ServiceEventType = "service.down" | "service.degraded" | "service.recovered";
 export type ConsoleEvent =
-  | (Base & { type: ServiceEventType; env: string; envLabel: string; protected: boolean; key: string; name: string; state: State; previous: State; reasons: string[] })
+  | (Base & { type: ServiceEventType; env: string; envLabel: string; protected: boolean; key: string; name: string; state: State; previous: State; reasons: string[]; since?: number /* recovered: when the problem began */ })
   | (Base & { type: "action"; env: string; envLabel: string; protected: boolean; target: string; action: string; actor: string; reason?: string; result: "ok" | "error"; detail?: string })
   // env/protected are set when the branch deploys to a known env, so env filters can apply to CI too.
   | (Base & { type: "ci.failed"; repo: string; branch: string; workflow: string; title: string; sha: string; actor: string; runId?: number; attempt?: number; runUrl?: string; env?: string; protected?: boolean })
@@ -50,7 +50,7 @@ export function matches(sub: Subscription, e: ConsoleEvent): boolean {
   return sub.envs === "protected" ? !!prot : sub.envs.includes(env);
 }
 
-// Same key within the dedupe window = the same news (a service flapping, a watcher double-firing).
+// The same key within a minute is the same news (a service flapping, a watcher double-firing).
 export function eventKey(e: ConsoleEvent): string {
   switch (e.type) {
     case "service.down":
@@ -71,16 +71,39 @@ export function eventKey(e: ConsoleEvent): string {
   }
 }
 
-// Returns true when (integration, key) was not seen within `windowMs`; remembers it either way.
-export function createDeduper(windowMs = 60_000) {
-  const seen = new Map<string, number>();
-  return (integration: string, key: string, now = Date.now()): boolean => {
-    if (seen.size > 5_000) for (const [k, t] of seen) if (now - t >= windowMs) seen.delete(k);
-    const k = `${integration}\u0000${key}`;
-    const last = seen.get(k);
-    if (last !== undefined && now - last < windowMs) return false;
-    seen.set(k, now);
-    return true;
+// How bad what was said of a resource is; a recovery, or nothing, is no problem.
+const BAD: Partial<Record<EventType, number>> = { "service.degraded": 1, "service.down": 2 };
+
+// Decides whether an integration gets an event now, so that a flapping service doesn't flood a channel and the last
+// message about it still says how it is. 0: send it. More: the same news went out less than a minute ago, but something
+// else was said since; ask again in so many ms (`again`) with what is true by then. undefined: nothing to add.
+// `reached`: the worst that was said of the incident before this event, and whether the integration subscribes to it: what
+// it was told, as long as this process hasn't told it anything itself (it was restarted). None: the event begins an
+// incident. Within one, a problem is only news when it is worse than what the integration believes, and a recovery only to
+// who was told of the problem.
+export function createGate(windowMs = 60_000) {
+  const sent = new Map<string, number>(); // integration + news → when
+  const last = new Map<string, EventType>(); // integration + resource → the last thing said about its state
+  const waiting = new Map<string, number>(); // integration + resource → when somebody asks again
+  return (integration: string, e: ConsoleEvent, now = Date.now(), again = false, reached?: { type: EventType; heard: boolean }): number | undefined => {
+    if (sent.size > 5_000) for (const [k, t] of sent) if (now - t >= windowMs) sent.delete(k);
+    const news = `${integration}\u0000${eventKey(e)}`;
+    const about = "key" in e ? `${integration}\u0000${e.env}\u0000${e.key}` : undefined;
+    if (about && again) waiting.delete(about);
+    if (about) {
+      const believed = BAD[last.get(about) ?? (reached?.heard ? reached.type : "service.recovered")] ?? 0;
+      if (e.type === "service.recovered" ? !believed : (again || reached) && believed >= BAD[e.type]!) return undefined;
+    }
+    const wait = (sent.get(news) ?? -Infinity) + windowMs - now;
+    if (about && last.get(about) === e.type && (again || wait > 0)) return undefined;
+    if (wait > 0) {
+      if (!about || (waiting.get(about) ?? 0) > now) return undefined;
+      waiting.set(about, now + wait);
+      return wait;
+    }
+    sent.set(news, now);
+    if (about) last.set(about, e.type);
+    return 0;
   };
 }
 
@@ -111,6 +134,12 @@ export interface Described {
   links: { label: string; url: string }[];
 }
 
+// "under a minute", "12 min", "3 h 5 min".
+const lasted = (ms: number) => {
+  const m = Math.floor(ms / 60_000);
+  return m < 1 ? "under a minute" : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`;
+};
+
 export function describe(e: ConsoleEvent): Described {
   const open = { label: "Open in console", url: e.url };
   switch (e.type) {
@@ -119,6 +148,7 @@ export function describe(e: ConsoleEvent): Described {
     case "service.recovered": {
       const verb = e.type === "service.down" ? "is down" : e.type === "service.degraded" ? "is degraded" : "recovered";
       const fields: Described["fields"] = [["Environment", e.envLabel], ["Service", e.name], ["State", `${e.previous} → ${e.state}`]];
+      if (e.since !== undefined) fields.push(["Lasted", lasted(e.at - e.since)]);
       if (e.reasons.length) fields.push(["Reason", e.reasons.slice(0, 3).join("; ")]);
       return { tone: e.type === "service.down" ? "bad" : e.type === "service.degraded" ? "warn" : "ok", title: `${e.name} ${verb} in ${e.envLabel}`, fields, links: [open] };
     }

@@ -1,70 +1,27 @@
-// Client-side log buffer for the viewer. Plain arrays + typed parallel arrays; React never holds lines in state.
-// Bounded twice (F49): by lines (default 200k) and by bytes (64 MB, 16 MB on devices reporting ≤ 4 GB of memory), and
-// one line keeps at most 32k characters. Old lines drop in batches so a busy service can stream for hours without
-// growing — 200k lines of 2 KB JSON would otherwise be 800 MB.
+// Client-side log buffer for the viewer: parallel arrays, so React never holds lines in state. One store holds one result
+// (the live tail, or one search); a new search gets a new store or reset(), never the last one's leftovers.
+//
+// Bounded twice: by lines (default 200k) and by bytes (64 MB, 16 MB on devices reporting ≤ 4 GB of memory). Old lines drop
+// in batches so a busy service can stream for hours without growing: 200k lines of 2 KB JSON would otherwise be 800 MB.
+// A line is kept whole, however long (CloudWatch's limit is 1 MB), so a filter sees what a range search sees; whoever
+// draws it cuts it.
+//
+// Every line has an id that never changes and is never reused: select, scroll to and key rows by it, not by position,
+// because positions move when older or late lines arrive. Readers overlap on purpose, so a line that is already held is
+// recognised by its stream, time, text and how many times that repeats, and is not added twice.
+import { continuesLine, LEVELS, levelOf, passesMin, type Level } from "./loglevel.ts";
 import type { Compiled } from "./logquery.ts";
 import type { LogLine } from "./types.ts";
 
-export const LEVELS = ["", "trace", "debug", "info", "warn", "error", "fatal"] as const;
-export type Level = 0 | 1 | 2 | 3 | 4 | 5 | 6;
-
-// Cheap level sniff on the first 300 chars: pino numeric levels, Go slog/zap text, plain prefixes.
-export function sniffLevel(msg: string): Level {
-  const head = msg.length > 300 ? msg.slice(0, 300) : msg;
-  const n = /"level"\s*:\s*(\d{2})/.exec(head);
-  if (n) {
-    const v = Number(n[1]);
-    return v >= 60 ? 6 : v >= 50 ? 5 : v >= 40 ? 4 : v >= 30 ? 3 : v >= 20 ? 2 : 1;
-  }
-  const t = /(?:"level"\s*:\s*"|level=|\b)(fatal|panic|error|err|warn(?:ing)?|info|debug|trace)\b/i.exec(head);
-  if (!t) return 0;
-  const w = t[1].toLowerCase();
-  return w === "fatal" || w === "panic" ? 6 : w.startsWith("err") ? 5 : w.startsWith("warn") ? 4 : w === "info" ? 3 : w === "debug" ? 2 : 1;
-}
-
-// Readable one-line summary of a structured (JSON) log line; plain text passes through.
-// Only called for the ~70 rows on screen, so parsing cost is irrelevant even on 200k-line buffers.
-const SKIP = new Set(["level", "time", "pid", "hostname", "v", "ts", "msg", "message", "logger"]);
-export function prettyLine(raw: string): string {
-  const t = raw.trimStart();
-  if (t[0] !== "{" || t.length > 20_000) return raw;
-  let o: Record<string, unknown>;
-  try {
-    o = JSON.parse(t);
-  } catch {
-    return raw;
-  }
-  const parts: string[] = [];
-  const msg = (o.msg ?? o.message) as string | undefined;
-  const req = o.req as { method?: string; url?: string } | undefined;
-  const res = o.res as { statusCode?: number } | undefined;
-  const request = o.request as { method?: string; uri?: string; host?: string } | undefined;
-  const err = o.err as { type?: string; message?: string } | undefined;
-  if (req?.method || request?.method) parts.push(`${req?.method ?? request?.method} ${req?.url ?? request?.uri ?? ""}`.trim());
-  const status = res?.statusCode ?? (o.status as number | undefined);
-  if (status !== undefined) parts.push(`→ ${status}`);
-  if (typeof o.responseTime === "number") parts.push(`${o.responseTime}ms`);
-  if (err) parts.push(`${err.type ?? "Error"}: ${err.message ?? ""}`);
-  const rest: string[] = [];
-  for (const [k, v] of Object.entries(o)) {
-    if (SKIP.has(k) || k === "req" || k === "res" || k === "err" || k === "request" || k === "responseTime" || k === "status") continue;
-    if (rest.length >= 6) break;
-    rest.push(`${k}=${typeof v === "object" ? JSON.stringify(v) : String(v)}`);
-  }
-  return [msg, ...parts, ...rest].filter(Boolean).join("  ");
-}
+export { prettyLine } from "./logpretty.ts";
+export { LEVELS, levelOf, type Level };
 
 export interface QueryState {
   q: Compiled | null;
   minLevel: Level;
-  range: [number, number] | null; // time window from the histogram brush
-  mode: "filter" | "highlight";
 }
-const NO_QUERY: QueryState = { q: null, minLevel: 0, range: null, mode: "filter" };
+const NO_QUERY: QueryState = { q: null, minLevel: 0 };
 
-// Per-line cap: a 5 MB stack dump keeps its first 32k characters and says how much was cut.
-export const MAX_LINE_CHARS = 32_000;
-export const clipLine = (m: string) => (m.length > MAX_LINE_CHARS ? `${m.slice(0, MAX_LINE_CHARS)} …[line cut: ${(m.length - MAX_LINE_CHARS).toLocaleString("en-US")} more characters]` : m);
 // What a line costs in memory, roughly: UTF-16 text plus its slots in the parallel arrays.
 export const lineBytes = (m: string) => m.length * 2 + 40;
 export function defaultMaxBytes(): number {
@@ -72,25 +29,77 @@ export function defaultMaxBytes(): number {
   return typeof mem === "number" && mem <= 4 ? 16 * 1024 * 1024 : 64 * 1024 * 1024;
 }
 
+// Where a page's lines come from: LogLine[1] is an index into a list of these. A bare name is a stream without a service.
+export type LineSource = string | { stream: string; group?: string; service?: string; container?: string };
+
+// A line that continues another (a stack frame) belongs to the one before it only when both were written together.
+const CONTINUES_MS = 1000;
+// After clear(), how far back a reader may still look: its overlap (30 s, for lines that arrive late) with room to spare.
+const LOOK_BACK_MS = 60_000;
+const HIDDEN = 0, MATCH = 1, CARRIED = 2;
+
+// First position in a sorted array whose value is ≥ x.
+function lowerBound(a: number[], x: number): number {
+  let lo = 0, hi = a.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (a[mid] < x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+// `a` with positions from…to replaced by `mid`. Appending, by far the most common case, doesn't copy.
+function replaced<T>(a: T[], from: number, to: number, mid: T[]): T[] {
+  if (from < a.length) return a.slice(0, from).concat(mid, a.slice(to));
+  for (const x of mid) a.push(x);
+  return a;
+}
+
+// What makes a line itself for readers that overlap; copies of one line share it.
+const identity = (ts: number, stream: number, msg: string) => `${ts} ${stream} ${msg}`;
+
+interface Fresh {
+  ts: number;
+  stream: number;
+  msg: string;
+  level: Level;
+}
+
 export class LogStore {
+  id: number[] = [];
   ts: number[] = [];
   stream: number[] = [];
   msg: string[] = [];
-  level: Level[] = [];
+  level: Level[] = []; // what the line itself declares; 0 when it declares nothing
   streams: string[] = [];
-  dropped = 0; // lines trimmed from the front since creation (keeps scroll position stable)
+  services: (string | undefined)[] = []; // the service of each stream, when the reader named it
+  containers: (string | undefined)[] = []; // and its container
+  groups: (string | undefined)[] = []; // and its log group: two groups can have a stream of the same name
+  dropped = 0; // lines trimmed from the front since creation
+  // What a continuation line takes from the line it continues; -1 for a line that stands on its own.
+  private carry: number[] = [];
+  private shown: number[] = []; // per line, only while something filters: hidden, a match, or carried by a match
   private qs: QueryState = NO_QUERY;
   private index: number[] | null = null; // visible line indices when anything filters
-  matchRows: number[] = []; // visible row numbers of query matches (for n / N navigation)
   private streamIds = new Map<string, number>();
+  private newest = 0; // ids of appended lines count up, of older pages down: "arrived since" is a comparison
+  private oldest = 0;
+  private seenId = 0;
+  private unseenCount = 0;
+  private leftUntil = -Infinity; // lines up to this time stay away: they were trimmed, or cleared longer ago than a reader looks back
+  private cleared = new Map<string, number>(); // the recent lines clear() removed, by identity, with their number of copies
+  private clearedUntil = -Infinity; // the time of the newest of them
 
   readonly capacity: number;
   readonly maxBytes: number;
+  private readonly selected: boolean;
   bytes = 0; // estimated memory held by the lines (lineBytes)
 
-  constructor(capacity = 200_000, maxBytes = defaultMaxBytes()) {
+  // `selected`: the lines were chosen by a filter on the server, so the line before one may be missing and nothing is inherited.
+  constructor(capacity = 200_000, maxBytes = defaultMaxBytes(), { selected = false }: { selected?: boolean } = {}) {
     this.capacity = capacity;
     this.maxBytes = maxBytes;
+    this.selected = selected;
   }
 
   get size() {
@@ -105,83 +114,208 @@ export class LogStore {
     return this.qs;
   }
 
+  // Lines that pass the filter and arrived since markSeen(). Older pages never count.
+  get unseen() {
+    return this.unseenCount;
+  }
+  // Call while the newest line is on screen.
+  markSeen() {
+    this.seenId = this.newest;
+    this.unseenCount = 0;
+  }
+
   // Map a visible row number to a line index.
   lineAt(row: number) {
     return this.index ? this.index[row] : row;
   }
 
-  mapStreams(names: string[]): number[] {
-    return names.map((n) => {
-      let id = this.streamIds.get(n);
+  // The line with this id, or -1 once it was trimmed or cleared.
+  indexOf(id: number) {
+    return this.id.indexOf(id);
+  }
+  // The row a line is shown in, or -1 when it is filtered out or gone. To keep the view still, remember the top row's id
+  // before a change and scroll to this row after it.
+  rowOf(id: number) {
+    const i = this.indexOf(id);
+    if (i < 0 || !this.index) return i;
+    const row = lowerBound(this.index, i);
+    return this.index[row] === i ? row : -1;
+  }
+  // The first row at or after a time: where to go when the remembered line itself is no longer shown.
+  rowAtTime(ts: number) {
+    const i = lowerBound(this.ts, ts);
+    return Math.min(this.index ? lowerBound(this.index, i) : i, Math.max(0, this.visibleCount - 1));
+  }
+  // The level to draw a line with: its own, else that of the line it continues.
+  levelAt(i: number): Level {
+    return (this.level[i] || Math.max(0, this.carry[i])) as Level;
+  }
+  // Shown only because it continues a line that matches: a range search, which sees each line alone, doesn't return it.
+  isCarried(i: number) {
+    return this.index !== null && this.shown[i] === CARRIED;
+  }
+  // Which of several identical lines this is (same stream, millisecond and text), from 0. With those it names the line exactly.
+  copyOf(i: number) {
+    let n = 0;
+    for (let j = i - 1; j >= 0 && this.ts[j] === this.ts[i]; j--) if (this.stream[j] === this.stream[i] && this.msg[j] === this.msg[i]) n++;
+    return n;
+  }
+
+  private streamsOf(sources: LineSource[]): number[] {
+    return sources.map((s) => {
+      const { stream, group, service, container }: Exclude<LineSource, string> = typeof s === "string" ? { stream: s } : s;
+      const key = `${group ?? ""}:${stream}`; // neither name can hold a colon
+      let id = this.streamIds.get(key);
       if (id === undefined) {
         id = this.streams.length;
-        this.streams.push(n);
-        this.streamIds.set(n, id);
+        this.streams.push(stream);
+        this.groups.push(group);
+        this.streamIds.set(key, id);
       }
+      this.services[id] ??= service;
+      this.containers[id] ??= container;
       return id;
     });
   }
 
-  // Pages arrive in time order, but streams flush to CloudWatch independently, so a page can start before the newest
-  // line already held. The overlapping tail is merged back into order; only that tail moves.
-  append(lines: LogLine[], pageStreams: string[]): { added: number; trimmed: number } {
+  // The lines of a page that aren't held yet, oldest first. A page counts every copy of a line in it, so it must hold a
+  // whole millisecond or none of it. `gone`: lines that left the view and count as held.
+  private fresh(page: LogLine[], sources: LineSource[], gone?: Map<string, number>): Fresh[] {
+    const ids = this.streamsOf(sources);
+    let sorted = page;
+    for (let i = 1; i < page.length; i++) {
+      if (page[i][0] < page[i - 1][0]) {
+        sorted = [...page].sort((a, b) => a[0] - b[0]); // stable: lines of one millisecond keep their order
+        break;
+      }
+    }
+    const held = new Map<string, number>();
+    const last = sorted[sorted.length - 1][0];
+    for (let i = lowerBound(this.ts, sorted[0][0]); i < this.ts.length && this.ts[i] <= last; i++) {
+      const k = identity(this.ts[i], this.stream[i], this.msg[i]);
+      held.set(k, (held.get(k) ?? gone?.get(k) ?? 0) + 1);
+    }
+    const out: Fresh[] = [];
+    for (const [ts, s, msg] of sorted) {
+      const stream = ids[s] ?? 0;
+      if (held.size || gone?.size) {
+        const k = identity(ts, stream, msg), n = held.get(k) ?? gone?.get(k);
+        if (n) {
+          held.set(k, n - 1);
+          continue;
+        }
+      }
+      out.push({ ts, stream, msg, level: levelOf(msg) });
+    }
+    return out;
+  }
+
+  // Newer lines, in any overlap with what is held: known ones are skipped, late ones go where their time belongs.
+  append(lines: LogLine[], sources: LineSource[]): { added: number; trimmed: number } {
     if (!lines.length) return { added: 0, trimmed: 0 };
-    const ids = this.mapStreams(pageStreams);
-    let at = this.ts.length;
-    while (at > 0 && this.ts[at - 1] > lines[0][0]) at--;
-    const old = { ts: this.ts.splice(at), stream: this.stream.splice(at), msg: this.msg.splice(at), level: this.level.splice(at) };
-    if (old.ts.length) this.forgetFrom(at);
-    let j = 0;
-    const keepOld = (upTo: number) => {
-      for (; j < old.ts.length && old.ts[j] <= upTo; j++) {
-        this.ts.push(old.ts[j]);
-        this.stream.push(old.stream[j]);
-        this.msg.push(old.msg[j]);
-        this.level.push(old.level[j]);
+    let add = this.fresh(lines, sources, this.cleared);
+    // The overlap of the next read must not bring back what was cleared or trimmed.
+    if (this.leftUntil > -Infinity) add = add.filter((l) => l.ts > this.leftUntil);
+    this.place(add, false);
+    // No reader looks back that far any more: a time is enough to keep the cleared lines away.
+    if (this.cleared.size && this.size && this.ts[this.size - 1] - LOOK_BACK_MS > this.clearedUntil) {
+      this.leftUntil = Math.max(this.leftUntil, this.clearedUntil);
+      this.cleared.clear();
+    }
+    return { added: add.length, trimmed: this.trim() };
+  }
+
+  // Older history (scroll-up paging): as much of its newest end as fits both limits. Returns how many lines were added.
+  prepend(lines: LogLine[], sources: LineSource[]): number {
+    if (!lines.length) return 0;
+    const add = this.fresh(lines, sources);
+    let from = add.length;
+    let budget = this.maxBytes - this.bytes;
+    while (from > 0 && add.length - from < this.capacity - this.size && lineBytes(add[from - 1].msg) <= budget) budget -= lineBytes(add[--from].msg);
+    const kept = from ? add.slice(from) : add;
+    this.place(kept, true);
+    return kept.length;
+  }
+
+  // Merge new lines into the buffer by time. Only the stretch they overlap is rebuilt; what is behind it just moves.
+  // Within one millisecond an older page goes before the lines held, a newer one after them.
+  private place(add: Fresh[], older: boolean) {
+    if (!add.length) return;
+    const past = (t: number) => (older ? lowerBound(this.ts, t) : lowerBound(this.ts, t + 1));
+    const from = past(add[0].ts), to = past(add[add.length - 1].ts);
+    let unseen = this.unseenCount - this.unseenIn(from, to);
+    const id: number[] = [], ts: number[] = [], stream: number[] = [], msg: string[] = [], level: Level[] = [], carry: number[] = [];
+    if (older) this.oldest -= add.length;
+    let nextId = older ? this.oldest : this.newest + 1;
+    let j = from;
+    const keep = (until: number) => {
+      for (; j < until; j++) {
+        id.push(this.id[j]);
+        ts.push(this.ts[j]);
+        stream.push(this.stream[j]);
+        msg.push(this.msg[j]);
+        level.push(this.level[j]);
+        carry.push(this.carry[j]);
       }
     };
-    for (const [t, s, raw] of lines) {
-      keepOld(t);
-      const m = clipLine(raw);
-      this.ts.push(t);
-      this.stream.push(ids[s] ?? 0);
-      this.msg.push(m);
-      this.level.push(sniffLevel(m));
-      this.bytes += lineBytes(m);
+    for (const l of add) {
+      if (j < to) keep(past(l.ts));
+      id.push(nextId++);
+      ts.push(l.ts);
+      stream.push(l.stream);
+      msg.push(l.msg);
+      level.push(l.level);
+      carry.push(l.level === 0 && continuesLine(l.msg) ? 0 : -1);
+      this.bytes += lineBytes(l.msg);
     }
-    keepOld(Infinity);
-    if (this.active()) for (let i = at; i < this.msg.length; i++) this.consider(i);
-    return { added: lines.length, trimmed: this.trim() };
+    keep(to);
+    if (!older) this.newest = nextId - 1;
+    this.id = replaced(this.id, from, to, id);
+    this.ts = replaced(this.ts, from, to, ts);
+    this.stream = replaced(this.stream, from, to, stream);
+    this.msg = replaced(this.msg, from, to, msg);
+    this.level = replaced(this.level, from, to, level);
+    this.carry = replaced(this.carry, from, to, carry);
+    const end = this.inherit(from, from + id.length);
+    // A late error can also bring out frames held behind it: they leave the old count here and enter the new one below.
+    if (this.index) for (let i = from + id.length; i < end; i++) if (this.id[i] > this.seenId && this.shown[i - add.length] !== HIDDEN) unseen--;
+    if (this.index) {
+      this.shown = replaced(this.shown, from, to, new Array<number>(id.length).fill(HIDDEN));
+      this.reindex(from, end, add.length);
+    }
+    this.unseenCount = unseen + this.unseenIn(from, this.index ? end : from + id.length);
   }
 
-  // Drop visible rows and matches for lines at index ≥ at (they are about to be re-placed).
-  private forgetFrom(at: number) {
-    if (this.index) while (this.index.length && this.index[this.index.length - 1] >= at) this.index.pop();
-    const limit = this.index ? this.index.length : at;
-    while (this.matchRows.length && this.matchRows[this.matchRows.length - 1] >= limit) this.matchRows.pop();
+  // Give continuation lines from…to the level of the line before them in their stream. Returns where the changes end: a line
+  // that arrives late can become the start of frames already held behind it.
+  private inherit(from: number, to: number): number {
+    if (this.selected) return to;
+    const before: number[] = []; // per stream, the last line so far
+    for (let i = from - 1; i >= 0 && this.ts[i] >= this.ts[from] - CONTINUES_MS; i--) before[this.stream[i]] ??= i;
+    let end = to;
+    let until = this.ts[to - 1] + CONTINUES_MS;
+    for (let i = from; i < this.ts.length && (i < to || this.ts[i] <= until); i++) {
+      const prev = before[this.stream[i]];
+      before[this.stream[i]] = i;
+      if (this.carry[i] < 0) continue;
+      const level = prev !== undefined && this.ts[i] - this.ts[prev] <= CONTINUES_MS ? this.levelAt(prev) : 0;
+      if (level === this.carry[i]) continue;
+      this.carry[i] = level;
+      if (i >= to) {
+        end = i + 1;
+        until = this.ts[i] + CONTINUES_MS;
+      }
+    }
+    return end;
   }
 
-  // Older history (scroll-up paging) goes in front, as much of its newest end as fits both limits.
-  prepend(lines: LogLine[], pageStreams: string[]): number {
-    if (!lines.length) return 0;
-    const ids = this.mapStreams(pageStreams);
-    let room = Math.max(0, this.capacity - this.msg.length);
-    let budget = this.maxBytes - this.bytes;
-    const take: { t: number; s: number; m: string }[] = [];
-    for (let i = lines.length - 1; i >= 0 && room > 0; i--, room--) {
-      const m = clipLine(lines[i][2]);
-      if (lineBytes(m) > budget) break;
-      budget -= lineBytes(m);
-      take.push({ t: lines[i][0], s: ids[lines[i][1]] ?? 0, m });
-    }
-    take.reverse();
-    this.ts.unshift(...take.map((l) => l.t));
-    this.stream.unshift(...take.map((l) => l.s));
-    this.msg.unshift(...take.map((l) => l.m));
-    this.level.unshift(...take.map((l) => sniffLevel(l.m)));
-    this.bytes += take.reduce((a, l) => a + lineBytes(l.m), 0);
-    this.rebuild();
-    return take.length;
+  // Judge lines from…to again after `grown` lines were added among them; the rows behind them keep their verdict and move.
+  private reindex(from: number, to: number, grown: number) {
+    const rows = this.index!;
+    const behind = rows.slice(lowerBound(rows, to - grown));
+    rows.length = lowerBound(rows, from);
+    for (let i = from; i < to; i++) this.consider(i);
+    for (const i of behind) rows.push(i + grown);
   }
 
   private trim(): number {
@@ -194,71 +328,66 @@ export class LogStore {
     for (let i = 0; i < n; i++) held -= lineBytes(this.msg[i]);
     while (held > this.maxBytes && n < this.msg.length) held -= lineBytes(this.msg[n++]);
     if (!n) return 0;
-    this.ts.splice(0, n);
-    this.stream.splice(0, n);
-    this.msg.splice(0, n);
-    this.level.splice(0, n);
+    this.leftUntil = Math.max(this.leftUntil, this.ts[n - 1]);
+    if (this.index) {
+      this.index = this.index.slice(lowerBound(this.index, n)).map((i) => i - n);
+      this.shown.splice(0, n);
+    }
+    for (const a of [this.id, this.ts, this.stream, this.msg, this.level, this.carry]) a.splice(0, n);
     this.bytes = held;
     this.dropped += n;
-    if (this.index || this.matchRows.length) this.rebuild();
+    if (this.unseenCount) this.unseenCount = this.unseenIn(0, this.size);
     return n;
   }
 
   private active() {
     const q = this.qs;
-    return !!(q.q || q.minLevel || q.range);
+    return !!(q.q || q.minLevel);
   }
 
-  private base(i: number) {
+  private isVisible(i: number) {
+    return !this.index || this.shown[i] !== HIDDEN;
+  }
+  // A line the filter itself selects: what counts, charts and facets are about, the same lines a range search returns.
+  private isMatch(i: number) {
+    return !this.index || this.shown[i] === MATCH;
+  }
+
+  private hit(i: number, level: Level) {
+    const q = this.qs.q, s = this.stream[i];
+    return !q || q.test({ msg: this.msg[i], level, stream: this.streams[s] ?? "", service: this.services[s] });
+  }
+  private passes(i: number, level: Level) {
     const q = this.qs;
-    if (q.minLevel && (this.level[i] === 0 || this.level[i] < q.minLevel)) return false;
-    if (q.range && (this.ts[i] < q.range[0] || this.ts[i] > q.range[1])) return false;
-    return true;
+    return (!q.minLevel || passesMin(level, q.minLevel)) && this.hit(i, level);
   }
 
-  private hit(i: number) {
-    const q = this.qs.q;
-    return !q || q.test({ msg: this.msg[i], level: this.level[i], stream: this.streams[this.stream[i]] ?? "" });
-  }
-
-  // Place line i: visible or not, match or not. Called in time order.
+  // Place line i, while something filters: visible or not, match or not. Called in time order. A line that doesn't pass on its own level but does
+  // with the level it inherits is shown with the line it continues, and isn't a match.
   private consider(i: number) {
-    if (!this.base(i)) return;
-    const isHit = this.hit(i);
-    if (this.qs.mode === "filter") {
-      if (!isHit) return;
-      this.index!.push(i);
-      if (this.qs.q) this.matchRows.push(this.index!.length - 1);
-    } else {
-      if (this.index) this.index.push(i);
-      if (this.qs.q && isHit) this.matchRows.push(this.index ? this.index.length - 1 : i);
-    }
+    let how = HIDDEN;
+    if (this.passes(i, this.level[i])) how = MATCH;
+    else if (this.carry[i] > 0 && this.passes(i, this.carry[i] as Level)) how = CARRIED;
+    this.shown[i] = how;
+    if (how !== HIDDEN) this.index!.push(i);
   }
 
   setQuery(next: Partial<QueryState>) {
     this.qs = { ...this.qs, ...next };
-    this.rebuild();
+    const on = this.active();
+    this.index = on ? [] : null;
+    this.shown = on ? new Array<number>(this.size).fill(HIDDEN) : [];
+    if (on) for (let i = 0; i < this.size; i++) this.consider(i);
+    this.unseenCount = this.unseenIn(0, this.size);
   }
 
-  // Back-compat convenience: plain substring + minimum level.
-  setFilter(text: string, minLevel: Level = 0) {
-    const t = text.trim().toLowerCase();
-    this.setQuery({
-      minLevel,
-      mode: "filter",
-      q: t ? { test: (l) => l.msg.toLowerCase().includes(t), highlight: null, fields: [] } : null,
-    });
+  private unseenIn(from: number, to: number) {
+    let n = 0;
+    if (this.seenId < this.newest) for (let i = from; i < to; i++) if (this.id[i] > this.seenId && this.isVisible(i)) n++;
+    return n;
   }
 
-  private rebuild() {
-    this.matchRows = [];
-    const needIndex = !!(this.qs.minLevel || this.qs.range || (this.qs.q && this.qs.mode === "filter"));
-    this.index = needIndex ? [] : null;
-    if (!this.active()) return;
-    for (let i = 0; i < this.msg.length; i++) this.consider(i);
-  }
-
-  // Histogram of visible lines: counts per bucket split into error / warn / other.
+  // Histogram of the matching lines: counts per bucket split into error / warn / other.
   histogram(buckets = 80): { t0: number; t1: number; err: number[]; warn: number[]; other: number[] } | null {
     const n = this.visibleCount;
     if (!n) return null;
@@ -268,6 +397,7 @@ export class LogStore {
     const err = new Array(buckets).fill(0), warn = new Array(buckets).fill(0), other = new Array(buckets).fill(0);
     for (let r = 0; r < n; r++) {
       const i = this.lineAt(r);
+      if (!this.isMatch(i)) continue;
       const b = Math.min(buckets - 1, Math.floor(((this.ts[i] - t0) / span) * buckets));
       const l = this.level[i];
       if (l >= 5) err[b]++;
@@ -277,45 +407,82 @@ export class LogStore {
     return { t0, t1, err, warn, other };
   }
 
-  // Top values of a field over the newest `sample` visible lines.
+  // Top values of a field over the newest `sample` visible lines. Terms ignore case, so spellings that differ only in case
+  // are one row, under the most common one.
   facets(get: (msg: string) => string | undefined, sample = 50_000, top = 6): { value: string; count: number }[] {
     const counts = new Map<string, number>();
     const n = this.visibleCount;
     for (let r = Math.max(0, n - sample); r < n; r++) {
-      const v = get(this.msg[this.lineAt(r)]);
+      const i = this.lineAt(r);
+      const v = this.isMatch(i) ? get(this.msg[i]) : undefined;
       if (v !== undefined) counts.set(v, (counts.get(v) ?? 0) + 1);
     }
-    return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, top).map(([value, count]) => ({ value, count }));
+    const rows = new Map<string, { value: string; count: number }>();
+    for (const [value, count] of [...counts].sort((a, b) => b[1] - a[1])) {
+      const row = rows.get(value.toLowerCase());
+      if (row) row.count += count;
+      else rows.set(value.toLowerCase(), { value, count });
+    }
+    return [...rows.values()].sort((a, b) => b.count - a.count).slice(0, top);
   }
 
   levelCounts(sample = 200_000): number[] {
     const out = [0, 0, 0, 0, 0, 0, 0];
     const n = this.visibleCount;
-    for (let r = Math.max(0, n - sample); r < n; r++) out[this.level[this.lineAt(r)]]++;
+    for (let r = Math.max(0, n - sample); r < n; r++) {
+      const i = this.lineAt(r);
+      if (this.isMatch(i)) out[this.level[i]]++;
+    }
     return out;
   }
 
   streamCounts(): { name: string; count: number }[] {
     const c = new Array(this.streams.length).fill(0);
     const n = this.visibleCount;
-    for (let r = 0; r < n; r++) c[this.stream[this.lineAt(r)]]++;
+    for (let r = 0; r < n; r++) {
+      const i = this.lineAt(r);
+      if (this.isMatch(i)) c[this.stream[i]]++;
+    }
     return this.streams.map((name, i) => ({ name, count: c[i] })).filter((x) => x.count).sort((a, b) => b.count - a.count);
   }
 
-  // Fresh start for a new target: counters back to zero.
+  // Fresh start for another result: no lines, no streams, counters at zero. The query stays, and ids go on counting, so a
+  // selection made in the old result can never land on a line of the new one.
   reset() {
     this.clear();
     this.dropped = 0;
+    this.leftUntil = -Infinity;
+    this.cleared.clear();
+    this.clearedUntil = -Infinity;
+    this.streams = [];
+    this.services = [];
+    this.containers = [];
+    this.groups = [];
+    this.streamIds.clear();
   }
 
+  // Empty the view and keep following: the lines it held stay away, while one that is older but only arrives now still shows.
   clear() {
-    this.dropped += this.msg.length;
+    if (this.size) {
+      this.clearedUntil = Math.max(this.clearedUntil, this.ts[this.size - 1]);
+      const from = this.clearedUntil - LOOK_BACK_MS;
+      this.leftUntil = Math.max(this.leftUntil, from);
+      for (const k of this.cleared.keys()) if (parseInt(k, 10) <= from) this.cleared.delete(k);
+      for (let i = lowerBound(this.ts, from + 1); i < this.size; i++) {
+        const k = identity(this.ts[i], this.stream[i], this.msg[i]);
+        this.cleared.set(k, (this.cleared.get(k) ?? 0) + 1);
+      }
+    }
+    this.dropped += this.size;
     this.bytes = 0;
+    this.id = [];
     this.ts = [];
     this.stream = [];
     this.msg = [];
     this.level = [];
-    this.matchRows = [];
+    this.carry = [];
+    this.shown = [];
     if (this.index) this.index = [];
+    this.markSeen();
   }
 }

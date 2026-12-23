@@ -37,6 +37,8 @@ function specs(region: string): Spec[] {
     }));
     return [
       ...ecs("staging"), ...ecs("production"), ...lambdas,
+      // billing's second container
+      { name: LOG_GROUPS.ecs("production", "billing-pdf"), retention: 30, bytes: size("billing-pdf", 40), kms: KMS_KEYS.app.arn, tags: { Environment: "production" }, age: 90 },
       { name: LOG_GROUPS.rds, retention: 7, bytes: size("rds", 400), tags: { Environment: "production" }, age: 500, filters: 1 },
       { name: LOG_GROUPS.codebuild, retention: 30, bytes: size("codebuild", 40), tags: {}, age: 300 },
       { name: PUBLIC_API_ACCESS_LOG, retention: 30, bytes: size("apigw", 80), tags: { Environment: "production" }, age: 250 },

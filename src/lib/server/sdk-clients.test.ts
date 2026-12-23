@@ -117,7 +117,35 @@ const logs = fake("CloudWatch Logs", "eu-west-1", 30);
 const same = limitedClient(logs);
 out.idempotent = limitedClient(same, "other") === logs && limitedClient(logs).send === same.send;
 await Promise.all(Array.from({ length: 6 }, () => logs.send("q")));
-out.logsPeak = peak; // logs: 2 per region
+out.logsPeak = peak; // logs, listing: 2 per region
+peak = 0;
+
+// Each kind of CloudWatch Logs read has slots of its own: a tail starts at once while searches, Insights and listing are full.
+const op = (name, input = {}) => ({ schema: [9, "com.amazonaws.cloudwatchlogs", name], input });
+const slow = limitedClient(fake("CloudWatch Logs", "eu-north-1", 300));
+const kinds = {
+  search: op("FilterLogEvents", { filterPattern: "ERROR" }), insights: op("StartQuery"), results: op("GetQueryResults"),
+  list: op("DescribeLogStreams"),
+  tail: op("GetLogEvents"), live: op("FilterLogEvents"),
+};
+const busy = ["search", "insights", "results", "list"].flatMap((k) => Array.from({ length: 5 }, () => slow.send(kinds[k])));
+await new Promise((r) => setTimeout(r, 5));
+out.busyPeak = peak; // 2 searches + 3 Insights calls + 2 listings
+const tails = [1, 2, 3].flatMap(() => [slow.send(kinds.tail), slow.send(kinds.live)]);
+await new Promise((r) => setTimeout(r, 5));
+out.withTails = peak;
+out.oneLine = awsCallStats().filter((s) => s.region === "eu-north-1").map((s) => [s.service, s.active, s.queued]);
+await Promise.all([...tails, ...busy]);
+peak = 0;
+
+// A cloud map refresh: many services at once fill every global slot and queue for more. A tail still starts at once.
+const map = Array.from({ length: 8 }, (_, i) => limitedClient(fake("Service " + i, "eu-central-1", 200))).flatMap((c) => Array.from({ length: 6 }, () => c.send("list")));
+await new Promise((r) => setTimeout(r, 5));
+out.mapPeak = peak;
+const during = [slow.send(kinds.tail), slow.send(kinds.live)];
+await new Promise((r) => setTimeout(r, 5));
+out.tailsDuringMap = peak - out.mapPeak;
+await Promise.all([...map, ...during]);
 peak = 0;
 
 // withCallSignal: queued calls never start once the caller's signal fires; in-flight ones abort.
@@ -145,13 +173,18 @@ test("limitedClient: service and region from the client, idempotent, per-service
   const out = JSON.parse(execFileSync(process.execPath, ["--conditions=react-server", "--no-warnings", "--input-type=module", "-e", scenario], { encoding: "utf8", timeout: 60_000, env: { ...process.env, CONSOLE_AWS_CONCURRENCY: "" } }));
   assert.deepEqual(out.names, ["elasticloadbalancing", "logs", "route53", "ecs", "tag", "states"]);
   assert.equal(out.idempotent, true);
-  assert.equal(out.logsPeak, 2, "CloudWatch Logs gets 2 slots per region");
+  assert.equal(out.logsPeak, 2, "listing CloudWatch Logs gets 2 slots per region");
+  assert.equal(out.busyPeak, 2 + 3 + 2, "searches, Insights and listing each keep to their own slots");
+  assert.equal(out.withTails, 7 + 6, "six tail reads start although 20 other calls came first");
+  assert.equal(out.mapPeak, 16, "everything else shares the global cap");
+  assert.equal(out.tailsDuringMap, 2, "a tail starts at once while the cloud map holds every global slot");
+  assert.deepEqual(out.oneLine, [["logs", 13, 13]], "diagnostics keep one line for CloudWatch Logs per region");
   assert.equal(out.sees, true);
   assert.equal(out.outside, true);
   // The first call was in flight (aborted by the signal); the other two were queued behind iam's single slot and never started.
   assert.deepEqual(out.cancelled, ["TimeoutError", "TimeoutError", "TimeoutError"]);
   assert.deepEqual(out.startedAfterAbort, []);
-  const row = (service: string) => out.stats.find((s: { service: string }) => s.service === service);
+  const row = (service: string) => out.stats.find((s: { service: string; region: string }) => s.service === service && s.region !== "eu-north-1");
   assert.deepEqual(row("logs"), { service: "logs", region: "eu-west-1", requests: 6, attempts: 6, throttled: 0, errors: 0, active: 0, queued: 0, hasP95: true });
   assert.deepEqual(row("iam"), { service: "iam", region: "us-east-1", requests: 1, attempts: 1, throttled: 0, errors: 1, active: 0, queued: 0, hasP95: true }, "only the in-flight call reached AWS");
   assert.deepEqual(row("ecs"), { service: "ecs", region: "us-east-1", requests: 2, attempts: 4, throttled: 1, errors: 1, active: 0, queued: 0, hasP95: true });

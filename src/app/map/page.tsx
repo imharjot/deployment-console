@@ -10,7 +10,7 @@
 // resource). Phones open on the list (F23); held upright, the map is transposed (lanes side by side).
 import { AlertTriangle, BookOpen, FlaskConical, List as ListIcon, Map as MapIcon, RefreshCw, ShieldCheck, Table2 } from "lucide-react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { AnimatePresence } from "motion/react";
 import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useSWRConfig } from "swr";
@@ -23,19 +23,23 @@ import { DENSE_EDGES, Graph, type GraphHandle } from "@/components/map/graph";
 import { ResourceList } from "@/components/map/list";
 import { MapResourcePanel } from "@/components/map/resource-panel";
 import { ConnectionList, ConnectionsPicker, EnvFilter, FiltersButton, FiltersSheet, KindList, KindPicker, LanesSelect, LayerList, LayersPicker, ProvidersFooter, RegionSelect, ResetChip, Toggle, envOptions } from "@/components/map/toolbar";
-import { DEFAULT_FILTERS, SHARED, activeFilterCount, applyFilters, filtersFromParams, filtersToParams, haystack, type MapFilters } from "@/components/map/filter";
+import { DEFAULT_FILTERS, SHARED, activeFilterCount, applyFilters, filtersFromParams, filtersToParams, haystack, revealFilters, type MapFilters } from "@/components/map/filter";
+import { tableSearch } from "@/components/map/table-rules";
 import { INVENTORY_KEY, refreshInventory, useInventory, type MapInventory } from "@/components/map/data";
-import { loadLayers, saveLayers } from "@/components/map/layers";
+import { DEFAULT_LAYERS, changedLayers, loadLayers, saveLayers } from "@/components/map/layers";
 import { NewServiceButton } from "@/components/panel/provision";
+import { PAGE_TITLE } from "../_components/page-frame";
 import { ConnectDialog, isConnectTarget } from "@/components/map/connect";
 import { SearchField } from "../_components/fields";
 import { ApiError } from "@/lib/client/api";
 import { stamp } from "@/lib/client/format";
 import { useEnv, useEnvList } from "@/lib/client/env";
-import { regionLabel, useRegionFilter } from "@/lib/client/region";
+import { openResource, useOpenResource } from "@/lib/client/open-resource";
+import { REGION_EVENT, regionLabel, useRegionFilter } from "@/lib/client/region";
+import { writeSearch } from "@/lib/client/url-state";
 import { coverageFreshness } from "@/lib/inventory/vanish";
 import { layoutGraph, parentId, type LaneBy, type LayoutNode } from "@/lib/inventory/layout";
-import { KIND_INFO, type Layer, type ResourceKind } from "@/lib/inventory/types";
+import { KIND_INFO, SUPPORT_ORDER, overviewKey, type Layer, type ResourceKind } from "@/lib/inventory/types";
 
 const LANES_KEY = "console.map.lanes";
 const PANEL_W = 640;
@@ -68,7 +72,7 @@ export default function CloudMapPage() {
     router.replace(`/resources${p.size ? `?${p}` : ""}`);
   }, [router]);
   return (
-    <div className="mx-auto flex h-[calc(100dvh-3.5rem)] min-h-[560px] w-full max-w-[1800px] flex-col gap-3 px-4 pb-4 pt-4 sm:gap-4 sm:px-6 sm:pt-6 max-sm:h-[calc(100dvh-3.25rem-env(safe-area-inset-top))]">
+    <div className="mx-auto flex h-[calc(100dvh-3.5rem-var(--section-bar,0px))] min-h-[560px] w-full max-w-[1800px] flex-col gap-3 px-4 pb-4 pt-4 sm:gap-4 sm:px-6 sm:pt-6 max-sm:h-[calc(100dvh-3.25rem-env(safe-area-inset-top)-var(--section-bar,0px))]">
       {table ? (
         <Skeleton className="min-h-0 flex-1 rounded-3xl" />
       ) : error && !data ? (
@@ -96,18 +100,18 @@ export default function CloudMapPage() {
   );
 }
 
-function Header({ view, onRefresh, busy, filtered, tableHref = "/resources" }: { view?: MapInventory; onRefresh?: () => void; busy?: boolean; filtered?: { resources: number; edges: number }; tableHref?: string }) {
+function Header({ view, onRefresh, busy, filtered, tableHref = "/resources" }: { view?: MapInventory; onRefresh?: () => void; busy?: boolean; filtered?: { resources: number; edges: number; search: boolean }; tableHref?: string }) {
   // Re-discovering costs AWS calls: the server allows it from developers up, so viewers don't get the button.
   const canRefresh = !!useMe().data?.perms?.includes("act");
   const multi = (view?.regions?.length ?? 0) > 1;
   return (
     <header className="flex flex-none flex-wrap items-end justify-between gap-x-6 gap-y-2">
       <div className="min-w-0">
-        <h1 className="text-[32px] leading-none sm:text-[40px]">Cloud map</h1>
-        <p className="mt-2 truncate text-[13.5px] text-fg-3">
+        <h1 className={PAGE_TITLE}>Cloud map</h1>
+        <p className="truncate text-[13.5px] text-fg-3">
           {view ? (
             <>
-              {filtered && filtered.resources !== view.resources.length ? `${filtered.resources.toLocaleString()} of ` : ""}
+              {filtered?.search ? `${filtered.resources.toLocaleString()} ${filtered.resources === 1 ? "match" : "matches"} in ` : filtered && filtered.resources !== view.resources.length ? `${filtered.resources.toLocaleString()} of ` : ""}
               {view.resources.length.toLocaleString()} resources · {(filtered?.edges ?? view.edges.length).toLocaleString()} connections ·{" "}
               <span className="font-mono">{multi ? `${view.regions!.length} regions` : view.region}</span>
               {view.accountId && <span className="max-sm:hidden"> · account <span className="font-mono">{view.accountId}</span></span>}
@@ -122,7 +126,7 @@ function Header({ view, onRefresh, busy, filtered, tableHref = "/resources" }: {
           <span title={stamp(view.generatedAt)}>
             as of <TimeAgo at={view.generatedAt} />
           </span>
-          <Link href={tableHref} className="press inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 text-[13.5px] font-medium text-fg-2 shadow-card hover:border-line-strong hover:text-fg max-sm:hidden" title="Every resource as a table">
+          <Link href={tableHref} className="press inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 text-[13.5px] font-medium text-fg-2 shadow-card hover:border-line-strong hover:text-fg max-sm:hidden" title="Every resource as a table, whatever layers are on here">
             <Table2 className="size-3.5" /> All resources
           </Link>
           {onRefresh && canRefresh && (
@@ -151,7 +155,9 @@ function CloudMap({ view }: { view: MapInventory }) {
   const [showAll, setShowAllState] = useState(false);
   const [ready, setReady] = useState(false); // the URL has been read (after hydration)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
-  const [open, setOpen] = useState<string | null>(null);
+  const open = useOpenResource();
+  const path = usePathname();
+  const allRegions = useSearchParams().get("region") === "all"; // said in the address: wins over the region the console remembers
   const [sheet, setSheet] = useState(false);
   const [busy, setBusy] = useState(false);
   // Connect to: from a drag between nodes (both keys), or ?connect=1 beside ?r= (an overview service panel's link).
@@ -160,7 +166,7 @@ function CloudMap({ view }: { view: MapInventory }) {
   const graph = useRef<GraphHandle | null>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLDivElement>(null);
-  const pending = useRef<{ kind: "center" | "focus"; key: string } | null>(null);
+  const pending = useRef<{ kind: "center" | "focus"; key: string; revealed?: boolean } | null>(null);
   const [tick, setTick] = useState(0); // wakes the pending-work effect when nothing else changed
   // Every mount of the graph wakes the pending work: a "centre on" queued before it existed (a ?r= link) or lost to a
   // remount still happens.
@@ -182,11 +188,7 @@ function CloudMap({ view }: { view: MapInventory }) {
   // ---- browser-only state after hydration: URL first, then the saved preferences ----
   useEffect(() => {
     const u = new URLSearchParams(window.location.search);
-    const f = filtersFromParams(u, isKind);
-    if (!u.has("layers")) {
-      const saved = loadLayers();
-      if (saved) f.layers = new Set(saved);
-    }
+    const f = filtersFromParams(u, isKind, loadLayers() ?? undefined);
     let saved: string | null = null;
     try {
       saved = localStorage.getItem(LANES_KEY);
@@ -204,46 +206,42 @@ function CloudMap({ view }: { view: MapInventory }) {
     setShowAllState(u.get("edges") === "all");
     setReady(true);
     const r = u.get("r");
-    if (r) {
-      setOpen(r);
-      lastSelected.current = r;
-      queue("center", r);
-      if (u.get("connect") === "1") setConnecting({ from: r });
-    }
+    if (r && u.get("connect") === "1") setConnecting({ from: r });
     if (u.has("connect")) writeUrl({ connect: null });
     /* eslint-enable react-hooks/set-state-in-effect */
-    // The command palette navigates here with ?r= and then announces it.
-    const onOpen = () => {
-      const x = new URLSearchParams(window.location.search).get("r");
-      if (x) {
-        setOpen(x);
-        lastSelected.current = x;
-        checkedR.current = null;
-        queue("center", x);
-      }
-    };
-    window.addEventListener("console:open", onOpen);
-    window.addEventListener("popstate", onOpen);
-    return () => {
-      window.removeEventListener("console:open", onOpen);
-      window.removeEventListener("popstate", onOpen);
-    };
-  }, [queue]);
+  }, []);
+
+  // A resource opened from outside the map (a link, the palette, Back): the map centres it. select() has already said
+  // what to do with the ones chosen here.
+  useEffect(() => {
+    if (open && lastSelected.current !== open) queue("center", open);
+    lastSelected.current = open;
+  }, [open, queue]);
 
   // The console-wide region filter (?region=, shared with the shell) is the map's region filter.
   const region = multiRegion ? (globalRegion === "all" || regions.includes(globalRegion) ? globalRegion : "all") : "all";
 
   // ---- filters → URL (F44) ----
+  // `open` too: a jump to another resource (the palette) is a navigation to ?r= alone. Written a moment later, not in the
+  // effect: Back and Forward re-render the page before every listener has read the address they went to.
   useEffect(() => {
     if (!ready) return;
-    const p = filtersToParams({ ...filters, region }, new URLSearchParams(window.location.search));
-    p.set("lanes", laneBy);
-    if (laneBy === (phone ? "none" : "env")) p.delete("lanes");
-    if (showAll) p.set("edges", "all");
-    else p.delete("edges");
-    const s = p.toString();
-    if (s !== window.location.search.slice(1)) window.history.replaceState(window.history.state, "", `${window.location.pathname}${s ? `?${s}` : ""}`);
-  }, [ready, filters, region, laneBy, showAll, phone]);
+    const write = () => {
+      if (window.location.pathname !== path) return; // on the way to another page
+      const u = new URLSearchParams(window.location.search);
+      const asked = u.get("region");
+      const p = filtersToParams({ ...filters, region }, u);
+      if (asked && !regionList.length) p.set("region", asked); // not read yet: the region list is still loading
+      p.set("lanes", laneBy);
+      if (laneBy === (phone ? "none" : "env")) p.delete("lanes");
+      if (showAll) p.set("edges", "all");
+      else p.delete("edges");
+      const s = p.toString();
+      if (s !== window.location.search.slice(1)) window.history.replaceState(window.history.state, "", `${path}${s ? `?${s}` : ""}`);
+    };
+    const t = setTimeout(write);
+    return () => clearTimeout(t);
+  }, [ready, filters, region, regionList.length, laneBy, showAll, phone, open, path]);
 
   const setLaneBy = (v: LaneBy) => {
     setLaneByState(v);
@@ -259,28 +257,50 @@ function CloudMap({ view }: { view: MapInventory }) {
   };
   const setLayers = (l: Set<Layer>) => {
     setFilters((f) => ({ ...f, layers: l }));
-    saveLayers(l);
+    saveLayers(changedLayers(loadLayers() ?? DEFAULT_LAYERS, filters.layers, l));
   };
 
   // ---- the header's environment switch and the map's environment filter follow each other ----
   const { env: globalEnv, setEnv } = useEnv();
   const ecsEnvs = useEnvList().data;
   const envIds = useMemo(() => new Set(view.envs.map((e) => e.id)), [view.envs]);
-  const prevGlobal = useRef<string | null>(null);
+  const headerEnv = useRef<string | null>(null); // the header's environment when this page last looked
+  const askedEnv = useRef<string | null>(null); // the one this page asked it for: its arrival is not a choice made there
+  const tellHeader = useCallback(
+    (v: string) => {
+      if (v === globalEnv || !ecsEnvs?.some((e) => e.id === v)) return;
+      askedEnv.current = v;
+      setEnv(v);
+    },
+    [globalEnv, ecsEnvs, setEnv],
+  );
   useEffect(() => {
-    if (!globalEnv) return;
-    const before = prevGlobal.current;
-    prevGlobal.current = globalEnv;
+    if (!globalEnv || !ready) return;
+    const before = headerEnv.current;
+    headerEnv.current = globalEnv;
+    // Opened with an environment in the link (?env= is this page's filter): the header follows it, as it does a choice made here.
+    if (before === null) return tellHeader(filters.env);
+    if (before === globalEnv) return;
+    const mine = askedEnv.current === globalEnv;
+    askedEnv.current = null;
     // Follows a choice made in the shell's environment switch.
-    if (before !== null && before !== globalEnv && envIds.has(globalEnv)) setFilters((f) => (f.env === globalEnv ? f : { ...f, env: globalEnv }));
-  }, [globalEnv, envIds]);
+    if (!mine && envIds.has(globalEnv)) setFilters((f) => (f.env === globalEnv ? f : { ...f, env: globalEnv }));
+  }, [globalEnv, envIds, ready, filters.env, tellHeader]);
   const setEnvFilter = (v: string) => {
     setFilters((f) => ({ ...f, env: v }));
-    if (v !== globalEnv && ecsEnvs?.some((e) => e.id === v)) {
-      setEnv(v);
-      writeUrl({ env: v === "all" ? null : v, r: open }); // setEnv drops ?r=; keep the open panel's
-    }
+    tellHeader(v);
   };
+  // Back and Forward bring their own filters: the map shows what the address says again.
+  useEffect(() => {
+    const onHistory = () => {
+      if (window.location.pathname !== path) return; // on the way to another page
+      const f = filtersFromParams(new URLSearchParams(window.location.search), isKind, loadLayers() ?? undefined);
+      setFilters(f);
+      tellHeader(f.env);
+    };
+    window.addEventListener("popstate", onHistory);
+    return () => window.removeEventListener("popstate", onHistory);
+  }, [path, tellHeader]);
 
   // ---- filters → layout ----
   const hay = useMemo(() => new Map(view.resources.map((r) => [r.key, haystack(r)])), [view.resources]);
@@ -297,15 +317,16 @@ function CloudMap({ view }: { view: MapInventory }) {
   const effLaneBy: LaneBy = laneBy === "region" && !multiRegion ? "env" : laneBy;
   const portrait = phone && canvas.w > 0 && canvas.w / Math.max(1, canvas.h) < 0.8;
   const vp = useMemo(() => (canvas.w && canvas.h ? { w: Math.round(canvas.w / 80) * 80, h: Math.round(canvas.h / 80) * 80 } : undefined), [canvas.w, canvas.h]);
+  // Every layer: applyFilters has decided which support resources are drawn (a search reaches layers that are off).
   const layout = useMemo(
-    () => layoutGraph(filtered.resources, filtered.edges, { laneBy: effLaneBy, expanded, envLabels, laneLabels, layers: [...effective.layers], regions, orientation: portrait ? "portrait" : "landscape", viewport: vp }),
-    [filtered, effLaneBy, expanded, envLabels, laneLabels, effective.layers, regions, portrait, vp],
+    () => layoutGraph(filtered.resources, filtered.edges, { laneBy: effLaneBy, expanded, envLabels, laneLabels, layers: SUPPORT_ORDER, regions, orientation: portrait ? "portrait" : "landscape", viewport: vp }),
+    [filtered, effLaneBy, expanded, envLabels, laneLabels, regions, portrait, vp],
   );
   const byKey = useMemo(() => new Map(view.resources.map((r) => [r.key, r])), [view.resources]);
   // Joined pass-through connections ("via …") aren't inventory edges: the canvas looks them up here too.
   const edgeById = useMemo(() => new Map([...view.edges, ...filtered.edges].map((e) => [e.id, e])), [view.edges, filtered.edges]);
   const visible = useMemo(() => new Set(filtered.resources.map((r) => r.key)), [filtered.resources]);
-  const listed = useMemo(() => (filtered.passThrough.size ? [...filtered.resources, ...view.resources.filter((r) => filtered.passThrough.has(r.key))] : filtered.resources), [filtered, view.resources]);
+  const listed = filtered.listed;
   // D.9 badges: a resource a non-scaling alarm in ALARM watches (target-tracking alarms fire as part of normal scaling).
   const alarmed = useMemo(() => {
     const s = new Set<string>();
@@ -353,22 +374,33 @@ function CloudMap({ view }: { view: MapInventory }) {
 
   // F44: an ?r= the map doesn't know says so once, and is dropped from the URL.
   useEffect(() => {
-    if (!open || checkedR.current === open) return;
+    if (checkedR.current === open) return;
     checkedR.current = open;
-    if (byKey.has(open)) return;
+    if (!open || byKey.has(open)) return;
     toast.push({ tone: "info", title: "That resource is no longer on the map", body: "It may have been deleted, or it is outside what the console reads." }, 6000);
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- ?r= is outside input, checked once the inventory has loaded
-    setOpen(null);
-    writeUrl({ r: null });
+    openResource(null);
   }, [open, byKey, toast]);
 
   // Work queued for after the next layout (centre on / focus a node that may not exist yet).
   useEffect(() => {
     const p = pending.current;
-    if (!p) return;
+    if (!p || !ready || filters.q !== q) return; // the URL's filters are still settling
     const node = layout.nodeOf.get(p.key);
     if (!node) {
-      if (!byKey.has(p.key) || !visible.has(p.key)) pending.current = null; // not on the map (filtered out or gone)
+      const r = byKey.get(p.key);
+      // Something asked for this resource by name (a link, the palette, a connection): the filters open just enough to
+      // draw it. For this view only — the saved layers and region stay as they are.
+      if (r && p.kind === "center" && !p.revealed && !visible.has(p.key)) {
+        p.revealed = true;
+        const next = revealFilters(r, effective, view.resources, view.edges);
+        setFilters(next);
+        if (next.region !== region) {
+          writeSearch({ region: "all" }); // in the address only: the region the console remembers stays
+          window.dispatchEvent(new Event(REGION_EVENT));
+        }
+        return;
+      }
+      if (!visible.has(p.key)) pending.current = null; // gone, or never drawn as a node
       return;
     }
     if (node !== p.key && p.kind === "center") return reveal(p.key); // expand its group first; runs again after
@@ -383,14 +415,12 @@ function CloudMap({ view }: { view: MapInventory }) {
       if (p.kind === "center") g.centerOn(node, { right: phone ? 0 : Math.min(PANEL_W, window.innerWidth * 0.5) });
       else g.focusNode(node);
     });
-  }, [layout, byKey, visible, reveal, phone, tick]);
+  }, [layout, byKey, visible, reveal, phone, tick, ready, filters.q, q, effective, view.resources, view.edges, region]);
 
   const select = useCallback(
     (key: string, center = true) => {
-      setOpen(key);
       lastSelected.current = key;
-      checkedR.current = key;
-      writeUrl({ r: key });
+      openResource(key);
       if (center) queue("center", key);
     },
     [queue],
@@ -406,7 +436,7 @@ function CloudMap({ view }: { view: MapInventory }) {
       void refreshInventory()
         .then(async (v) => {
           await mutate(INVENTORY_KEY, v, { revalidate: false });
-          const r = v.resources.find((x) => x.kind === "ecs-service" && x.env === env && x.key.split("/")[2]?.split("@")[0] === name);
+          const r = v.resources.find((x) => x.kind === "ecs-service" && x.env === env && overviewKey(x.key) === `service:${name}`);
           if (r) select(r.key);
         })
         .catch(() => toast.push({ tone: "info", title: `${name} appears on the map within a minute`, body: "The map was refreshed a moment ago; its next update draws it." }, 6000));
@@ -446,10 +476,9 @@ function CloudMap({ view }: { view: MapInventory }) {
   const onCollapseParent = useCallback((key: string) => onCollapse(parentId(key)), [onCollapse]);
   const onShowChildren = useCallback((key: string) => setExpanded((s) => new Set([...s, parentId(key)])), []);
   const close = useCallback(() => {
-    setOpen(null);
-    writeUrl({ r: null });
     // Focus goes back to the node that was open last (Connections may have moved it since the panel opened).
     if (lastSelected.current && mode === "map") queue("focus", lastSelected.current);
+    openResource(null);
   }, [queue, mode]);
 
   async function refresh() {
@@ -502,8 +531,10 @@ function CloudMap({ view }: { view: MapInventory }) {
     </div>
   );
   const matchCount = filtered.matches?.size ?? 0;
-  // All resources with the same search, environment, region, kind (one) and "problems only" (tableFromParams).
-  const tableParams = filtersToParams({ ...effective, layers: DEFAULT_FILTERS.layers, edgeConfidence: null, idle: false }).toString();
+  // All resources with the same filters and the same resource open.
+  const tableQuery = tableSearch(effective, open);
+  if (allRegions && region === "all") tableQuery.set("region", "all");
+  const tableParams = tableQuery.toString();
   const tableHref = `/resources${tableParams ? `?${tableParams}` : ""}`;
 
   if (!view.resources.length) {
@@ -518,7 +549,7 @@ function CloudMap({ view }: { view: MapInventory }) {
 
   return (
     <>
-      <Header view={view} onRefresh={refresh} busy={busy} filtered={{ resources: listed.length, edges: filtered.edges.length }} tableHref={tableHref} />
+      <Header view={view} onRefresh={refresh} busy={busy} filtered={{ resources: filtered.matches ? matchCount : listed.length, edges: filtered.edges.length, search: !!filtered.matches }} tableHref={tableHref} />
       {view.sample && (
         <div className="flex flex-none items-start gap-2.5 rounded-2xl border border-dashed border-line-strong px-4 py-2.5 text-[13.5px] leading-relaxed text-fg-2">
           <FlaskConical className="mt-0.5 size-4 flex-none text-fg-3" strokeWidth={1.5} />
@@ -587,14 +618,14 @@ function CloudMap({ view }: { view: MapInventory }) {
         )}
       </AnimatePresence>
 
-      {/* F44: the match count is announced, and a hit on a switched-off layer is pointed out. */}
+      {/* The match count is announced, and hits the map never draws are pointed at. */}
       <div aria-live="polite" className="sr-only">
-        {effective.q.trim() ? `${matchCount} ${matchCount === 1 ? "match" : "matches"}${filtered.offLayerMatches ? `, ${filtered.offLayerMatches} more on layers that are off` : ""}` : ""}
+        {effective.q.trim() ? `${matchCount} ${matchCount === 1 ? "match" : "matches"}${filtered.hiddenMatches ? `, ${filtered.hiddenMatches} more in All resources` : ""}` : ""}
       </div>
-      {effective.q.trim() && filtered.offLayerMatches > 0 && (
+      {filtered.hiddenMatches > 0 && (
         <p className="flex-none text-[13px] text-fg-3">
-          {filtered.offLayerMatches} more {filtered.offLayerMatches === 1 ? "match is" : "matches are"} on a layer that is off.{" "}
-          <button className="text-accent hover:underline" onClick={() => setLayers(new Set(["network", "security", "observability", "delivery", "other"]))}>Show every layer</button>
+          {filtered.hiddenMatches.toLocaleString()} more {filtered.hiddenMatches === 1 ? "match is" : "matches are"} not drawn on the map.{" "}
+          <Link className="text-accent hover:underline" href={tableHref}>Show {(matchCount + filtered.hiddenMatches).toLocaleString()} in All resources</Link>
         </p>
       )}
 
@@ -610,7 +641,7 @@ function CloudMap({ view }: { view: MapInventory }) {
               { value: "map", label: <span className="inline-flex items-center gap-1.5"><MapIcon className="size-3.5" /> Map</span> },
             ]}
           />
-          <span className="text-xs tabular-nums text-fg-3">{listed.length.toLocaleString()} resources</span>
+          <span className="text-xs tabular-nums text-fg-3">{filtered.matches ? `${matchCount.toLocaleString()} ${matchCount === 1 ? "match" : "matches"}` : `${listed.length.toLocaleString()} resources`}</span>
         </div>
       )}
 

@@ -4,6 +4,7 @@
 // keeps the previous arrays (F51): no new layout, only the build time moves on.
 import useSWR from "swr";
 import { ApiError, getJson } from "@/lib/client/api";
+import { trackedJson } from "@/lib/client/env";
 import type { ActionInfo, InventoryView, ResourceDetail } from "@/lib/inventory/types";
 import { inventorySignature, shareUnchanged } from "./signature";
 
@@ -94,6 +95,7 @@ export function useResourceDetail(key: string, prefix = "") {
   return useSWR<ResourceDetail>(detailUrl(key, prefix), { revalidateOnFocus: false, keepPreviousData: true });
 }
 
+export const actionsUrl = (key: string) => `/api/inventory/actions?key=${encodeURIComponent(key)}`;
 export function useResourceActions(key: string) {
-  return useSWR<{ actions: ActionInfo[] }>(`/api/inventory/actions?key=${encodeURIComponent(key)}`, { revalidateOnFocus: false });
+  return useSWR<{ actions: ActionInfo[] }>(actionsUrl(key), trackedJson, { revalidateOnFocus: false });
 }

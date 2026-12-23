@@ -1,9 +1,10 @@
-import { envOf, handle, json, userOf } from "@/lib/server/http";
-import { logOlder, servicesParam } from "@/lib/server/logs";
+// The page before: `cursor` is the `older` of a page from the tail or a range. A filtered range needs its ?q= and ?level= again.
+import { handle, json, userOf } from "@/lib/server/http";
+import { readOlder } from "@/lib/server/logs";
+import { filterOf, limitOf, scopeOf } from "../ask";
 
 export const GET = handle(async (req) => {
   userOf(req);
   const q = req.nextUrl.searchParams;
-  const env = envOf(q.get("env"));
-  return json(await logOlder(await servicesParam(env, q.get("services") ?? q.get("service")), q.get("cursor"), Number(q.get("limit"))));
+  return json(await readOlder(await scopeOf(q), q.get("cursor"), { filter: filterOf(q), limit: limitOf(q), signal: req.signal }));
 });

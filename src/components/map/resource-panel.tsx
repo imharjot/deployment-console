@@ -3,43 +3,47 @@
 // Details, Actions and Notes for any resource in the inventory. On desktop the sheet is not modal (F22): the map
 // beside it stays live, clicking another node switches the panel, and one Escape closes only the panel.
 import { AnimatePresence, motion } from "motion/react";
-import { AlertTriangle, ArrowRight, ArrowUpRight, Check, ChevronRight, Copy, Download, ExternalLink, File as FileIcon, Folder, LineChart, Loader2, Lock, Play, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { AlertTriangle, ArrowRight, ArrowUpRight, Check, ChevronRight, Copy, Download, ExternalLink, File as FileIcon, Folder, LineChart, Loader2, Lock, Play, TerminalSquare, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { createElement, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ApiError, getJson } from "@/lib/client/api";
 import { stamp } from "@/lib/client/format";
 import { vpcIdOfKey } from "@/lib/inventory/layout";
-import { categoryOf, kindLabelOf, serviceOf, type ActionInfo, type Edge, type EdgeKind, type EnrichState, type InventoryView, type Prop, type Resource, type ResourceDetail } from "@/lib/inventory/types";
+import { categoryOf, kindLabelOf, overviewKey, serviceOf, type ActionInfo, type Edge, type EdgeKind, type EnrichState, type InventoryView, type Prop, type Resource, type ResourceDetail } from "@/lib/inventory/types";
+import { metricsHref as envMetricsHref } from "@/lib/metric-links";
 import { AskAbout, mapSubject } from "../assistant/status";
 import { MetricChart } from "../charts";
+import { useUnsaved } from "../confirm";
+import { Loaded } from "../loaded";
 import { Modal, Sheet, Swap, enter, swap, usePhone } from "../motion";
-import { Notes } from "../notes";
+import { Notes, useNoteDrafts } from "../notes";
 import { PinButton } from "../pin-button";
 import { catHue } from "../hue";
 import { Button, Chip, Empty, IconButton, Skeleton, Tabs, copy, cx } from "../ui";
 import { ActionDialog } from "./action-dialog";
 import { CONNECT_PROVIDER, connectTargets } from "./connect";
-import { detailUrl, useResourceActions, useResourceDetail } from "./data";
+import { actionsUrl, detailUrl, useResourceActions, useResourceDetail } from "./data";
 import { REMOTE_TEXT, isRemote, isVanishing } from "./chips";
+import { PASS_THROUGH } from "./filter";
 import { CONFIDENCE, EDGE_FAMILY, EDGE_VERB, FAMILY, HEALTH, HealthDot, healthStyle, iconOf, routingText } from "./kinds";
+import { logLinks } from "./log-links";
 
 export const TAGS_UNREAD_TEXT = "tags not read — treated as protected"; // same words as src/lib/inventory/action-rules.ts
 
-// F16: resources whose metrics live on the Metrics page (by environment).
-const METRIC_KINDS = new Set(["rds", "loadbalancer", "elasticache"]);
-export const metricsHref = (r: Pick<Resource, "kind" | "env">) => (METRIC_KINDS.has(r.kind) && r.env ? `/metrics?env=${encodeURIComponent(r.env)}` : undefined);
+// Resources whose metrics live on the Metrics page, which the link narrows to this one.
+const METRIC_KINDS = new Set(["rds", "loadbalancer", "elasticache", "ecs-service"]);
+export const metricsHref = (r: Pick<Resource, "kind" | "env" | "key">) => (METRIC_KINDS.has(r.kind) && r.env ? envMetricsHref(r.env, overviewKey(r.key)) : undefined);
+
+const LINK = "press inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 text-xs font-medium text-fg shadow-card hover:border-line-strong hover:bg-panel-2 pointer-coarse:h-9";
 
 type Tab = "overview" | "connections" | "details" | "actions" | "notes";
 const titles = { open: 0, base: "" };
 
-// The ECS overview opens its own panel for services (`?env=<env>&r=service:<name>`); keys look like
-// ecs:service/<cluster>/<service> (src/lib/inventory/types.ts → keys.ecsService).
+// The environment overview has a fuller panel for services (`?env=<env>&r=service:<name>`).
 export function ecsPanelHref(r: Resource) {
-  if (r.kind !== "ecs-service" || !r.env) return undefined;
-  const m = /^ecs:service\/[^/]+\/(.+)$/.exec(r.key);
-  const name = m?.[1] ?? r.name;
-  return `/?env=${encodeURIComponent(r.env)}&r=${encodeURIComponent(`service:${name}`)}`;
+  const key = r.kind === "ecs-service" && r.env ? overviewKey(r.key) : undefined;
+  return key && `/?env=${encodeURIComponent(r.env!)}&r=${encodeURIComponent(key)}`;
 }
 
 export function MapResourcePanel({ r, view, visible, onClose, onSelect, onShowChildren }: {
@@ -54,6 +58,8 @@ export function MapResourcePanel({ r, view, visible, onClose, onSelect, onShowCh
   const [tab, setTab] = useState<Tab>("overview");
   const bodyReady = useDeferredValue(true, false);
   const root = useRef<HTMLDivElement>(null);
+  const noteDrafts = useNoteDrafts(); // here, not in the tab: another tab keeps what was typed
+  useUnsaved(noteDrafts.unsaved ? "the note you are writing" : undefined);
   const byKey = useMemo(() => new Map(view.resources.map((x) => [x.key, x])), [view.resources]);
   const incoming = useMemo(() => view.edges.filter((e) => e.to === r.key), [view.edges, r.key]);
   const outgoing = useMemo(() => view.edges.filter((e) => e.from === r.key), [view.edges, r.key]);
@@ -90,6 +96,12 @@ export function MapResourcePanel({ r, view, visible, onClose, onSelect, onShowCh
   }, [r.name, where]);
 
   const ecsHref = ecsPanelHref(r);
+  const logs = useMemo(() => logLinks(r, outgoing, byKey), [r, outgoing, byKey]);
+  const undrawn = r.hidden
+    ? "Not drawn on the map; All resources lists it."
+    : onMap && PASS_THROUGH.has(r.kind) && !visible.has(r.key)
+      ? "Not drawn as a node: the map shows it as a label (“via …”) on the connections that pass through it."
+      : undefined;
   // The assistant: "Explain this" for any resource, "Why is this unhealthy?" when its health isn't ok.
   const asked = mapSubject(r, kindLabelOf(r), env?.label ?? r.env);
   const body = (
@@ -137,7 +149,7 @@ export function MapResourcePanel({ r, view, visible, onClose, onSelect, onShowCh
           {r.envWhy && <span className="text-[12px] text-fg-3">· {r.envWhy}</span>}
         </div>
 
-        {(r.healthReason || r.idle || r.facts?.idleEvidence === "insufficient") && (
+        {(r.healthReason || r.idle || undrawn || r.facts?.idleEvidence === "insufficient") && (
           <ul className="space-y-1 text-[14px] leading-relaxed">
             {r.healthReason && <li className={r.health === "ok" || isVanishing(r) || isRemote(r) ? "text-fg-2" : "text-[var(--dot)]"}>{r.healthReason}</li>}
             {r.idle && (
@@ -147,6 +159,7 @@ export function MapResourcePanel({ r, view, visible, onClose, onSelect, onShowCh
               </li>
             )}
             {!r.idle && r.facts?.idleEvidence === "insufficient" && <li className="text-fg-3">Not enough activity data to judge whether it is idle.</li>}
+            {undrawn && <li className="text-fg-3">{undrawn}</li>}
             {isVanishing(r) && <li className="text-fg-3">The last complete read didn&apos;t list it. If the next one doesn&apos;t either, it leaves the map.</li>}
           </ul>
         )}
@@ -154,17 +167,22 @@ export function MapResourcePanel({ r, view, visible, onClose, onSelect, onShowCh
         <div className="flex flex-wrap gap-2">
           <AskAbout subject={asked.subject} unhealthy={asked.unhealthy} className="contents" />
           {ecsHref && (
-            <Link href={ecsHref} className="press inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 text-xs font-medium text-fg shadow-card hover:border-line-strong hover:bg-panel-2 pointer-coarse:h-9">
+            <Link href={ecsHref} className={LINK}>
               Open the service panel <ArrowRight className="size-3.5" />
             </Link>
           )}
+          {logs.map((l) => (
+            <Link key={l.href} href={l.href} title={l.label} className={LINK}>
+              <TerminalSquare className="size-3.5 text-fg-3" /> Open logs{logs.length > 1 && <span className="max-w-40 truncate font-normal text-fg-2">{l.label}</span>}
+            </Link>
+          ))}
           {!onMap && !r.hidden && (
-            <Link href={`/map?r=${encodeURIComponent(r.key)}`} className="press inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 text-xs font-medium text-fg shadow-card hover:border-line-strong hover:bg-panel-2 pointer-coarse:h-9">
+            <Link href={`/map?r=${encodeURIComponent(r.key)}`} className={LINK}>
               Show on the map <ArrowRight className="size-3.5" />
             </Link>
           )}
           {metricsHref(r) && (
-            <Link href={metricsHref(r)!} className="press inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 text-xs font-medium text-fg shadow-card hover:border-line-strong hover:bg-panel-2 pointer-coarse:h-9">
+            <Link href={metricsHref(r)!} className={LINK}>
               <LineChart className="size-3.5 text-fg-3" /> Open metrics
             </Link>
           )}
@@ -200,7 +218,7 @@ export function MapResourcePanel({ r, view, visible, onClose, onSelect, onShowCh
               {tab === "connections" && <Connections r={r} incoming={incoming} outgoing={outgoing} byKey={byKey} visible={visible} onSelect={onSelect} />}
               {tab === "details" && <Details r={r} env={env} />}
               {tab === "actions" && <Actions r={r} env={env} view={view} />}
-              {tab === "notes" && <Notes resourceKey={r.key} resourceName={r.name} env={r.env} />}
+              {tab === "notes" && <Notes resourceKey={r.key} resourceName={r.name} env={r.env} drafts={noteDrafts} />}
             </motion.div>
           )}
         </AnimatePresence>
@@ -338,9 +356,7 @@ function Overview({ r, view, byKey, visible, onSelect, onShowChildren }: {
   let i = 0;
   return (
     <div className="space-y-4">
-      {r.slim && !r.props.length && (
-        <p className="rounded-xl border border-line bg-panel-2/60 px-3 py-2 text-xs text-fg-3">This row was sent without its properties to keep the map light. Details has everything the console read for it.</p>
-      )}
+      {r.slim && !r.props.length && <SlimSections r={r} />}
       {r.props.length > 0 && (
         <Section title="Properties" i={i++}>
           <Rows rows={r.props} />
@@ -408,6 +424,19 @@ function Overview({ r, view, byKey, visible, onSelect, onShowChildren }: {
       </Section>
     </div>
   );
+}
+
+// Hidden and generic rows arrive without their properties and facts: the panel loads them when it opens.
+function SlimSections({ r }: { r: Resource }) {
+  const { data, error } = useResourceDetail(r.key);
+  if (!data) return error ? <p className="px-1 text-xs text-fg-3">Couldn&apos;t load its properties: {(error as Error).message}</p> : <Skeleton className="h-28 rounded-2xl" />;
+  return data.sections
+    .filter((s) => s.rows?.length && (s.title === "Properties" || s.title === "Facts"))
+    .map((s) => (
+      <Section key={s.title} title={s.title}>
+        <Rows rows={s.rows!.map((p) => (s.title === "Facts" ? { ...p, label: FACT_LABEL[p.label] ?? p.label } : p))} />
+      </Section>
+    ));
 }
 
 const SOURCE_LABEL: Record<string, string> = {
@@ -569,10 +598,11 @@ const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 // download-link action. Object contents are never shown here.
 function Details({ r, env }: { r: Resource; env?: { label: string; protected: boolean } }) {
   const [prefix, setPrefix] = useState(""); // requested folder
-  const { data: latest, error, isLoading, isValidating } = useResourceDetail(r.key, prefix);
-  // What is on screen and which folder it belongs to: the previous folder stays until the next one has loaded.
+  const { data: latest, error, isLoading, isValidating, mutate } = useResourceDetail(r.key, prefix);
+  // What is on screen and which folder it belongs to: the previous folder stays, under its own name, until the next one
+  // has loaded (`latest` is still the previous folder's when that failed). Asking for the failed one again tries again.
   const [shown, setShown] = useState<{ data?: ResourceDetail; prefix: string }>({ prefix: "" });
-  if (latest && !isValidating && (shown.data !== latest || shown.prefix !== prefix)) setShown({ data: latest, prefix });
+  if (latest && !error && !isValidating && (shown.data !== latest || shown.prefix !== prefix)) setShown({ data: latest, prefix });
   const data = shown.data ?? latest;
   const at = data?.page?.prefix ?? shown.prefix;
   const notFound = error instanceof ApiError && error.status === 404;
@@ -599,7 +629,7 @@ function Details({ r, env }: { r: Resource; env?: { label: string; protected: bo
           )}
           {data.sections.map((s, i) =>
             isObjects(s.table) ? (
-              <ObjectBrowser key={`objects-${s.title}`} r={r} env={env} section={s} page={data.page} prefix={at} loading={isValidating} error={error ? (error as Error).message : undefined} onPrefix={setPrefix} i={i} />
+              <ObjectBrowser key={`objects-${s.title}`} r={r} env={env} section={s} page={data.page} prefix={at} loading={isValidating} error={error ? (error as Error).message : undefined} onPrefix={(to) => (to === prefix ? void mutate() : setPrefix(to))} i={i} />
             ) : (
               <Section key={`${s.title}-${i}`} title={s.title} i={i}>
                 {s.rows && s.rows.length > 0 && <Rows rows={s.rows} />}
@@ -702,58 +732,56 @@ function ObjectBrowser({ r, env, section, page, prefix, loading, error, onPrefix
           );
         })}
       </nav>
-      {error ? (
-        <p className="px-4 py-3 text-xs text-down">{error}</p>
-      ) : (
-        <div className="overflow-x-auto overscroll-x-contain">
-          <table className="w-full text-[13.5px]">
-            <thead className="eyebrow border-b border-line text-left">
-              <tr>
-                {(section.table?.columns ?? []).map((c) => (
-                  <th key={c} scope="col" className="whitespace-nowrap px-4 py-2 font-medium">{c}</th>
-                ))}
-                {download && <th scope="col" className="px-4 py-2"><span className="sr-only">Download</span></th>}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line">
-              {rows.map((row, ri) => {
-                const key = row[0] ?? "";
-                const folder = key.endsWith("/") || row[1] === "folder";
-                return (
-                  <tr key={`${key}-${ri}`} className="hover:bg-panel-2/60">
-                    <td className="px-4 py-1.5 font-mono text-[13px] [overflow-wrap:anywhere]">
-                      {folder ? (
-                        <button onClick={() => onPrefix(full(key))} className="inline-flex items-center gap-1.5 rounded text-accent hover:underline pointer-coarse:py-2">
-                          <Folder className="size-3.5 flex-none" strokeWidth={1.6} aria-hidden />
-                          {rel(key)}
-                        </button>
-                      ) : (
-                        <span className="inline-flex items-center gap-1.5 text-fg">
-                          <FileIcon className="size-3.5 flex-none text-fg-3" strokeWidth={1.6} aria-hidden />
-                          {rel(key)}
-                        </span>
+      {/* A folder that failed to load: say so, and keep the one on screen. */}
+      {error && <p className="border-b border-line px-4 py-3 text-xs text-down">Couldn&apos;t load that: {error}</p>}
+      <div className="overflow-x-auto overscroll-x-contain">
+        <table className="w-full text-[13.5px]">
+          <thead className="eyebrow border-b border-line text-left">
+            <tr>
+              {(section.table?.columns ?? []).map((c) => (
+                <th key={c} scope="col" className="whitespace-nowrap px-4 py-2 font-medium">{c}</th>
+              ))}
+              {download && <th scope="col" className="px-4 py-2"><span className="sr-only">Download</span></th>}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {rows.map((row, ri) => {
+              const key = row[0] ?? "";
+              const folder = key.endsWith("/") || row[1] === "folder";
+              return (
+                <tr key={`${key}-${ri}`} className="hover:bg-panel-2/60">
+                  <td className="px-4 py-1.5 font-mono text-[13px] [overflow-wrap:anywhere]">
+                    {folder ? (
+                      <button onClick={() => onPrefix(full(key))} className="inline-flex items-center gap-1.5 rounded text-accent hover:underline pointer-coarse:py-2">
+                        <Folder className="size-3.5 flex-none" strokeWidth={1.6} aria-hidden />
+                        {rel(key)}
+                      </button>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-fg">
+                        <FileIcon className="size-3.5 flex-none text-fg-3" strokeWidth={1.6} aria-hidden />
+                        {rel(key)}
+                      </span>
+                    )}
+                  </td>
+                  {row.slice(1).map((cell, ci) => (
+                    <td key={ci} className="whitespace-nowrap px-4 py-1.5 text-fg-2">{folder && ci === 0 ? <span className="text-fg-3">folder</span> : cell}</td>
+                  ))}
+                  {download && (
+                    <td className="px-3 py-1 text-right">
+                      {!folder && (
+                        <Button size="sm" variant="ghost" disabled={!!blocked} title={blocked ?? "Create a short-lived download link (audited)"} onClick={() => setDl(full(key))} aria-label={`Download ${rel(key)}`} className="!px-2">
+                          <Download className="size-3.5" />
+                        </Button>
                       )}
                     </td>
-                    {row.slice(1).map((cell, ci) => (
-                      <td key={ci} className="whitespace-nowrap px-4 py-1.5 text-fg-2">{folder && ci === 0 ? <span className="text-fg-3">folder</span> : cell}</td>
-                    ))}
-                    {download && (
-                      <td className="px-3 py-1 text-right">
-                        {!folder && (
-                          <Button size="sm" variant="ghost" disabled={!!blocked} title={blocked ?? "Create a short-lived download link (audited)"} onClick={() => setDl(full(key))} aria-label={`Download ${rel(key)}`} className="!px-2">
-                            <Download className="size-3.5" />
-                          </Button>
-                        )}
-                      </td>
-                    )}
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-          {!rows.length && <p className="px-4 py-3 text-xs text-fg-3">Nothing here.</p>}
-        </div>
-      )}
+                  )}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        {!rows.length && <p className="px-4 py-3 text-xs text-fg-3">Nothing here.</p>}
+      </div>
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-4 py-2.5">
         <p className="min-w-0 flex-1 text-xs leading-relaxed text-fg-3">{moreErr ?? section.note}</p>
         {next && (
@@ -768,26 +796,27 @@ function ObjectBrowser({ r, env, section, page, prefix, loading, error, onPrefix
 }
 
 function Actions({ r, env, view }: { r: Resource; env?: { label: string; protected: boolean }; view: InventoryView }) {
-  const { data, error, isLoading } = useResourceActions(r.key);
+  const swr = useResourceActions(r.key);
   const [open, setOpen] = useState<ActionInfo | null>(null);
-  const list = data?.actions ?? [];
   return (
     <>
-      <Swap id={isLoading ? "loading" : error ? "error" : list.length ? "list" : "empty"}>
-        {isLoading ? (
-          <div className="space-y-2">{Array.from({ length: 3 }, (_, i) => <Skeleton key={i} className="h-20 rounded-2xl" />)}</div>
-        ) : error ? (
-          <Empty title="Could not load actions" hint={(error as Error).message} />
-        ) : !list.length ? (
-          <Empty title={`No actions for ${kindLabelOf(r).toLowerCase()}s yet`} hint="The console only reads this kind of resource. Use the AWS console link above to change it." />
-        ) : (
+      <Loaded
+        swr={swr}
+        url={actionsUrl(r.key)}
+        source="actions"
+        title="Could not load actions"
+        loading={<div className="space-y-2">{Array.from({ length: 3 }, (_, i) => <Skeleton key={i} className="h-20 rounded-2xl" />)}</div>}
+        isEmpty={(d) => !d.actions?.length}
+        empty={<Empty title={`No actions for ${kindLabelOf(r).toLowerCase()}s yet`} hint="The console only reads this kind of resource. Use the AWS console link above to change it." />}
+      >
+        {({ actions }) => (
           <ul className="space-y-2">
             {env?.protected && (
               <li className="eyebrow flex items-center gap-1.5 px-1 pb-1 !text-down">
                 <ShieldAlert className="size-3" /> {env.label} is protected: every action asks for the name and a reason
               </li>
             )}
-            {list.map((a) => {
+            {actions.map((a) => {
               const blocked = a.blocked ?? (a.allowed === false ? `Your role can't run this here (needs the “${a.perm}” permission${env?.protected ? " in a protected environment" : ""})` : undefined);
               return (
                 <li key={`${a.provider}:${a.id}`} className="flex flex-col gap-3 rounded-2xl border border-line bg-panel p-4 sm:flex-row sm:items-start">
@@ -851,7 +880,7 @@ function Actions({ r, env, view }: { r: Resource; env?: { label: string; protect
             })}
           </ul>
         )}
-      </Swap>
+      </Loaded>
       <AnimatePresence>
         {open && (
           <ActionDialog

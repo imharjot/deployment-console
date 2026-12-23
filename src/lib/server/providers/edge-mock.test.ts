@@ -149,6 +149,15 @@ after.imageTags = await by["ecs-image"].authoritative(r, actx);
 after.imageTargets = deploy.targets(r, { image });
 const plan = await deploy.plan(r, { image }, actx);
 after.imagePlan = { echo: plan.echo, summary: plan.summary };
+// What the plan says about a rollout that fails, for each way the circuit breaker can be set.
+const cloud = await globalThis.__consoleCloud;
+const read = cloud.services;
+after.breaker = [];
+for (const set of [{}, { circuitBreakerRollback: false }, { circuitBreaker: false }]) {
+  cloud.services = async (c) => (await read(c)).map((s) => ({ ...s, ...set }));
+  after.breaker.push((await deploy.plan(r, { image }, actx)).warnings.find((w) => /circuit breaker/.test(w)));
+}
+cloud.services = read;
 const live = plan.echo.expectedRevision;
 // The service moved on since an older plan: refused, nothing registered.
 after.staleRun = await status(deploy.run(r, { image, expectedRevision: live - 1 }, actx));
@@ -336,6 +345,10 @@ test("R04: an image deploy locks the canonical service and refuses a plan whose 
   assert.deepEqual(a.imageTargets, ["ecs:service/acme-staging/api"]);
   const live = (a.imagePlan as { echo: { expectedRevision: number } }).echo.expectedRevision;
   assert.ok(Number.isInteger(live) && live > 1, JSON.stringify(a.imagePlan));
+  const breaker = a.breaker as string[];
+  assert.match(breaker[0], /breaker rolls back if/);
+  assert.match(breaker[1], /stops the rollout .* doesn't roll it back/);
+  assert.match(breaker[2], /^No deployment circuit breaker/);
   assert.match((a.imagePlan as { summary: string }).summary, new RegExp(`from revision ${live}\\)`));
   assert.equal(a.staleRun, 409);
   assert.equal(a.staleMessage, `task definition changed since the plan (rev ${live - 1} → ${live}) — re-plan`);

@@ -164,7 +164,9 @@ const deployImage: ProviderAction<In> = {
     const stale = staleRevisionProblem(i.expectedRevision, f.td);
     const warnings = [
       ...(stale ? [`The task definition changed since that plan (rev ${i.expectedRevision} → ${f.td.revision}): this plan is against the new one.`] : []),
-      f.live.circuitBreaker ? "The deployment circuit breaker rolls back if the new tasks fail to start." : "No deployment circuit breaker: if the new tasks fail, the service stays degraded until you roll back.",
+      !f.live.circuitBreaker ? "No deployment circuit breaker: if the new tasks fail, the service stays degraded until you roll back."
+        : f.live.circuitBreakerRollback === false ? "The deployment circuit breaker stops the rollout if the new tasks fail to start, but doesn't roll it back."
+        : "The deployment circuit breaker rolls back if the new tasks fail to start.",
       ...(f.live.desired === 0 ? ["Desired count is 0: the new revision runs only once the service is scaled up."] : []),
       ...[await tagWarning(i.image, f.env.region)].filter((x): x is string => !!x),
     ];

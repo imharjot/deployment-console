@@ -14,11 +14,13 @@ import { ratesFrom } from "../../costs.ts";
 import { day, propOf } from "../../inventory/compute-common.ts";
 import { capacityDelta, instanceLinks, instanceResource, powerProblem, type EcsHostRef, type InstanceView, type PowerAction, type PowerTarget } from "../../inventory/compute-ec2.ts";
 import type { Link, Resource, ResourceDetail } from "../../inventory/types.ts";
+import { withMaximum } from "../../metric-specs.ts";
 import type { RawBox } from "../../types.ts";
 import { invalidate } from "../cache.ts";
 import { consoleConfig, inventory, listEnvs } from "../discovery.ts";
 import { HttpError } from "../errors.ts";
 import { getCloud } from "../sources.ts";
+import { charts } from "./charts.ts";
 import { abortOpts, call, ms, optional, regional, sdkConfig, tagMap } from "./compute-util.ts";
 import { mockHostProfile, mockInstances } from "./mock/ec2.ts";
 import { mockPower, mockState, MOCK_REGION } from "./mock/compute-state.ts";
@@ -167,7 +169,14 @@ function rulesLine(sg: SecurityGroup): string {
   }).join("; ") || "no inbound rules";
 }
 
+const cpuSpecs = (id: string) => withMaximum([{ chart: "boxcpu", label: "CPU", namespace: "AWS/EC2", metric: "CPUUtilization", dims: { InstanceId: id }, stat: "Average", unit: "%" }]);
+
 async function detail(r: Resource, ctx: ProviderContext): Promise<ResourceDetail> {
+  const [d, metrics] = await Promise.all([settings(r, ctx), getCloud(regionOf(r, ctx)).then((cloud) => charts(ctx, cloud, cpuSpecs(idOf(r)), "ec2: metrics"))]);
+  return metrics?.length ? { ...d, metrics } : d;
+}
+
+async function settings(r: Resource, ctx: ProviderContext): Promise<ResourceDetail> {
   const id = idOf(r);
   const region = regionOf(r, ctx);
   if (ctx.mock) {
