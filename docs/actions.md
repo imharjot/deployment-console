@@ -12,14 +12,20 @@ audit log.
 | **Restart** | a new deployment of the same revision (`forceNewDeployment`), replacing tasks in a rolling way | a rollout is in progress; the service is stopped | developer · operator |
 | **Stop** | sets the desired count to 0 and remembers the previous count | the service is already stopped | developer · operator |
 | **Start** | sets the desired count back to the remembered count (or 1) | the service isn't stopped; a rollout is in progress | developer · operator |
-| **Switch revision** | rolls back or forward to any task-definition revision | a rollout is in progress; an essential container's image is no longer in ECR; database migrations changed between the two commits, or couldn't be checked (including image tags without a git sha), and you didn't acknowledge it | developer · operator |
+| **Switch revision** | rolls back or forward to any of the newest 30 task-definition revisions | a rollout is in progress; an essential container's image is no longer in ECR; database migrations changed between the two commits, or couldn't be checked (including image tags without a git sha), and you didn't acknowledge it | developer · operator |
 | **Start/stop host** | powers an EC2 container instance | the environment is protected; the host is in an Auto Scaling group (the group would replace it) | operator |
 | **Start/stop database** | powers an RDS instance | the environment is protected; the instance belongs to an Aurora cluster | operator |
 | **Edit variables** | see [Environment variables](environment-variables.md) | | developer · operator |
 | **Re-run CI** | *Redeploy* re-runs every job; *Re-run failed tests* only the failed ones | failed-only is refused for a workflow that deploys; a workflow bound to a protected environment, or an unbound one on its branch, counts as a deploy there | developer · operator |
 
 Power actions are never available on protected environments, whatever your role. AWS starts a stopped RDS instance
-again by itself after seven days. When Application Auto Scaling manages a service, it overrides a count outside its
+again by itself after seven days.
+
+A revision holds more than the code: a rollback also puts back its variables, CPU and memory, the task's and each container's
+own. Each row of **Revisions** says what differs from the live one, variables by name ("Same image as live · changes LOG_LEVEL ·
+removes FLAG"), and so does the dialog before you switch. Secret values and the content of env files aren't part of a revision: they stay as they are now.
+
+When Application Auto Scaling manages a service, it overrides a count outside its
 min–max range: **Stop** and **Start** say so, and the service may come back to its minimum.
 
 ## Confirmations
@@ -51,7 +57,8 @@ min–max range: **Stop** and **Start** say so, and the service may come back to
   ids, versions and sizes from the result — never a download link, a URL with a query string or a returned payload.
 - **"AWS accepted" isn't "done".** A result says AWS accepted the request: **AWS accepted — verifying**. The background
   sampler then follows the service until it is steady on the new state (**verified**), or marks the change **did not
-  stabilise** after 15 minutes. This applies to console actions, image deploys and provisioning's scale and delete;
+  stabilise** after 15 minutes, or as soon as ECS says the rollout failed. This applies to console actions, image deploys,
+  saved variables (done when the revision they registered runs) and provisioning's scale and delete;
   the toast, the service card and panel, `services.get` and the audit log show it, and every confirmation says what
   *done* means and how to undo it. When the console can't know whether AWS acted — the connection dropped after the request was sent, or the console
   restarted mid-change — the result is **outcome unknown**: *outcome unknown — check the resource before retrying*. The
@@ -67,12 +74,66 @@ min–max range: **Stop** and **Start** say so, and the service may come back to
 - Roles decide who may act (see [Sign-in & roles](auth.md)). Agents and scripts run the same actions through the
   operations API, behind the same guards, confirmations and audit log (see [Agents & API](automation.md)).
 
+## States and issues
+
+What serves is judged first; a deployment explains a state, it never hides one.
+
+| State | A service is in it when |
+|---|---|
+| **DOWN** | nothing runs although it should, or the health-check URL fails twice and no task is healthy. During a deployment too: as soon as a task fails to start while nothing runs, or after 3 minutes with nothing running |
+| **DEGRADED** | it runs, but something is wrong: tasks of a rollout fail to start, or start and then crash, while old ones serve, a rollout is being rolled back, or failed with rollback off, two or more tasks crashed in the last 15 minutes, too few tasks for 5 minutes, a failing health check or load-balancer target, a rollout older than 15 minutes |
+| **DEPLOYING** | a rollout runs with healthy tasks serving; or it stops the old task first and the new one doesn't answer yet; or the service, or its host, was just started. Each has 3 minutes, counted from the first new task; a host has 5 to get its tasks or docker compose apps up. With nothing running this counts as downtime in the uptime bar |
+| **UP** | none of these. The reason says *no health check* when nothing but the running task speaks for it |
+| **STOPPED** · **BOX STOPPED** | someone set it to 0 tasks, or stopped its host |
+| **UNKNOWN** | AWS couldn't be read, or the data is older than 30 seconds |
+
+A rolled-back deployment is not a state: the version that runs is judged by itself, and *last rollout failed and was
+rolled back* stands beside it, as an issue with its age, until another deployment completes. So does a failed one without
+rollback once a newer deployment replaces it.
+
+A deployment "stops the old task first" when ECS had to (nothing else runs any more), or may: `minimumHealthyPercent` is 0.
+Then the old task can still be listed while its address already fails, and that isn't held against the service.
+
+A health-check URL that failed twice keeps failing until it passes once.
+
+The load balancer is DOWN only when no target group has a healthy target, DEGRADED when one has an unhealthy target or none
+that is healthy, and DEPLOYING while the reason is a service that is starting or being deployed.
+
+A crash is a container that exited by itself or a task ECS replaced for failing health checks. *Out of memory* is said only
+when ECS reports it; exit code 137 alone is *killed*, which a slow stop also causes. A crashed task's row in the panel
+links to its last log lines.
+
+Databases follow the RDS status: `storage-optimization`, `backing-up` and other states in which the instance keeps serving
+are UP with the status as a note, `modifying`, `rebooting` or `maintenance` are in progress, `storage-full`, `failed` or
+`incompatible-…` are DOWN, and a status the console doesn't know is UNKNOWN. The cloud map uses the same table. A database
+or cache list that can't be read shows as one UNKNOWN tile.
+
+**Issues** (the button in the header, `/incident`, `issues.list`) are one list, made from the newest look at each
+environment, the same one the overview shows:
+
+- resources that are DOWN or DEGRADED, and hosts that never joined their cluster;
+- **CloudWatch alarms in ALARM**, on the resource they watch, which can itself be up. Alarms that belong to auto scaling
+  are left out: one of the pair is in ALARM whenever load is low;
+- **failing requests**: at least 5 % and at least 10 of 50 or more requests in five minutes answered with a 5xx, or turned
+  away by the load balancer. When CloudWatch can't be asked, the header says *Partly checked* and the last answer stays, with
+  its age. Slow answers are not an issue by default: some endpoints hold requests open on purpose;
+- **a failed rollout** that is over, as above;
+- what couldn't be read, apart from the rest and not counted as broken. When a region stops answering its environments stay
+  listed, as unreadable; one that hasn't answered since the console started is named itself.
+
+**All clear** means every environment was looked at lately and in full. Beside it stands the age of the oldest look: an
+environment nobody has open is checked every 5 minutes (`CONSOLE_SYNC_MINUTES`). After 15 minutes with nobody using the
+console, monitoring pauses and no alerts are sent.
+
 ## Uptime
 
-The uptime bar on a service measures its **operational state over the time the console observed it**: the share of
-observed time it was up (or intentionally stopped). Time the console wasn't running or couldn't read the service is a
-gap and is left out, and history survives a console restart. It is not customer availability — a service can be up
-while requests fail, which is what the load balancer and probe signals are for.
+The uptime bar measures the **operational state over the time the console watched**, and says how much that was: *healthy
+99% of 40 min watched in the last 2 h*. Good time is up, intentionally stopped, or deploying with something serving. Time
+nobody watched, or in which AWS couldn't be read, is left out. *Up since* is said only when the console saw it change;
+otherwise it is *up at least since* the first look. For services, when the running task started and when the last deployment
+finished come from ECS. **State changes** in the panel shows the last 24 hours, 7 or 14 days with every change. History
+survives a console restart. It is not customer availability: a service can be up while requests fail, which is what the
+load balancer, the probe and failing requests are for.
 
 ## Cloud-map actions
 

@@ -364,7 +364,7 @@ test("the simulated account: logs, alarms, synthetics, CloudTrail and Glue on th
 
   // Per region: us-east-1 is Acme, eu-west-1 has the eu estate's two ECS log groups, nothing else.
   assert.deepEqual(o.perRegion, {
-    logs: { [R]: 26, [EU]: 2 }, alarms: { [R]: 6, [EU]: 0 }, synthetics: { [R]: 1, [EU]: 0 }, cloudtrail: { [R]: 1, [EU]: 0 }, glue: { [R]: 2, [EU]: 0 },
+    logs: { [R]: 27, [EU]: 2 }, alarms: { [R]: 6, [EU]: 0 }, synthetics: { [R]: 1, [EU]: 0 }, cloudtrail: { [R]: 1, [EU]: 0 }, glue: { [R]: 2, [EU]: 0 },
   });
 
   // Alarms: the scaling AlarmLow in ALARM doesn't warn api; the database alarm warns acme-production-pg.

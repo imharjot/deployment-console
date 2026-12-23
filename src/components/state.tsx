@@ -1,7 +1,7 @@
 "use client";
 import { motion } from "motion/react";
 import { useId, type CSSProperties } from "react";
-import { uptimeLabel } from "@/lib/client/format";
+import { uptimeExplained, uptimeLabel } from "@/lib/client/format";
 import type { State, UptimeView } from "@/lib/types";
 import { enter, useChangeCount } from "./motion";
 import { cx } from "./ui";
@@ -32,21 +32,21 @@ export function StateDot({ state, className }: { state: State; className?: strin
 // Uptime strip: one bar per 2-minute bucket, worst state in the bucket. Healthy buckets stay neutral
 // so the eye only lands on the ones that were not; time the console didn't observe is an empty (short) bar.
 // It is the service's operational state as the console saw it — not customer availability (F39, R21).
-export function UptimeBars({ u, className, verbose }: { u?: UptimeView; className?: string; verbose?: boolean }) {
+// The words stand on their own line: beside the bars they would squeeze them out.
+// `bare`: only the bars, for a table row; the words are in the tooltip and for screen readers.
+export function UptimeBars({ u, className, verbose, bare }: { u?: UptimeView; className?: string; verbose?: boolean; bare?: boolean }) {
   const id = useId();
   if (!u) return null;
-  const covered = Math.round(u.coveredMs / 60_000);
-  const gap = u.gapMs ? Math.round(u.gapMs / 60_000) : 0;
   const label = uptimeLabel(u);
-  const explain = `Operational state, not customer availability: the share of the last ${covered} min the console watched (at most 2 h) in which the service was up or intentionally stopped.${gap ? ` ${gap} min it couldn't observe are left out.` : ""}`;
+  const explain = uptimeExplained(u);
   return (
-    <div className={cx("flex items-center gap-2", className)} title={explain}>
-      <div className="flex h-3.5 flex-1 items-end gap-px" aria-hidden>
+    <div className={cx("space-y-1", className)} title={bare ? `${label}. ${explain}` : explain}>
+      <div className="flex h-3.5 items-end gap-px" aria-hidden>
         {u.bars.map((b, i) => (
           <span key={i} className="flex-1 rounded-[1px]" style={{ height: b ? "100%" : "30%", background: !b ? "var(--border-strong)" : b === "UP" ? "var(--text-3)" : STATE[b].color, opacity: b === "UP" ? 0.4 : 1 }} />
         ))}
       </div>
-      <span aria-describedby={id} className="flex-none font-mono text-[11px] text-fg-3 tabular-nums">
+      <span aria-describedby={id} className={bare ? "sr-only" : "block text-[12px] text-fg-3 tabular-nums"}>
         {verbose && u.pct !== null ? `operational state · ${label}` : label}
       </span>
       <span id={id} className="sr-only">{explain}</span>

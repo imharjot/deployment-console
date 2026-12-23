@@ -6,7 +6,15 @@
 // `console:deploy-workflow` tag on the environment's ECS cluster. A run that isn't bound but ran on a protected
 // environment's branch might deploy there (GitHub doesn't expose workflow_dispatch inputs on a run), so it is treated
 // as a deploy to that environment: the conservative reading.
-import type { CiRun, EnvInfo } from "./types.ts";
+import type { CiJob, CiRun, EnvInfo } from "./types.ts";
+
+// The states the CI page filters runs by: GitHub takes either a status or a conclusion here.
+export const RUN_STATUSES = ["failure", "success", "in_progress", "queued", "cancelled"] as const;
+
+// When a finished run ended: its last job's end when the jobs are known, else the last time GitHub touched the run (which
+// can be later: a deleted log or a new attempt's check moves it too).
+export const runEnd = (run: Pick<CiRun, "updatedAt">, jobs?: Pick<CiJob, "completedAt">[]): number =>
+  jobs?.length && jobs.every((j) => j.completedAt) ? Math.max(...jobs.map((j) => Date.parse(j.completedAt!))) : Date.parse(run.updatedAt);
 
 export interface DeployBinding {
   repo?: string; // "owner/name"; undefined = any repository (a cluster tag without a repo prefix)

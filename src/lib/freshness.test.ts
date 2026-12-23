@@ -23,24 +23,27 @@ test("unknown age is stale, and stale or unknown-age state becomes unknown", () 
 });
 
 test("describeFreshness: time in UTC, age, completeness and failures", () => {
-  assert.equal(describeFreshness(f(), NOW), "as of 14:02 UTC (3 min ago)");
-  assert.equal(describeFreshness(f({ completeness: "partial", notes: ["2 sources denied"] }), NOW), "as of 14:02 UTC (3 min ago) · partial: 2 sources denied");
-  assert.equal(describeFreshness(f({ observedAt: NOW - 20 * 60_000 }), NOW), "stale — as of 13:45 UTC (20 min ago)");
+  assert.equal(describeFreshness(f(), NOW), "as of 14:02 UTC (3m ago)");
+  assert.equal(describeFreshness(f({ completeness: "partial", notes: ["2 sources denied"] }), NOW), "as of 14:02 UTC (3m ago) · partial: 2 sources denied");
+  assert.equal(describeFreshness(f({ observedAt: NOW - 20 * 60_000 }), NOW), "stale — as of 13:45 UTC (20m ago)");
   assert.equal(describeFreshness(f({ observedAt: undefined, completeness: "unknown" }), NOW), "age unknown · completeness unknown");
   assert.equal(
     describeFreshness(f({ error: "ThrottlingException: Rate exceeded", refreshFailedAt: NOW - 30_000 }), NOW),
-    "as of 14:02 UTC (3 min ago) · last refresh failed 30 s ago: ThrottlingException: Rate exceeded",
+    "as of 14:02 UTC (3m ago) · last refresh failed just now: ThrottlingException: Rate exceeded",
   );
+  const failed = f({ error: "HTTP 502", refreshFailedAt: NOW });
+  assert.equal(describeFreshness(failed, NOW, undefined, true), "as of 14:02 UTC (3m ago) · HTTP 502", "after its headline it doesn't say twice that the refresh failed");
+  assert.equal(describeFreshness({ ...failed, observedAt: NOW - 20 * 60_000 }, NOW, undefined, true), "as of 13:45 UTC (20m ago) · HTTP 502");
   // Another day carries the date.
-  assert.equal(describeFreshness(f({ observedAt: NOW - 26 * 3600_000, staleAfterMs: 7 * 24 * 3600_000 }), NOW), "as of 2026-10-04 12:05 UTC (26 h ago)");
+  assert.equal(describeFreshness(f({ observedAt: NOW - 26 * 3600_000, staleAfterMs: 7 * 24 * 3600_000 }), NOW), "as of 2026-10-04 12:05 UTC (1d ago)");
 });
 
 test("ago", () => {
   assert.equal(ago(2_000), "just now");
-  assert.equal(ago(42_000), "42 s ago");
-  assert.equal(ago(7 * 60_000), "7 min ago");
-  assert.equal(ago(5 * 3600_000), "5 h ago");
-  assert.equal(ago(3 * 24 * 3600_000), "3 d ago");
+  assert.equal(ago(42_000), "just now");
+  assert.equal(ago(7 * 60_000), "7m ago");
+  assert.equal(ago(5 * 3600_000), "5h ago");
+  assert.equal(ago(3 * 24 * 3600_000), "3d ago");
   assert.equal(ago(-5), "just now");
 });
 
@@ -60,7 +63,7 @@ test("combineFreshness: partial + denied → partial, oldest age, all notes and 
   assert.equal(c.observedAt, NOW - 4 * 60_000);
   assert.deepEqual(c.notes, ["eu-west-1 pending", "2 sources denied"]);
   assert.equal(c.error, "AccessDenied");
-  assert.equal(describeFreshness(c, NOW), "as of 14:01 UTC (4 min ago) · partial: eu-west-1 pending, 2 sources denied · last refresh failed: AccessDenied");
+  assert.equal(describeFreshness(c, NOW), "as of 14:01 UTC (4m ago) · partial: eu-west-1 pending, 2 sources denied · last refresh failed: AccessDenied");
 });
 
 test("combineFreshness: stale as soon as any part is stale (earliest deadline wins)", () => {
@@ -142,9 +145,9 @@ console.log(JSON.stringify(out));`);
   assert.equal(o.none, "");
   assert.equal(o.serverClock, "", "the server's clock never decides (renders after hydration)");
   assert.match(o.partial, /role="status"/);
-  assert.equal(text(o.partial), "Partial data · as of 14:04 UTC (1 min ago) · partial: 2 sources deniedRetry");
+  assert.equal(text(o.partial), "Partial data · as of 14:04 UTC (1m ago) · partial: 2 sources deniedRetry");
   assert.match(o.partial, /<button type="button"/);
-  assert.match(o.compact, /role="status"[^>]*title="stale — as of 13:55 UTC \(10 min ago\)"/);
+  assert.match(o.compact, /role="status"[^>]*title="stale — as of 13:55 UTC \(10m ago\)"/);
   assert.match(text(o.compact), /^Showing stale data/);
   assert.equal(o.badgeFresh, "");
   assert.match(text(o.badgeStale), /^age unknown/);

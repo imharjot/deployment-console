@@ -1,9 +1,10 @@
 // Costs: actual AWS spend (Cost Explorer) and the free list-price estimate of what is running.
 // Cost Explorer bills every request ($0.01) and answers from us-east-1 whatever AWS_REGION says. So the console takes
 // one *snapshot* — a fixed set of 4 requests (daily by service, month by env/service tag, forecast, anomalies; more
-// only if a result pages) — at most once per `costs.cacheHours` (6 h), only when someone opens the page or asks
-// through the API, and keeps it in memory AND in the console DB (settings key `costs:snapshot`) so restarts and other
-// instances don't pay again. A manual refresh is limited to one per 5 minutes across all users and is audited.
+// only if a result pages) — at most once per `costs.cacheHours` (6 h), only when a page or widget is open or someone
+// asks through the API, and keeps it in memory AND in the console DB (settings key `costs:snapshot`) so restarts and
+// other instances don't pay again; the same row says which instance is taking the next one. A manual refresh is
+// limited to one per 5 minutes across all users and is audited.
 // Read-only towards AWS. Everything behind this needs the `costs` permission (checked by the routes and operations).
 import "server-only";
 import { estimateRunRate, leftovers, ratesFrom, type Leftovers } from "../costs.ts";
@@ -42,7 +43,7 @@ export interface CostRow {
 export interface Billing {
   kind: "aws" | "mock";
   costAndUsage(q: CostQuery): Promise<CostRow[]>; // GetCostAndUsage, all pages (UnblendedCost, credits and refunds excluded)
-  forecast(start: Day, end: Day): Promise<number | null>; // GetCostForecast; null = AWS has too little history yet
+  forecast(start: Day, end: Day): Promise<number | null>; // GetCostForecast for [start, end) only; null = AWS has too little history yet
   anomalies(start: Day, end: Day): Promise<RawAnomaly[]>; // GetAnomalies (Cost Anomaly Detection)
   requests(): number; // billed requests this process has made
 }
@@ -58,7 +59,8 @@ export function getBilling(): Promise<Billing> {
 // ---------- settings ----------
 
 const KEY = "costs:snapshot";
-const RETRY_MS = 15 * 60_000; // after a failed snapshot, page loads wait this long before paying for another try
+const RETRY_MS = 15 * 60_000; // after a failed snapshot, open pages wait this long before paying for another try, doubling up to cacheHours
+const CLAIM_MS = 2 * 60_000; // how long one instance has to take the snapshot it claimed before another may
 const REFRESH_GAP_MS = 5 * 60_000; // manual refreshes, across all users and instances
 export const BASE_REQUESTS = 4;
 
@@ -77,7 +79,8 @@ function settings() {
 
 interface Stored {
   snapshot?: SpendSnapshot;
-  error?: { at: number; code: CeErrorCode; reason: string; source: "aws" | "mock" };
+  error?: { at: number; code: CeErrorCode; reason: string; source: "aws" | "mock"; tries: number }; // tries: failures in a row
+  claimedAt?: number; // an instance is taking the next snapshot
 }
 
 const describe = (e: unknown) => ({ code: classifyCeError((e as Error)?.name, (e as Error)?.message), reason: errText(e) });
@@ -112,21 +115,36 @@ async function takeSnapshot(b: Billing, tagKey: string): Promise<SpendSnapshot> 
     day[svc] = (day[svc] ?? 0) + r.amount;
   }
   return {
-    v: 1, fetchedAt: Date.now(), today: w.today, source: b.kind, requests: b.requests() - before, estimated: rows.some((r) => r.estimated),
+    v: 2, fetchedAt: Date.now(), today: w.today, source: b.kind, requests: b.requests() - before, estimated: rows.some((r) => r.estimated),
     daily, tagKey, tags, forecast, anomalies,
   };
 }
 
 // The DB copy survives restarts and is shared by instances on one Postgres. A DB problem never breaks the page:
 // the worst case is an extra snapshot.
-async function load(): Promise<Stored> {
+async function load(): Promise<{ s: Stored; row?: string }> {
   try {
     const row = await (await getDb()).get<{ value: string }>("SELECT value FROM settings WHERE key = ?", [KEY]);
     const v = row ? (JSON.parse(row.value) as Stored) : {};
-    return { snapshot: v.snapshot?.v === 1 ? v.snapshot : undefined, error: v.error };
+    return { s: { ...v, snapshot: v.snapshot?.v === 2 ? v.snapshot : undefined }, row: row?.value };
   } catch (e) {
     console.error(JSON.stringify({ level: 40, msg: "costs: could not read the stored snapshot", err: errText(e) }));
-    return g.__consoleCosts ?? {};
+    return { s: g.__consoleCosts ?? {} };
+  }
+}
+
+// Marks the stored row as "being replaced", only if it is still the row this instance read: when two find the same
+// expired snapshot, one pays and the other keeps showing the numbers it has until the new ones are saved.
+async function claim(s: Stored, row?: string): Promise<boolean> {
+  const value = JSON.stringify({ ...s, claimedAt: Date.now() });
+  try {
+    const db = await getDb();
+    const n = row === undefined
+      ? await db.run("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", [KEY, value])
+      : await db.run("UPDATE settings SET value = ? WHERE key = ? AND value = ?", [value, KEY, row]);
+    return n > 0;
+  } catch {
+    return true; // the database is down (load() logged it): this instance has only itself to share with
   }
 }
 
@@ -138,48 +156,49 @@ async function save(s: Stored) {
   }
 }
 
-const lastAttempt = (s: Stored) => Math.max(s.snapshot?.fetchedAt ?? 0, s.error?.at ?? 0);
+const lastAttempt = (s: Stored) => Math.max(s.snapshot?.fetchedAt ?? 0, s.error?.at ?? 0, s.claimedAt ?? 0);
 
-// Fresh = a snapshot of this source and tag key inside the TTL, or a recent failure (don't pay to fail again).
+// Fresh = a snapshot of this source and tag key inside the TTL, one being taken elsewhere, or a recent failure (don't
+// pay to fail again: an open page asks every 5 minutes, so each failure in a row waits twice as long as the last).
 function isFresh(s: Stored, kind: Billing["kind"], tagKey: string, ttlMs: number, now = Date.now()) {
   const snap = s.snapshot && s.snapshot.source === kind && s.snapshot.tagKey === tagKey && now - s.snapshot.fetchedAt < ttlMs;
-  const failed = s.error && s.error.source === kind && now - s.error.at < RETRY_MS && s.error.at > (s.snapshot?.fetchedAt ?? 0);
-  return !!(snap || failed);
+  const wait = Math.min(ttlMs, RETRY_MS * 2 ** ((s.error?.tries ?? 1) - 1));
+  const failed = s.error && s.error.source === kind && now - s.error.at < wait && s.error.at > (s.snapshot?.fetchedAt ?? 0);
+  return !!(snap || failed) || now - (s.claimedAt ?? 0) < CLAIM_MS;
 }
 
 async function ensure(force: boolean): Promise<Stored> {
   const { tagKey, cacheHours } = settings();
   const b = await getBilling();
-  const ttl = cacheHours * 3600_000;
-  let s = g.__consoleCosts;
-  if (!s || !isFresh(s, b.kind, tagKey, ttl)) {
-    const born = generation();
-    s = await load(); // another process may have paid already
-    if (generation() === born) g.__consoleCosts = s; // not into the next AWS connection's slot
-  }
-  if (!force && isFresh(s, b.kind, tagKey, ttl)) return s;
-  const prev = s;
-  // One snapshot at a time: concurrent page loads and refreshes share it. One taken for an AWS connection that has since
-  // been switched away from answers its callers but is neither kept nor saved.
-  if (!g.__consoleCostsInflight) {
-    const born = generation();
-    const run: Promise<Stored> = (async () => {
-      let next: Stored;
-      try {
-        next = { snapshot: await takeSnapshot(b, tagKey) };
-      } catch (e) {
-        next = { snapshot: prev.snapshot, error: { at: Date.now(), ...describe(e), source: b.kind } };
-        console.error(JSON.stringify({ level: 40, msg: "costs: Cost Explorer snapshot failed", err: next.error!.reason }));
-      }
-      if (generation() !== born) return next;
-      await save(next);
-      return (g.__consoleCosts = next);
-    })().finally(() => {
-      if (g.__consoleCostsInflight === run) g.__consoleCostsInflight = undefined;
-    });
-    g.__consoleCostsInflight = run;
-  }
-  return g.__consoleCostsInflight;
+  const fresh = (s?: Stored) => s !== undefined && isFresh(s, b.kind, tagKey, cacheHours * 3600_000);
+  // What another instance claimed is read from the database each time, so its snapshot shows as soon as it is saved.
+  const known = () => g.__consoleCostsInflight ?? (!force && !g.__consoleCosts?.claimedAt && fresh(g.__consoleCosts) ? g.__consoleCosts : undefined);
+  const now = known();
+  if (now) return now;
+  const born = generation();
+  // Kept only while the console is still on the AWS connection this started with (never in the next one's slot).
+  const keep = (s: Stored) => (generation() === born ? (g.__consoleCosts = s) : s);
+  const { s, row } = await load(); // another process may have paid already
+  const since = known(); // or another request of this one, while the database was read
+  if (since) return since;
+  if (!force && fresh(s)) return keep(s);
+  // One snapshot at a time: concurrent page loads and refreshes share it.
+  const run: Promise<Stored> = (async () => {
+    if (!(await claim(s, row))) return keep((await load()).s);
+    let next: Stored;
+    try {
+      next = { snapshot: await takeSnapshot(b, tagKey) };
+    } catch (e) {
+      next = { snapshot: s.snapshot, error: { at: Date.now(), ...describe(e), source: b.kind, tries: (s.error?.tries ?? 0) + 1 } };
+      console.error(JSON.stringify({ level: 40, msg: "costs: Cost Explorer snapshot failed", err: next.error!.reason }));
+    }
+    if (generation() === born) await save(next);
+    return keep(next);
+  })().finally(() => {
+    if (g.__consoleCostsInflight === run) g.__consoleCostsInflight = undefined;
+  });
+  g.__consoleCostsInflight = run;
+  return run;
 }
 
 // ---------- views ----------
@@ -199,8 +218,10 @@ async function actualView(s: Stored, kind: Billing["kind"]): Promise<SpendView |
   const st = settings();
   const snap = s.snapshot?.source === kind ? s.snapshot : undefined;
   if (!snap) {
-    const e = s.error ?? { at: Date.now(), code: "error" as const, reason: "no snapshot yet", source: kind };
-    return { status: "unavailable", source: kind, code: e.code, reason: e.reason, fix: fixFor(e.code, "costs"), at: e.at };
+    const e = s.error;
+    if (e) return { status: "unavailable", source: kind, code: e.code, reason: e.reason, fix: fixFor(e.code, "costs"), at: e.at };
+    const reason = "The first snapshot is already being taken. Spend shows here in a minute or two.";
+    return { status: "unavailable", source: kind, code: "pending", reason, fix: [], at: s.claimedAt ?? Date.now() };
   }
   const view = buildSpend(snap, { ...(await envContext()), spikePercent: st.spikePercent, ttlMs: st.cacheHours * 3600_000 });
   if (s.error && s.error.at > snap.fetchedAt) view.warning = `The last refresh failed (${s.error.reason}); these numbers are from the snapshot before it.`;
@@ -285,7 +306,7 @@ export async function spendView(): Promise<SpendView | SpendUnavailable> {
 
 // When the next manual refresh is allowed, and roughly what it costs.
 export async function refreshInfo() {
-  const s = await load();
+  const { s } = await load();
   return { allowedAt: lastAttempt(s) + REFRESH_GAP_MS, requests: s.snapshot?.requests || BASE_REQUESTS };
 }
 

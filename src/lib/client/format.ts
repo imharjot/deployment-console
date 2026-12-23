@@ -1,17 +1,18 @@
 // Formatting and small view rules for the UI. Pure (no React, no browser APIs at import time), so node --test checks
 // them (src/lib/chart-scale.test.ts) and the server could reuse them.
-import { isStale, type Freshness } from "../freshness.ts";
+import { ago as agoText, isStale, type Freshness } from "../freshness.ts";
+import { switchWarning } from "../revision-diff.ts";
 import type { EnvOverview, OperationNote, ReleaseStep, ReleaseView, ResourceView, RevisionView, State, UptimeView } from "../types.ts";
+import { getZone, type Zone } from "./clock-zone.ts";
+
+// ---------- times: one format everywhere ----------
+// Day before month, 24-hour clock, in the zone the viewer chose (clock-zone.ts); a caller that must re-render when the
+// choice changes passes useZone().
 
 // "just now" for the first minute, then whole minutes, hours and days: the label changes at most once a minute.
 export function ago(ms: number | string | undefined, now = Date.now()) {
   if (!ms) return "—";
-  const t = typeof ms === "string" ? Date.parse(ms) : ms;
-  const s = Math.max(0, Math.floor((now - t) / 1000));
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
+  return agoText(now - (typeof ms === "string" ? Date.parse(ms) : ms));
 }
 
 // When ago(ms) next reads differently: the age's next whole minute, hour or day.
@@ -23,46 +24,97 @@ export function agoChangesAt(ms: number | string | undefined, now: number): numb
   return t + (Math.floor(age / unit) + 1) * unit;
 }
 
-export function duration(ms: number) {
-  if (!Number.isFinite(ms) || ms < 0) return "—";
-  const s = Math.round(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${s % 60}s`;
-  return `${Math.floor(m / 60)}h ${m % 60}m`;
+export { duration } from "../duration.ts";
+
+const inZone = (o: Intl.DateTimeFormatOptions) => {
+  const f = (timeZone?: string) => new Intl.DateTimeFormat("en-GB", { ...o, hourCycle: "h23", timeZone });
+  return { local: f(), utc: f("UTC") } satisfies Record<Zone, Intl.DateTimeFormat>;
+};
+const timeFmt = inZone({ hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const minuteFmt = inZone({ hour: "2-digit", minute: "2-digit" });
+const dateFmt = inZone({ month: "short", day: "2-digit" });
+const yearFmt = inZone({ year: "numeric" });
+const weekdayFmt = inZone({ weekday: "short" });
+const zoneFmt = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" }); // the viewer's own locale knows "IST" or "EST"
+const DAY = 86_400_000;
+
+// "21 Dec", with the year when it isn't this one: "21 Dec 2025".
+function dayText(ms: number, now: number, z: Zone): string {
+  const year = yearFmt[z].format(ms);
+  return `${dateFmt[z].format(ms)}${year === yearFmt[z].format(now) ? "" : ` ${year}`}`;
 }
 
-const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
-const dateFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "2-digit" });
-const zoneFmt = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" });
-
-// Log lines: the viewer's local time with milliseconds (the log header names the zone).
-export function clock(ms: number) {
-  const d = new Date(ms);
-  return `${timeFmt.format(d)}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+// Log lines: the time of day with milliseconds (the log header names the zone).
+export function clock(ms: number, z: Zone = getZone()) {
+  return `${timeFmt[z].format(ms)}.${String(new Date(ms).getMilliseconds()).padStart(3, "0")}`;
 }
 
-// The viewer's time-zone abbreviation at that moment ("IST", "GMT+1", "UTC"), so a local time is never unlabelled
-// next to the UTC times the server writes (F71).
-export function zone(ms: number = Date.now()): string {
+// The zone's name at that moment ("IST", "GMT+1", "UTC"), so a time is never shown without one.
+export function zone(ms: number = Date.now(), z: Zone = getZone()): string {
+  if (z === "utc") return "UTC";
   return zoneFmt.formatToParts(new Date(ms)).find((p) => p.type === "timeZoneName")?.value ?? "";
 }
 
-// "Oct 05 14:02:11 IST" — local time, always with its zone (F71).
-export function stamp(ms: number | string | undefined) {
+// "05 Oct 14:02:11 IST": a moment in full, always with its zone.
+export function stamp(ms: number | string | undefined, z: Zone = getZone()) {
   if (!ms) return "—";
-  const d = new Date(typeof ms === "string" ? Date.parse(ms) : ms);
-  if (Number.isNaN(d.getTime())) return "—";
-  const z = zone(d.getTime());
-  return `${dateFmt.format(d)} ${timeFmt.format(d)}${z ? ` ${z}` : ""}`;
+  const t = typeof ms === "string" ? Date.parse(ms) : ms;
+  if (!Number.isFinite(t)) return "—";
+  return `${dayText(t, Date.now(), z)} ${timeFmt[z].format(t)} ${zone(t, z)}`.trim();
 }
 
 // stamp() without the date when it's today: for compact places such as a chart's hover time.
-export function stampShort(ms: number) {
-  const d = new Date(ms);
-  if (d.toDateString() !== new Date().toDateString()) return stamp(ms);
-  const z = zone(ms);
-  return `${timeFmt.format(d)}${z ? ` ${z}` : ""}`;
+export function stampShort(ms: number, z: Zone = getZone()) {
+  return dayKey(ms, z) === dayKey(Date.now(), z) ? `${timeFmt[z].format(ms)} ${zone(ms, z)}`.trim() : stamp(ms, z);
+}
+
+// A bucket of a chart: "16:30 – 17:30 IST", with the day it began when that isn't today.
+export function stampSpan([from, to]: [number, number], z: Zone = getZone()) {
+  const day = dayKey(from, z) === dayKey(Date.now(), z) ? "" : `${dayText(from, Date.now(), z)} `;
+  return `${day}${minuteFmt[z].format(from)} – ${minuteFmt[z].format(to)} ${zone(from, z)}`.trim();
+}
+
+// The same moment in the viewer's zone and in UTC, for tooltips: "22 Dec 14:02:51 IST · 22 Dec 08:32:51 UTC".
+export function stampBoth(ms: number | string | undefined) {
+  const local = stamp(ms, "local"), utc = stamp(ms, "utc");
+  return local === utc ? utc : `${local} · ${utc}`;
+}
+
+// How a time reads in a list or a sentence: relative for a day ("3h ago"), then the moment itself ("21 Dec 14:02").
+export function timeText(ms: number | string | undefined, now = Date.now(), z: Zone = getZone()): string {
+  const t = typeof ms === "string" ? Date.parse(ms) : ms;
+  if (!t || !Number.isFinite(t)) return "—";
+  const age = now - t;
+  return age < DAY && age > -60_000 ? ago(t, now) : `${dayText(t, now, z)} ${minuteFmt[z].format(t)}`;
+}
+
+// When timeText(ms) next reads differently; undefined once it is a fixed moment.
+export function timeChangesAt(ms: number | string | undefined, now: number): number | undefined {
+  const t = typeof ms === "string" ? Date.parse(ms) : ms;
+  if (!t || !Number.isFinite(t) || now - t >= DAY) return undefined;
+  return now - t > -60_000 ? agoChangesAt(t, now) : t - 59_999;
+}
+
+// "14:02 IST" today, "21 Dec 14:02 IST" further back: when data was read, in banners and reasons.
+export function asOf(ms: number, now = Date.now(), z: Zone = getZone()): string {
+  const day = dayKey(ms, z) === dayKey(now, z) ? "" : `${dayText(ms, now, z)} `;
+  return `${day}${minuteFmt[z].format(ms)} ${zone(ms, z)}`.trim();
+}
+
+// The calendar day a moment falls on in that zone, for grouping: equal keys = the same day.
+export const dayKey = (ms: number, z: Zone = getZone()) => `${yearFmt[z].format(ms)} ${dateFmt[z].format(ms)}`;
+
+// The day beside a log line's time: "22 Dec". Needed as soon as the lines aren't all from one day, or that day isn't today.
+export const lineDay = (ms: number, z: Zone = getZone()) => dateFmt[z].format(ms);
+export const needsDay = (oldest: number, newest: number, now = Date.now(), z: Zone = getZone()) =>
+  dayKey(oldest, z) !== dayKey(newest, z) || dayKey(newest, z) !== dayKey(now, z);
+
+// The heading of a day's group: "Today", "Yesterday", "Mon 21 Dec".
+export function dayLabel(ms: number, now = Date.now(), z: Zone = getZone()): string {
+  const key = dayKey(ms, z);
+  if (key === dayKey(now, z)) return "Today";
+  if (key === dayKey(now - DAY, z)) return "Yesterday";
+  return `${weekdayFmt[z].format(ms)} ${dayText(ms, now, z)}`;
 }
 
 export const shortSha = (s?: string) => (s ? s.slice(0, 7) : "—");
@@ -79,6 +131,13 @@ export function keptFreshness(o: { data: unknown; error: unknown; base?: Freshne
   if (!msg) return o.base;
   const b: Freshness = o.base ?? { observedAt: o.loadedAt, staleAfterMs: o.staleAfterMs, source: o.source, completeness: "complete" };
   return { ...b, error: b.error ? `${b.error}; ${msg}` : msg };
+}
+
+// What a view built on one request shows, in the only safe order: kept data wins over a failed refresh, so a single
+// failed poll never wipes the screen (the error goes in a banner above it).
+export function loadedAs<T>(r: { data?: T; error?: unknown }, isEmpty: (data: T) => boolean): "loading" | "error" | "empty" | "data" {
+  if (r.data === undefined || r.data === null) return r.error ? "error" : "loading";
+  return isEmpty(r.data) ? "empty" : "data";
 }
 
 const STATE_KEYS: State[] = ["UP", "DEGRADED", "DOWN", "DEPLOYING", "STOPPED", "BOX_STOPPED", "UNKNOWN"];
@@ -116,8 +175,7 @@ export function effectiveOverview(o: EnvOverview, now: number, receivedAt?: numb
     }
     staleKeys.add(r.key);
     // No "(n s ago)" here: this text is computed once, when the tile turns stale; the banner keeps the age current.
-    const at = fr.observedAt ? new Date(fr.observedAt).toISOString().slice(11, 16) : undefined;
-    return { ...r, state: "UNKNOWN", reasons: [at ? `data stale — last read ${at} UTC` : "data age unknown"] };
+    return { ...r, state: "UNKNOWN", reasons: [fr.observedAt ? `data stale — last read ${asOf(fr.observedAt, now)}` : "data age unknown"] };
   };
   const services = o.services.map(mark);
   const infra = o.infra.map(mark);
@@ -136,13 +194,20 @@ export function capacityText(c: ResourceView["capacity"]): string | undefined {
   return `${c.running}/${c.desired} running${c.pending > 0 ? ` · ${c.pending} pending` : ""}`;
 }
 
-// The uptime chip: "healthy 100% · last 23m". It is the console's view of the service's operational state over the
-// time it watched, not customer availability (F39).
-export function uptimeLabel(u: Pick<UptimeView, "pct" | "coveredMs">): string {
-  if (u.pct === null) return "collecting…";
-  const m = Math.round(u.coveredMs / 60_000);
-  return `healthy ${u.pct}% · last ${m < 120 ? `${m}m` : `${Math.round(m / 60)}h`}`;
+// The uptime chip: "healthy 100% of 24 min watched in the last 2 h". It is the console's view of the operational state
+// over the time it watched, not customer availability, so how much of the window that was is part of the claim.
+export function uptimeLabel(u: Pick<UptimeView, "pct" | "coveredMs" | "windowMs">): string {
+  if (u.pct === null || u.coveredMs < 60_000) return "watched for less than a minute";
+  const window = hours(u.windowMs);
+  return u.coveredMs >= u.windowMs * 0.98 ? `healthy ${u.pct}% of the last ${window}` : `healthy ${u.pct}% of ${minutes(u.coveredMs)} watched in the last ${window}`;
 }
+const hours = (ms: number) => `${Math.round(ms / 3_600_000)} h`;
+const minutes = (ms: number) => (ms < 119.5 * 60_000 ? `${Math.round(ms / 60_000)} min` : hours(ms));
+
+// What that number means, for the tooltip and screen readers, whatever the window is.
+export const uptimeExplained = (u: Pick<UptimeView, "coveredMs" | "gapMs" | "windowMs">): string =>
+  `Operational state, not customer availability: the console watched ${minutes(u.coveredMs)} of the last ${hours(u.windowMs)}, and this is the share of that time in which it was up or intentionally stopped.` +
+  `${u.gapMs && u.gapMs >= 30_000 ? ` ${minutes(u.gapMs)} nobody watched, or that couldn't be read, are left out.` : ""}`;
 
 // An ECS change's verification as the overview reports it (services[].operations). Read defensively: an older server
 // or a cached payload may lack the field or carry odd entries.
@@ -186,6 +251,8 @@ export function revisionGuard(
               ? sw.why
               : undefined;
   const warnings: string[] = [];
+  const more = v.diff && switchWarning(v.diff);
+  if (more) warnings.push(more);
   if (v.imageCheck === "unknown") warnings.push(`Couldn't confirm the image still exists${v.imageCheckWhy ? ` (${v.imageCheckWhy})` : ""}. If it's gone, the new tasks won't start and the circuit breaker rolls back.`);
   if (v.mutableTag) warnings.push(v.mutableTagWhy ?? `The image tag ${v.tag} can move: switching may not restore the image this revision originally ran.`);
   if (sw?.warning) warnings.push(sw.warning);
@@ -221,8 +288,10 @@ export function hopOf(step: Pick<ReleaseStep, "aheadBy" | "behindBy">, fromSha: 
 export const needsPromotion = (r: Pick<ReleaseView, "steps">) => r.steps.some((s) => (s.aheadBy ?? 0) > 0 || (s.behindBy ?? 0) > 0);
 
 // The page headline: "in sync" only when there is a chain to compare (2+ stages) and every step is known and equal.
-export function releasesHeadline(rs: ReleaseView[]): { tone: "ok" | "warn" | "muted"; text: string } | undefined {
+// `unread`: environments that couldn't be read, about which nothing may be claimed.
+export function releasesHeadline(rs: ReleaseView[], unread: string[] = []): { tone: "ok" | "warn" | "muted"; text: string } | undefined {
   const chains = rs.filter((r) => r.stages.length >= 2);
+  if (unread.length && !chains.some(needsPromotion)) return { tone: "muted", text: `${unread.join(", ")} couldn't be read, so this isn't the whole picture.` };
   if (!chains.length) return rs.length ? { tone: "muted", text: "Each service runs in one environment only — nothing to promote." } : undefined;
   const pending = chains.filter(needsPromotion).length;
   if (pending) return { tone: "warn", text: `${pending} service${pending === 1 ? "" : "s"} with changes waiting or out of step.` };

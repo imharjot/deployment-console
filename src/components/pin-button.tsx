@@ -90,7 +90,7 @@ export function PinButton({ rkey, name, kind, env, region, size = "md", classNam
       className={cx(
         "press inline-flex flex-none items-center justify-center rounded-md text-fg-3 hover:bg-panel-2 hover:text-fg focus-visible:outline-2 pointer-coarse:size-10",
         size === "sm" ? "size-6" : "size-8",
-        pinned && "text-degraded hover:text-degraded",
+        pinned && "text-accent hover:text-accent",
         className,
       )}
     >

@@ -1,13 +1,9 @@
 "use client";
 // Building blocks of the Costs page: headline stat, daily bar chart, share-bar list, how-to-fix callout.
 // Kept here rather than in components/charts.tsx: they only make sense for money (dollar axes, a partial "today").
-// Motion follows components/motion.tsx — transform and opacity only, short staggers, nothing on reduced motion.
-import { motion } from "motion/react";
-import { AlertTriangle, ChevronDown } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight } from "lucide-react";
 import Link from "next/link";
 import { useState, type ReactNode } from "react";
-import { hue } from "@/components/hue";
-import { enter } from "@/components/motion";
 import { cx } from "@/components/ui";
 import { usd } from "@/lib/costs";
 import type { Day, SpendView } from "@/lib/spend";
@@ -19,11 +15,11 @@ export const fmtMonth = (d: Day) => monthFmt.format(new Date(`${d}T00:00:00Z`));
 export const fmtPct = (p: number) => `${p > 0 ? "+" : p < 0 ? "−" : ""}${Math.abs(p) >= 10 ? Math.round(Math.abs(p)) : Math.abs(p).toFixed(1)}%`;
 
 // `flush` drops the padding for cards whose content (a DataTable) brings its own.
-export function Card({ children, className, i = 0, flush }: { children: ReactNode; className?: string; i?: number; flush?: boolean }) {
+export function Card({ children, className, flush }: { children: ReactNode; className?: string; flush?: boolean }) {
   return (
-    <motion.section initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ ...enter, delay: Math.min(i, 8) * 0.04 }} className={cx("min-w-0 rounded-2xl border border-line bg-panel shadow-card", !flush && "p-4 sm:p-5", className)}>
+    <section className={cx("min-w-0 rounded-2xl border border-line bg-panel shadow-card", !flush && "p-4 sm:p-5", className)}>
       {children}
-    </motion.section>
+    </section>
   );
 }
 
@@ -36,17 +32,14 @@ export function CardTitle({ children, aside }: { children: ReactNode; aside?: Re
   );
 }
 
-// The headline tiles in a row of hues (by position), so the four numbers read apart at a glance.
-const STAT_HUES = ["hue-blue", "hue-violet", "hue-teal", "hue-pink"];
-
-export function Stat({ label, value, sub, tone, i }: { label: string; value: string; sub?: ReactNode; tone?: "warn" | "ok"; i: number }) {
+// One headline number.
+export function Stat({ label, value, sub, tone }: { label: string; value: string; sub?: ReactNode; tone?: "warn" | "ok" }) {
   return (
-    <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ ...enter, delay: i * 0.04 }} style={hue(STAT_HUES[i % STAT_HUES.length])} className="relative min-w-0 overflow-hidden rounded-xl border border-line bg-panel p-3 shadow-card sm:p-4">
-      <span aria-hidden className="pointer-events-none absolute inset-x-0 top-0 h-0.5 bg-[var(--hue)] opacity-60" />
-      <div className="flex items-center gap-1.5 text-[12px] text-fg-3"><span className="size-1.5 flex-none rounded-full bg-[var(--hue)]" />{label}</div>
+    <div className="relative min-w-0 overflow-hidden rounded-xl border border-line bg-panel p-3 shadow-card sm:p-4">
+      <div className="text-[12px] text-fg-3">{label}</div>
       <div className={cx("mt-1 truncate font-display text-[28px] leading-none tabular-nums sm:text-[32px]", tone === "warn" ? "text-degraded" : tone === "ok" ? "text-up" : "text-fg")}>{value}</div>
       {sub && <div className="mt-1.5 text-[12px] leading-snug text-fg-3">{sub}</div>}
-    </motion.div>
+    </div>
   );
 }
 
@@ -60,14 +53,20 @@ function niceMax(v: number) {
   return ([1, 2, 5, 10].find((m) => m * p >= v) ?? 10) * p;
 }
 
+const Key = ({ color, children }: { color: string; children: ReactNode }) => (
+  <span className="inline-flex items-center gap-1.5"><span className={cx("size-2 rounded-sm", color)} />{children}</span>
+);
+
 // 30 days of spend. Bars are plain flex children (no ResizeObserver): they fill any width, and pointer events work
-// for mouse and touch alike. Days inside an open anomaly are tinted; today is faint because it is still counting.
+// for mouse and touch alike. Days inside an open anomaly are tinted; today is faint because it is still counting. Tax is
+// its own segment on the 1st, where AWS books the whole month's, and stays out of the average.
 export function DailyBars({ days, anomalyFrom }: { days: SpendView["daily"]; anomalyFrom?: Day }) {
   const [hover, setHover] = useState<number | null>(null);
   const full = days.filter((d) => !d.partial);
-  const avg = full.length ? full.reduce((a, d) => a + d.amount, 0) / full.length : 0;
+  const avg = full.length ? full.reduce((a, d) => a + d.amount - d.tax, 0) / full.length : 0;
   const top = niceMax(Math.max(...days.map((d) => d.amount), 0.01));
   const shown = hover !== null ? days[hover] : undefined;
+  const taxed = days.some((d) => d.tax > 0);
   const pick = (e: React.PointerEvent<HTMLDivElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
     setHover(Math.min(days.length - 1, Math.max(0, Math.floor(((e.clientX - r.left) / r.width) * days.length))));
@@ -77,11 +76,18 @@ export function DailyBars({ days, anomalyFrom }: { days: SpendView["daily"]; ano
       <div className="mb-3 flex items-end justify-between gap-3">
         <div>
           <h2 className="eyebrow">Daily spend · last 30 days</h2>
-          {anomalyFrom && <div className="mt-1 inline-flex items-center gap-1.5 text-[12px] text-fg-3"><span className="size-2 rounded-sm bg-degraded/70" />during an open anomaly</div>}
+          <div className="mt-1 flex flex-wrap gap-x-3 text-[12px] text-fg-3">
+            {anomalyFrom && <Key color="bg-degraded/70">during an open anomaly</Key>}
+            {taxed && <Key color="bg-fg-3/45">tax, booked on the 1st</Key>}
+          </div>
         </div>
         <div className="text-right">
           <div className="font-display text-[26px] leading-none tabular-nums">{usd(shown?.amount ?? avg)}</div>
-          <div className="mt-1 text-[12px] text-fg-3">{shown ? `${fmtDay(shown.date)}${shown.partial ? " · so far today" : ""}` : "average per full day"}</div>
+          <div className="mt-1 text-[12px] text-fg-3">
+            {shown
+              ? `${fmtDay(shown.date)}${shown.partial ? " · so far today" : ""}${shown.tax > 0 ? ` · ${usd(shown.tax)} of it tax` : ""}`
+              : `average per full day${taxed ? ", excl. tax" : ""}`}
+          </div>
         </div>
       </div>
       <div
@@ -97,18 +103,20 @@ export function DailyBars({ days, anomalyFrom }: { days: SpendView["daily"]; ano
         ))}
         <div className="absolute inset-y-0 left-10 right-0 flex items-end gap-px border-b border-line sm:gap-[3px]" onPointerMove={pick} onPointerDown={pick} onPointerLeave={() => setHover(null)}>
           {days.map((d, i) => (
-            <motion.div
+            <div
               key={d.date}
-              initial={{ scaleY: 0 }}
-              animate={{ scaleY: 1 }}
-              transition={{ ...enter, delay: Math.min(i, 30) * 0.012 }}
               style={{ height: `${Math.max(0.6, (d.amount / top) * 100)}%` }}
-              className={cx(
-                "min-w-0 flex-1 origin-bottom rounded-t-[3px] transition-colors duration-150",
-                d.partial ? "bg-accent/20" : anomalyFrom && d.date >= anomalyFrom ? "bg-degraded/70" : "bg-accent/45",
-                hover === i && (anomalyFrom && d.date >= anomalyFrom && !d.partial ? "bg-degraded" : "bg-accent"),
-              )}
-            />
+              className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-t-[3px]"
+            >
+              {d.tax > 0 && <div className="flex-none bg-fg-3/45" style={{ height: `${(d.tax / d.amount) * 100}%` }} />}
+              <div
+                className={cx(
+                  "min-h-0 flex-1 transition-colors duration-150",
+                  d.partial ? "bg-accent/20" : anomalyFrom && d.date >= anomalyFrom ? "bg-degraded/70" : "bg-accent/45",
+                  hover === i && (anomalyFrom && d.date >= anomalyFrom && !d.partial ? "bg-degraded" : "bg-accent"),
+                )}
+              />
+            </div>
           ))}
         </div>
       </div>
@@ -138,7 +146,7 @@ export function BarList({ rows, limit = 7, label }: { rows: BarRow[]; limit?: nu
   return (
     <div>
       <ul aria-label={label} className="divide-y divide-line">
-        {shown.map((r, i) => (
+        {shown.map((r) => (
           <li key={r.key} className="py-2.5 first:pt-0" title={r.title}>
             <div className="flex items-baseline justify-between gap-3 text-[14px]">
               <span className={cx("min-w-0 truncate", r.muted && "text-fg-3")}>{r.label}</span>
@@ -146,11 +154,9 @@ export function BarList({ rows, limit = 7, label }: { rows: BarRow[]; limit?: nu
             </div>
             <div className="mt-1.5 flex items-center gap-3">
               <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-panel-3">
-                <motion.div
-                  initial={{ scaleX: 0 }}
-                  animate={{ scaleX: Math.max(0, r.amount) / max }}
-                  transition={{ ...enter, delay: Math.min(i, 10) * 0.025 }}
-                  className={cx("h-full origin-left rounded-full", r.muted ? "bg-fg-3/35" : "bg-accent/60")}
+                <div
+                  style={{ width: `${(Math.max(0, r.amount) / max) * 100}%` }}
+                  className={cx("h-full rounded-full", r.muted ? "bg-fg-3/35" : "bg-accent/60")}
                 />
               </div>
               {r.sub && <span className="flex-none text-[12px] tabular-nums text-fg-3">{r.sub}</span>}
@@ -168,8 +174,31 @@ export function BarList({ rows, limit = 7, label }: { rows: BarRow[]; limit?: nu
   );
 }
 
-// What's missing and the steps to fix it. `tone` warn for "not set up yet", bad for errors.
-export function Callout({ title, reason, steps, tone = "warn", docs = true }: { title: string; reason?: string; steps?: string[]; tone?: "warn" | "bad" | "muted"; docs?: boolean }) {
+// Detail that most visits don't need, one click away.
+export function Fold({ label, className, children }: { label: ReactNode; className?: string; children: ReactNode }) {
+  return (
+    <details className={cx("group", className)}>
+      <summary
+        className="flex w-fit cursor-pointer list-none items-center gap-1 text-xs text-fg-3 hover:text-fg pointer-coarse:min-h-9 [&::-webkit-details-marker]:hidden"
+      >
+        <ChevronRight className="size-3.5 transition-transform duration-200 group-open:rotate-90" aria-hidden /> {label}
+      </summary>
+      {children}
+    </details>
+  );
+}
+
+// What's missing and the steps to fix it. `tone` warn for "not set up yet", bad for errors; `fold` keeps the steps closed.
+export function Callout({ title, reason, steps, tone = "warn", docs = true, fold }: {
+  title: string; reason?: string; steps?: string[]; tone?: "warn" | "bad" | "muted"; docs?: boolean; fold?: boolean;
+}) {
+  const list = steps && steps.length > 0 && (
+    <ol className="mt-2 list-decimal space-y-1 pl-10 text-fg-2 marker:text-fg-3">
+      {steps.map((s) => (
+        <li key={s}>{s}</li>
+      ))}
+    </ol>
+  );
   return (
     <div className={cx("rounded-xl border px-4 py-3 text-[14px] leading-relaxed", tone === "bad" ? "border-down/30 bg-down/8" : tone === "warn" ? "border-degraded/30 bg-degraded/8" : "border-line bg-panel-2/60")}>
       <div className={cx("flex items-start gap-2 font-medium", tone === "bad" ? "text-down" : tone === "warn" ? "text-degraded" : "text-fg-2")}>
@@ -177,13 +206,7 @@ export function Callout({ title, reason, steps, tone = "warn", docs = true }: { 
         <span>{title}</span>
       </div>
       {reason && <div className="mt-1 break-words pl-6 font-mono text-[12.5px] text-fg-3 [overflow-wrap:anywhere]">{reason}</div>}
-      {steps && steps.length > 0 && (
-        <ol className="mt-2 list-decimal space-y-1 pl-10 text-fg-2 marker:text-fg-3">
-          {steps.map((s) => (
-            <li key={s}>{s}</li>
-          ))}
-        </ol>
-      )}
+      {list && (fold ? <Fold label="How to set it up" className="mt-1.5 pl-6">{list}</Fold> : list)}
       {docs && (
         <Link href="/docs/costs" className="mt-2 inline-block pl-6 text-xs text-accent hover:underline pointer-coarse:py-2">
           Costs & usage docs →

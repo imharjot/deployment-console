@@ -1,6 +1,6 @@
 "use client";
 // The dashboard grid: 12 columns from `md`, one column on phones in the same order. Each widget spans its width and
-// 1–3 rows of 148 px. Below `xl` narrow widgets take half the row so nothing gets squeezed. In edit mode every
+// 1–3 rows of 148 px; one with nothing to show is a line. Below `xl` narrow widgets take half the row so nothing gets squeezed. In edit mode every
 // widget carries a toolbar: move up / down, size, configure, remove.
 import { ChevronDown, ChevronUp, SlidersHorizontal, Trash2 } from "lucide-react";
 import type { ReactNode } from "react";
@@ -10,6 +10,7 @@ import { useRegionNow } from "./data";
 import { FrameCtx, WidgetBoundary } from "./frame";
 import { WIDGET_VIEWS } from "./widgets";
 import { Select } from "@/components/select";
+import type { TimeRange } from "@/lib/timerange";
 
 // Literal class names (Tailwind only generates what it can read in the source).
 const COLS: Record<Width, string> = {
@@ -19,7 +20,10 @@ const COLS: Record<Width, string> = {
   8: "md:col-span-12 xl:col-span-8",
   12: "md:col-span-12",
 };
-const ROWS: Record<Height, string> = { 1: "row-span-1", 2: "row-span-2", 3: "row-span-3" };
+// The grid's own rows are 4 px, so a widget with nothing to show (data-line, src/components/dashboards/frame.tsx) can be a
+// line of 44 px and what follows moves up. A row of a board is 41 of them: 148 px, and the 16 px gap as the cell's padding.
+const ROWS: Record<Height, string> = { 1: "row-span-41", 2: "row-span-82", 3: "row-span-123" };
+const CELL = "min-h-0 min-w-0 pb-4 has-[[data-line]]:row-span-15";
 
 export interface EditHandlers {
   move(id: string, by: -1 | 1): void;
@@ -63,16 +67,16 @@ function Toolbar({ w, first, last, on }: { w: Widget; first: boolean; last: bool
   );
 }
 
-export function DashboardGrid({ widgets, edit, empty }: { widgets: Widget[]; edit?: EditHandlers; empty?: ReactNode }) {
+export function DashboardGrid({ widgets, edit, empty, range }: { widgets: Widget[]; edit?: EditHandlers; empty?: ReactNode; range?: TimeRange }) {
   const region = useRegionNow();
   if (!widgets.length) return <>{empty}</>;
   return (
-    <div className="grid auto-rows-[148px] grid-cols-1 gap-4 md:grid-cols-12">
+    <div className="-mb-4 grid auto-rows-[4px] grid-cols-1 gap-x-4 md:grid-cols-12">
       {widgets.map((w, i) => {
         const v = WIDGET_VIEWS[w.type];
         return (
-          <div key={w.id} className={cx("min-h-0 min-w-0", COLS[w.w], ROWS[w.h])}>
-            <FrameCtx.Provider value={{ widget: w, region, toolbar: edit ? <Toolbar w={w} first={i === 0} last={i === widgets.length - 1} on={edit} /> : undefined }}>
+          <div key={w.id} className={cx(CELL, COLS[w.w], ROWS[w.h])}>
+            <FrameCtx.Provider value={{ widget: w, region, range, toolbar: edit ? <Toolbar w={w} first={i === 0} last={i === widgets.length - 1} on={edit} /> : undefined }}>
               <WidgetBoundary icon={v.icon}>
                 <v.View />
               </WidgetBoundary>

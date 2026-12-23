@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   addDays, breakdowns, buildSpend, classifyCeError, daysBetween, daysInMonth, envForTag, fixFor, nextMonthStart, prevMonthStart, projectMonthEnd,
-  samePoint, serviceLabel, spikes, sumDays, windowOf, type EnvRef, type SpendSnapshot,
+  sameSetup, samePoint, serviceLabel, spikes, sumDays, windowOf, type EnvRef, type SpendSnapshot,
 } from "./spend.ts";
 
 // Build a daily map from per-service functions of the day.
@@ -120,7 +120,7 @@ test("a user-defined tag matches env id, label or cluster; the cluster tag match
 test("buildSpend assembles the view from one snapshot", () => {
   const today = "2026-09-26";
   const snap: SpendSnapshot = {
-    v: 1, fetchedAt: 1_000, today, source: "mock", requests: 4, estimated: true,
+    v: 2, fetchedAt: 1_000, today, source: "mock", requests: 4, estimated: true,
     daily: fill("2026-08-01", "2026-09-27", { "Amazon Relational Database Service": () => 6, AmazonCloudWatch: (d) => (d >= "2026-09-19" ? 5 : 1) }),
     tagKey: "aws:ecs:clusterName",
     tags: { status: "ok", rows: [{ tag: "acme-production", service: "api", amount: 20 }] },
@@ -139,4 +139,115 @@ test("buildSpend assembles the view from one snapshot", () => {
   assert.equal(v.anomalies.status === "ok" && v.anomalies.items.map((a) => [a.id, a.open, a.label]).join("|"), "a1,true,CloudWatch|a0,false,Lambda");
   assert.deepEqual(v.spikes.map((s) => s.service), ["AmazonCloudWatch"]);
   assert.equal(serviceLabel("Amazon Elastic Compute Cloud - Compute"), "EC2 instances");
+});
+
+// A real month's shape: tax is 18 % of usage, booked on the 1st and growing with it; 350.36 spent in 21 full days, and
+// 147.58 forecast for the ten days left.
+const TAXED = (() => {
+  const usage = { nov: 433.26 / 30, dec: 296.91 / 21 };
+  const daily = fill("2026-11-01", "2026-12-23", { EC2: (d) => (d < "2026-12-01" ? usage.nov : d < "2026-12-22" ? usage.dec : 0) });
+  daily["2026-11-01"].Tax = 77.99;
+  daily["2026-12-01"].Tax = 53.45;
+  return daily;
+})();
+// The same history as it looked earlier in the month, with `share` of today's usage recorded: tax booked so far is 18 % of
+// the usage so far, today's included.
+const taxedAt = (today: string, share: number) => {
+  const daily = Object.fromEntries(Object.entries(TAXED).filter(([d]) => d <= today).map(([d, v]) => [d, { ...v }]));
+  daily[today].EC2 *= share;
+  daily["2026-12-01"].Tax = 0.18 * sumDays(daily, "2026-12-01", addDays(today, 1), "EC2");
+  return daily;
+};
+
+test("the forecast adds the remaining days to what is spent, once", () => {
+  const f = projectMonthEnd(TAXED, "2026-12-22", { status: "ok", amount: 147.58 })!;
+  assert.equal(f.monthEnd.toFixed(2), "497.94");
+  assert.equal(f.runRate, undefined, "AWS's rate and the last week's agree, so there is nothing to explain");
+});
+
+test("tax booked on the 1st is not a day's usage: no false drop, no false spike, no inflated run rate", () => {
+  const sp = samePoint(TAXED, "2026-12-22")!;
+  assert.equal(sp.thisMonth.toFixed(2), "296.91");
+  assert.ok(Math.abs(sp.changePct!) < 3, `${sp.changePct}% with tax left out of both sides`);
+  const none = { status: "ok", amount: null } as const;
+  for (let day = 2; day <= 9; day++) {
+    const today = `2026-12-0${day}`;
+    for (const share of [0, 0.5, 0.9]) {
+      const daily = taxedAt(today, share);
+      assert.deepEqual(spikes(daily, today, 30), [], today);
+      const f = projectMonthEnd(daily, today, none)!;
+      assert.ok(f.monthEnd > 505 && f.monthEnd < 530, `${today}, ${share} of the day in: ${f.monthEnd}`); // 31 days at about $14.30, plus 18 %
+    }
+  }
+  // Early on the 1st nothing of this month is booked yet: last month's tax rate stands in.
+  for (const share of [0, 0.5]) {
+    const first = projectMonthEnd(taxedAt("2026-12-01", share), "2026-12-01", none)!;
+    assert.equal(first.monthEnd.toFixed(1), ((433.26 / 30) * 31 * 1.18).toFixed(1));
+  }
+});
+
+test("a fee booked once a month is not a spike and does not run on; a rise that starts on the 1st is", () => {
+  const daily = fill("2026-11-01", "2026-12-06", {
+    EC2: () => 10,
+    "AWS Support (Business)": (d) => (d.endsWith("-01") ? 100 : 0),
+    "AWS Lambda": (d) => (d >= "2026-12-01" ? 12 : 1),
+  });
+  assert.deepEqual(spikes(daily, "2026-12-05", 30).map((s) => s.label), ["Lambda"]);
+  const f = projectMonthEnd(daily, "2026-12-05", { status: "ok", amount: null })!;
+  const week = 10 + (4 * 12 + 3 * 1) / 7;
+  assert.equal(f.monthEnd.toFixed(2), (4 * 22 + 100 + week * 27).toFixed(2), "the fee counts once");
+});
+
+test("a one-day charge on any date is not a rate; a weekly job and a rise are", () => {
+  const today = "2026-12-18";
+  const daily = fill("2026-11-01", "2026-12-19", {
+    EC2: () => 14,
+    "AWS Marketplace": (d) => (d.endsWith("-15") ? 100 : 0),
+    "Amazon Registrar": (d) => (d === "2026-12-15" ? 60 : 0),
+  });
+  assert.deepEqual(spikes(daily, today, 30), []);
+  assert.equal(projectMonthEnd(daily, today, { status: "ok", amount: null })!.monthEnd, 31 * 14 + 100 + 60, "each counts once");
+
+  // The day after it is booked there is only today's partial day to compare with: still not a rate.
+  assert.deepEqual(spikes(daily, "2026-12-16", 30), []);
+
+  // $70 every Monday is $10 a day, and stays in the run rate.
+  const weekly = fill("2026-11-01", "2026-12-19", { Glue: (d) => (new Date(d).getUTCDay() === 1 ? 70 : 0) });
+  assert.equal(projectMonthEnd(weekly, today, { status: "ok", amount: null })!.monthEnd, 2 * 70 + 10 * 14);
+
+  // A rise counts from its second day, and today's partial numbers can be that second day.
+  const rise = (from: string) => spikes(fill("2026-11-01", "2026-12-19", { Lambda: (d) => (d >= from ? 30 : 1) }), today, 30).map((s) => s.label);
+  assert.deepEqual([rise("2026-12-16"), rise("2026-12-17")], [["Lambda"], ["Lambda"]]);
+});
+
+test("buildSpend: tax is shown apart, and anomalies under a dollar are folded away", () => {
+  const today = "2026-12-22";
+  const impacts = [0.78, 0.51, 0.4, 0.13, 0.08, 0.08, 0.07, 0.01];
+  const snap: SpendSnapshot = {
+    v: 2, fetchedAt: 1_000, today, source: "mock", requests: 4, estimated: true, daily: TAXED, tagKey: "aws:ecs:clusterName",
+    tags: { status: "ok", rows: [{ tag: "", service: "", amount: 350.36 }] }, forecast: { status: "ok", amount: 147.58 },
+    anomalies: { status: "ok", items: impacts.map((impact, i) => ({ id: `a${i}`, start: "2026-12-17", end: "2026-12-21", impact, score: 0.2 })) },
+  };
+  const ctx = { envs: ENVS, names: {}, spikePercent: 30, ttlMs: 6 * 3600_000 };
+  const v = buildSpend(snap, ctx);
+  assert.equal(v.monthToDate.toFixed(2), "350.36");
+  assert.deepEqual([v.tax.monthToDate, v.tax.lastMonth], [53.45, 77.99]);
+  const first = v.daily.find((d) => d.date === "2026-12-01")!;
+  assert.equal(first.tax, 53.45);
+  assert.equal(first.amount.toFixed(2), (296.91 / 21 + 53.45).toFixed(2), "the day's total still has it");
+  assert.ok(v.daily.every((d) => d === first || d.tax === 0));
+  assert.deepEqual(v.anomalies.status === "ok" && [v.anomalies.items.length, v.anomalies.smaller.length], [0, 8]);
+  const edge = [{ id: "x", impact: 0.99, score: 0 }, { id: "y", impact: 1, score: 0 }];
+  const one = buildSpend({ ...snap, anomalies: { status: "ok", items: edge } }, ctx);
+  assert.deepEqual(one.anomalies.status === "ok" && one.anomalies.items.map((a) => a.id), ["y"]);
+});
+
+test("one missing setup is explained once: same steps for environments and ECS services, unless the tag is your own", () => {
+  const rows = [{ tag: "", service: "", amount: 90 }];
+  const at = (tagKey: string, tags: SpendSnapshot["tags"]) => sameSetup(breakdowns({ tagKey, tags }, ENVS, {}));
+  assert.equal(at("aws:ecs:clusterName", { status: "ok", rows }), true);
+  assert.equal(at("env", { status: "ok", rows }), false, "a tag of your own has other steps than the ECS service tag");
+  assert.equal(at("env", { status: "unavailable", code: "denied", reason: "AccessDenied" }), true, "one query failed for both");
+  assert.equal(at("aws:ecs:clusterName", { status: "ok", rows: [{ tag: "acme-staging", service: "", amount: 5 }] }), false);
+  assert.equal(at("aws:ecs:clusterName", { status: "ok", rows: [{ tag: "acme-staging", service: "api", amount: 5 }] }), false);
 });

@@ -39,17 +39,44 @@ test("F30: two module copies share one failure counter; a pass seen by either re
   }
 });
 
-test("F30: failures in either copy add up, and a count older than 60 s starts again", async (t) => {
-  const s = await server([500, 500, 500]);
+test("failures in either copy add up, and a single failure older than 60 s starts again", async (t) => {
+  const s = await server([500, 500, 500, 500, 200, 500]);
   try {
     assert.equal((await a.probe(s.url)).consecutiveFailures, 1);
     invalidate("probe:");
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 61_000 });
+    assert.equal((await a.probe(s.url)).consecutiveFailures, 1, "one failure a minute ago says nothing about now");
+    invalidate("probe:");
     assert.equal((await b.probe(s.url)).consecutiveFailures, 2, "the sampler's failure and a route's failure are consecutive");
     invalidate("probe:");
-    t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 61_000 });
-    assert.equal((await a.probe(s.url)).consecutiveFailures, 1, "stale count reset");
+    t.mock.timers.tick(3 * 3600_000);
+    assert.equal((await a.probe(s.url)).consecutiveFailures, 3, "known to fail stays so, however long ago, until it passes");
+    invalidate("probe:");
+    assert.equal((await a.probe(s.url)).consecutiveFailures, 0);
+    invalidate("probe:");
+    assert.equal((await a.probe(s.url)).consecutiveFailures, 1);
   } finally {
     t.mock.timers.reset();
+    invalidate("probe:");
+    await s.close();
+  }
+});
+
+test("the background sync asks a failing URL a second time itself; one that passes then, or an open page, does not count twice", async () => {
+  const s = await server([503, 503, 503, 200, 503]);
+  const ask = async (confirm: boolean) => {
+    invalidate("probe:");
+    const r = await a.probe(s.url, confirm);
+    return [r.pass, r.consecutiveFailures];
+  };
+  try {
+    assert.deepEqual(await ask(true), [false, 2], "failing after one sync, with nobody's page open");
+    assert.equal(s.hits.length, 2);
+    assert.deepEqual(await ask(true), [false, 3], "known to fail: not asked twice again");
+    assert.deepEqual(await ask(true), [true, 0]);
+    assert.deepEqual(await ask(false), [false, 1], "a page asks again with its next poll");
+    assert.equal(s.hits.length, 5);
+  } finally {
     invalidate("probe:");
     await s.close();
   }

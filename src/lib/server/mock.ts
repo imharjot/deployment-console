@@ -16,19 +16,24 @@ import {
 import { hostsFromEnv, parseImageRef, shaFromTag } from "../discover.ts";
 import { jsonKeyValue, parseSecretRef, withJsonKey, type SecretRef } from "../envvars.ts";
 import { summarize } from "../junit.ts";
-import { periodFor } from "../metric-specs.ts";
+import { readAround } from "../log-around.ts";
 import {
-  AURORA, CLOUDMAP, DYNAMO, ECR_REPO_OF, EFS, EU, EU_REGION, EVENTS, IAM_ROLES, KMS_KEYS, MEMORYDB, MOCK_REGIONS, NETWORK, OPENSEARCH, S3 as MOCK_S3, SERVERLESS_CACHE, SNS, SQS,
+  AURORA, CLOUDMAP, DYNAMO, ECR_REPO_OF, EFS, EU, EU_REGION, EVENTS, IAM_ROLES, KMS_KEYS, LAMBDA, LOG_GROUPS, MEMORYDB, MOCK_REGIONS,
+  NETWORK, OPENSEARCH, S3 as MOCK_S3, SERVERLESS_CACHE, SNS, SQS,
   STANDALONE_ALB,
 } from "./providers/mock-names.ts";
 import type {
-  CiJob, CiRun, CommitInfo, InsightsResult, ProbeResult, RawBox, RawCache, RawDb, RawDeployment, RawEvent, RawLbTarget, RawRevision, RawSecurityGroup, RawTask,
+  CiJob, CiRun, CommitInfo, ProbeResult, RawBox, RawCache, RawDb, RawDeployment, RawEvent, RawLbTarget, RawRevision, RawSecurityGroup, RawTask,
   RawService, RawTaskDef,
 } from "../types.ts";
 import { retire } from "./connection-state.ts";
 import { simRepositories } from "./providers/mock/ecr.ts";
 import { HttpError } from "./errors.ts";
-import type { Ci, Cloud, MetricSpec } from "./sources.ts";
+import {
+  filterLogs, h32, insightsResults, insightsStart, logEvents, logStreams, noSuchGroup, pick, strHash, type SimGroup, type SimWriter, type Voice,
+} from "./mock-logs.ts";
+import { simMetrics } from "./mock-metrics.ts";
+import type { Ci, Cloud } from "./sources.ts";
 
 // ---------- the simulated AWS account ----------
 // Discovery reads this exactly like a real account: two clusters (staging on one ECS-on-EC2 host with host
@@ -130,25 +135,12 @@ function initialEnv(E: Estate, env: EnvName, kind: MSvc["kind"], port: number): 
 }
 
 // ---------- deterministic randomness ----------
-function h32(a: number) {
-  a |= 0;
-  a = (a + 0x6d2b79f5) | 0;
-  let t = Math.imul(a ^ (a >>> 15), 1 | a);
-  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-}
-function strHash(s: string) {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
-  return h >>> 0;
-}
 const rnd = (s: string) => h32(strHash(s));
 const hex40 = (s: string) => {
   let out = "";
   for (let i = 0; out.length < 40; i++) out += Math.floor(rnd(`${s}#${i}`) * 0xffffffff).toString(16).padStart(8, "0");
   return out.slice(0, 40);
 };
-const pick = <T,>(a: readonly T[], r: number) => a[Math.floor(r * a.length) % a.length];
 // An image's digest (the same image string always has the same one), an S3 object's ETag (MD5 of its body, like S3's
 // for a single-part upload) and a Secrets Manager version id.
 const digestOf = (image: string) => `sha256:${createHash("sha256").update(image).digest("hex")}`;
@@ -246,11 +238,15 @@ interface MRev {
   env: MEnv;
   portName?: string; // the name of its port mapping (Service Connect refers to it)
 }
+// One task. When it starts and stops is settled at the moment something changes the service and never touched again:
+// its log lines follow from it, and a line that was read once must read the same for good.
 interface MTask {
   id: string;
   start: number;
-  end?: number;
+  end?: number; // missing: nothing has stopped it
 }
+// A second container in every task, logging to a group of its own.
+interface MSidecar { name: string; image: string; logGroup: string; voice: Voice; rate: number }
 interface MSvc {
   env: EnvName;
   cluster: string;
@@ -267,19 +263,19 @@ interface MSvc {
   memory: string;
   memoryReservation?: number;
   port: number;
-  rate: number; // log lines per second
+  rate: number; // things logged per second
+  container?: string; // its main container's name, when it isn't the service's
+  sidecar?: MSidecar;
+  past?: RawDeployment[]; // deployments ECS no longer lists; their events stay
   stopAt?: number;
   startAt?: number;
-  tasks: MTask[];
+  tasks: MTask[][]; // one list per generation (a deployment or a start), oldest first; scaling adds to or ends the last one's
   kind: "api" | "worker" | "billing" | "caddy" | "redis" | "console";
   // create & scale: services the console created, scaling and one-off tasks
   family?: string; // when it isn't "<name>-<env>" (copies: the service's own name)
   tags?: Record<string, string>; // copies: the tags CreateService was given
   net?: { subnets: string[]; sgs: string[] };
-  createDep?: string; // the creation deployment: completing it starts the first task instead of replacing one
   bornAt?: number;
-  scaleFrom?: number;
-  scaleAt?: number;
   deletedAt?: number; // DeleteService: drains for a few seconds, then leaves the cluster
   oneOff?: { id: string; at: number; container: string; command: boolean }[];
   blank?: boolean; // started from an image (not a copy): its own roles, no health check
@@ -328,16 +324,51 @@ const KIND: Record<string, MSvc["kind"]> = {
   api: "api", worker: "worker", billing: "billing", caddy: "caddy", redis: "redis", "deployment-console": "console",
 };
 const SPEC: Record<MSvc["kind"], { cpu: string; mem: string; res?: number; port: number; rate: number; hc?: string; img: string }> = {
-  api: { cpu: "1024", mem: "1024", res: 256, port: 3000, rate: 25, hc: "CMD wget -qO- http://127.0.0.1:3000/health", img: "storefront-api" },
-  worker: { cpu: "512", mem: "256", res: 64, port: 8080, rate: 70, hc: "CMD bash -c exec 3<>/dev/tcp/127.0.0.1/8080", img: "jobs" },
-  billing: { cpu: "256", mem: "384", res: 128, port: 3010, rate: 6, hc: "CMD wget -qO- http://127.0.0.1:3010/health", img: "billing" },
-  caddy: { cpu: "128", mem: "64", res: 32, port: 443, rate: 9, img: "caddy" },
-  redis: { cpu: "128", mem: "320", res: 32, port: 6379, rate: 0.4, hc: "CMD redis-cli ping", img: "redis" },
-  console: { cpu: "256", mem: "512", port: 3000, rate: 2, img: "deployment-console" },
+  api: { cpu: "1024", mem: "1024", res: 256, port: 3000, rate: 0.6, hc: "CMD wget -qO- http://127.0.0.1:3000/health", img: "storefront-api" },
+  worker: { cpu: "512", mem: "256", res: 64, port: 8080, rate: 0.8, hc: "CMD bash -c exec 3<>/dev/tcp/127.0.0.1/8080", img: "jobs" },
+  billing: { cpu: "256", mem: "384", res: 128, port: 3010, rate: 0.12, hc: "CMD wget -qO- http://127.0.0.1:3010/health", img: "billing" },
+  caddy: { cpu: "128", mem: "64", res: 32, port: 443, rate: 1, img: "caddy" },
+  redis: { cpu: "128", mem: "320", res: 32, port: 6379, rate: 0.05, hc: "CMD redis-cli ping", img: "redis" },
+  console: { cpu: "256", mem: "512", port: 3000, rate: 0.06, img: "deployment-console" },
+};
+
+// Production billing and the console both call their main container "app", as many teams do; billing's tasks also run a
+// renderer with a log group of its own.
+const CONTAINER: Record<string, string> = { "production/billing": "app", "production/deployment-console": "app" };
+const SIDECAR: Record<string, MSidecar> = {
+  "production/billing": {
+    name: "pdf", image: "gotenberg/gotenberg:8", logGroup: LOG_GROUPS.ecs("production", "billing-pdf"), voice: "pdf", rate: 0.04,
+  },
 };
 
 const clusterIn = (E: Estate, env: EnvName) => Object.keys(E.clusters).find((c) => E.clusters[c].env === env)!;
 const envOfCluster = (E: Estate, cluster: string) => (Object.hasOwn(E.clusters, cluster) ? E.clusters[cluster].env : undefined);
+
+const CIRCUIT_BREAKER = "ECS deployment circuit breaker: tasks failed to start.";
+
+// Every generation of a service's tasks in the last month, oldest first: one per deployment (`at`), and one every two to
+// four days before those. A generation overlaps the next for half a minute, as in a rolling update.
+function taskHistory(key: string, at: number[], n: number): MTask[][] {
+  const starts = [...at];
+  while (starts[0] > T0 - 31 * 86_400_000) starts.unshift(starts[0] - (2 + rnd(`${key}/gen${starts.length}`) * 2) * 86_400_000);
+  return starts.map((start, i) => {
+    const age = starts.length - 1 - i;
+    return newTasks(`${key}/task${age ? `-${age}` : "0"}`, start, n).map((t) => ({ ...t, ...(age ? { end: starts[i + 1] + 30_000 } : {}) }));
+  });
+}
+
+// `n` more tasks for a generation, whose first task's id comes from `key` and the others' from that one.
+function newTasks(key: string, start: number, n: number, gen: MTask[] = []): MTask[] {
+  const first = gen[0]?.id ?? hex40(key).slice(0, 32);
+  return Array.from({ length: n }, (_, i) => gen.length + i).map((i) => ({ id: i ? hex40(`${first}/${i}`).slice(0, 32) : first, start }));
+}
+
+// Stops the service's tasks at `at`, all but the first `keep`; one that would only have started later never does.
+function stopTasks(s: MSvc, at: number, keep = 0) {
+  const surplus = new Set(s.tasks.flat().filter((t) => t.end === undefined).slice(keep));
+  s.tasks = s.tasks.map((gen) => gen.filter((t) => !surplus.has(t) || t.start < at)).filter((gen) => gen.length);
+  for (const t of surplus) t.end = at;
+}
 
 function makeSvc(E: Estate, env: EnvName, name: string, o: { desired?: number; net?: MSvc["net"] } = {}): MSvc {
   const kind = KIND[name];
@@ -370,7 +401,7 @@ function makeSvc(E: Estate, env: EnvName, name: string, o: { desired?: number; n
   }
   const live = revs.length - 1;
   const created = revs[live].registeredAt + 30_000;
-  const taskId = hex40(`${env}/${name}/task0`).slice(0, 32);
+  const key = `${env}/${name}`;
   const svc: MSvc = {
     env, cluster, name, kind, launch: env === "staging" ? "EC2" : "FARGATE", desired, revs, live,
     deployments: [{
@@ -379,20 +410,26 @@ function makeSvc(E: Estate, env: EnvName, name: string, o: { desired?: number; n
     }],
     tgArn: env === "production" && E.alb ? `arn:aws:elasticloadbalancing:${E.region}:${ACCT}:targetgroup/${name.slice(0, 20)}-prod/${hex40(name).slice(0, 16)}` : undefined,
     healthcheck: sp.hc, cpu: sp.cpu, memory: sp.mem, memoryReservation: env === "staging" ? sp.res : undefined, port: sp.port,
-    rate: sp.rate * (env === "staging" && kind === "worker" ? 2.5 : 1) * RATE_MULT,
-    tasks: [
-      { id: hex40(`${env}/${name}/task-1`).slice(0, 32), start: created - 2 * 86_400_000, end: created },
-      { id: taskId, start: created },
-    ],
+    rate: sp.rate * RATE_MULT,
+    ...(Object.hasOwn(CONTAINER, key) ? { container: CONTAINER[key] } : {}), ...(Object.hasOwn(SIDECAR, key) ? { sidecar: SIDECAR[key] } : {}),
+    tasks: taskHistory(key, revs.map((r) => r.registeredAt + 30_000), desired),
     ...(o.net ? { net: o.net } : {}),
   };
-  // Prod demo: a rollout that failed 12 minutes ago and was rolled back by the circuit breaker.
-  if (env === "production" && name === "billing") {
-    svc.deployments.push({
-      id: "ecs-svc/failed-rollout", status: "INACTIVE", rolloutState: "FAILED", rolloutReason: "ECS deployment circuit breaker: tasks failed to start.",
+  // The deployments of the versions before it, as its events tell them: every deploy run on GitHub had one.
+  if (cfg.repo) {
+    svc.past = revs.slice(0, live).reverse().map((r) => ({
+      id: `ecs-svc/${Math.floor(rnd(`${key}:${r.revision}`) * 1e18)}`, status: "INACTIVE", rolloutState: "COMPLETED", taskDefinition: r.arn,
+      desired: 0, running: 0, pending: 0, failedTasks: 0, createdAt: r.registeredAt + 30_000, updatedAt: r.registeredAt + 120_000,
+    }));
+  }
+  // Prod demo: a rollout that failed 12 minutes ago and was rolled back by the circuit breaker. ECS has stopped listing
+  // it since; its events say what happened.
+  if (key === "production/billing") {
+    svc.past = [{
+      id: "ecs-svc/failed-rollout", status: "INACTIVE", rolloutState: "FAILED", rolloutReason: CIRCUIT_BREAKER,
       taskDefinition: `${revs[live].arn.replace(/:\d+$/, "")}:${revs[live].revision + 1}`, desired: 0, running: 0, pending: 0, failedTasks: 3,
       createdAt: T0 - 17 * MIN, updatedAt: T0 - 12 * MIN,
-    });
+    }, ...(svc.past ?? [])];
   }
   return svc;
 }
@@ -442,8 +479,9 @@ function homeEstate(): Estate {
     vpcId: NETWORK.production.vpc, subnetIds: [...NETWORK.production.privateSubnets], tags: { "console:env": "production" },
   }];
   for (const env of ["staging", "production"] as EnvName[]) {
-    // Application Auto Scaling keeps production api between 2 and 6 tasks (AUTOSCALING below).
-    for (const s of DEMO.filter((x) => x.envs.includes(env))) E.svcs.set(`${env}/${s.ecs}`, makeSvc(E, env, s.ecs, env === "production" && s.ecs === "api" ? { desired: 2 } : {}));
+    // Application Auto Scaling keeps production api between 2 and 6 tasks (AUTOSCALING below); production worker runs 3.
+    const DESIRED: Record<string, number> = { "production/api": 2, "production/worker": 3 };
+    for (const { ecs } of DEMO.filter((x) => x.envs.includes(env))) E.svcs.set(`${env}/${ecs}`, makeSvc(E, env, ecs, { desired: DESIRED[`${env}/${ecs}`] }));
   }
   return E;
 }
@@ -479,6 +517,10 @@ const svcOf = (E: Estate, env: EnvName, name: string) => {
   if (!s) throw Object.assign(new Error(`ServiceNotFoundException: ${name}`), { name: "ServiceNotFoundException" });
   return s;
 };
+const mainOf = (s: MSvc) => s.container ?? s.name;
+const containersOf = (s: MSvc, image: string) => [
+  { name: mainOf(s), image, essential: true }, ...(s.sidecar ? [{ name: s.sidecar.name, image: s.sidecar.image, essential: false }] : []),
+];
 const famOf = (s: MSvc) => s.family ?? taskFamily(s.env, s.name);
 // Like the shipped IAM policy: rules change only in groups the console made or a team tagged console:connect=allow.
 function openableGroup(E: Estate, id: string) {
@@ -489,7 +531,11 @@ function openableGroup(E: Estate, id: string) {
 }
 const DRAIN_MS = 8_000;
 
-const ROLL_MS = 24_000;
+const ROLL_MS = 24_000; // a rollout takes this long; its old tasks stop and the new ones start at these moments of it
+const STOP_OLD_MS = 6_000;
+const START_NEW_MS = 10_000;
+const START_MS = 6_000; // from zero tasks to the first line
+const FAILED_LISTED_MS = 3 * MIN; // a failed deployment stays in the service's list this long, then only in its events
 const boxUp = (E: Estate, now: number) => {
   tickBox(E, now);
   return !E.box || E.box.state === "running";
@@ -514,30 +560,27 @@ function tickBox(E: Estate, now: number) {
 }
 
 function tick(s: MSvc, now: number) {
-  for (const d of s.deployments) {
+  const leave = (gone: RawDeployment[]) => {
+    if (!gone.length) return;
+    s.deployments = s.deployments.filter((d) => !gone.includes(d));
+    s.past = [...gone, ...(s.past ?? [])].slice(0, 20);
+  };
+  for (const d of [...s.deployments]) {
     if (d.rolloutState !== "IN_PROGRESS" || now - d.createdAt < ROLL_MS) continue;
     const sw = s.pendingSwitch?.dep === d.id ? s.pendingSwitch : undefined;
+    d.updatedAt = d.createdAt + ROLL_MS;
     if (sw?.fail) {
-      d.rolloutState = "FAILED";
-      d.rolloutReason = "ECS deployment circuit breaker: tasks failed to start.";
-      d.status = "INACTIVE";
-      d.updatedAt = d.createdAt + ROLL_MS;
+      Object.assign(d, { rolloutState: "FAILED", rolloutReason: CIRCUIT_BREAKER, status: "INACTIVE" });
       s.deployments.find((x) => x.status === "ACTIVE")!.status = "PRIMARY";
     } else {
       d.rolloutState = "COMPLETED";
-      d.updatedAt = d.createdAt + ROLL_MS;
       d.running = 1;
       if (sw) s.live = sw.to;
-      s.deployments = s.deployments.filter((x) => x === d || x.rolloutState === "FAILED");
-      if (d.id !== s.createDep) {
-        const last = s.tasks[s.tasks.length - 1];
-        last.end = d.createdAt + 6_000;
-        s.tasks.push({ id: hex40(`${s.name}/${d.id}`).slice(0, 32), start: d.createdAt + 10_000 });
-      }
+      leave(s.deployments.filter((x) => x !== d && x.rolloutState !== "FAILED"));
     }
     s.pendingSwitch = undefined;
   }
-  s.deployments = s.deployments.filter((d) => d.rolloutState !== "FAILED" || now - d.updatedAt < 2 * HOUR);
+  leave(s.deployments.filter((d) => d.rolloutState === "FAILED" && now - d.updatedAt >= FAILED_LISTED_MS));
 }
 
 // awsvpc tasks get an address in their VPC (mock-names NETWORK / EU), stable per task; host-network tasks have none.
@@ -565,10 +608,19 @@ const registryOf = (s: MSvc) => (homeProd(s) && (s.name === "api" || s.name === 
 // A service's events, newest first, as DescribeServices keeps them (no slice: F11).
 function eventsOf(s: MSvc, now: number): RawEvent[] {
   const ev: RawEvent[] = [];
-  for (const d of s.deployments) {
-    ev.push({ id: `${d.id}-start`, at: d.createdAt, message: `(service ${s.name}) has started 1 tasks: (task ${s.tasks[s.tasks.length - 1].id.slice(0, 12)}).` });
+  const primary = s.deployments.find((d) => d.status === "PRIMARY");
+  const newest = s.tasks.at(-1)?.[0]; // none: created with no tasks
+  for (const d of [...s.deployments, ...(s.past ?? [])]) {
+    ev.push({ id: `${d.id}-start`, at: d.createdAt, message: `(service ${s.name}) has started 1 tasks${newest ? `: (task ${newest.id.slice(0, 12)})` : ""}.` });
     if (d.rolloutState === "COMPLETED") ev.push({ id: `${d.id}-done`, at: d.updatedAt, message: `(service ${s.name}) (deployment ${d.id}) deployment completed.` });
-    if (d.rolloutState === "FAILED") ev.push({ id: `${d.id}-fail`, at: d.updatedAt, message: `(service ${s.name}) (deployment ${d.id}) deployment failed: tasks failed to start. Rolling back.` });
+    if (d.rolloutState !== "FAILED") continue;
+    ev.push({ id: `${d.id}-fail`, at: d.updatedAt, message: `(service ${s.name}) (deployment ${d.id}) deployment failed: tasks failed to start.` });
+    // The circuit breaker goes back to the deployment that worked, which then completes once more.
+    const back = [primary, ...(s.past ?? [])].find((x) => x && x !== d && x.rolloutState === "COMPLETED" && x.createdAt < d.createdAt);
+    if (!back) continue;
+    ev.push({ id: `${d.id}-back`, at: d.updatedAt + 1_000, message: `(service ${s.name}) rolling back to deployment ${back.id}.` });
+    const at = d.updatedAt + 20_000;
+    if (now >= at) ev.push({ id: `${d.id}-restored`, at, message: `(service ${s.name}) (deployment ${back.id}) deployment completed.` });
   }
   for (const t of s.oneOff ?? []) {
     ev.push({ id: `${t.id}-run`, at: t.at, message: `(task ${t.id.slice(0, 12)}) one-off task started by deployment-console${t.command ? ` with a command override for ${t.container}` : ""}.` });
@@ -585,75 +637,65 @@ function rawService(E: Estate, s: MSvc, now: number): RawService {
   tick(s, now);
   const onBox = s.env !== "staging" || boxUp(E, now);
   const inProg = s.deployments.find((d) => d.rolloutState === "IN_PROGRESS");
-  const td = s.revs[s.live]; // what the running tasks run
+  // What the running tasks run: a rollout's new tasks have its revision before the rollout is over.
+  const sw = s.pendingSwitch;
+  const td = s.revs[inProg && sw?.dep === inProg.id && !sw.fail && now - inProg.createdAt >= STOP_OLD_MS ? sw.to : s.live];
   // What DescribeServices reports as the service's task definition: its PRIMARY deployment's, from the moment it starts.
   const sd = s.revs.find((r) => r.arn === s.deployments.find((d) => d.status === "PRIMARY")?.taskDefinition) ?? td;
-  const task = s.tasks[s.tasks.length - 1];
-  let running = 0;
-  let health: RawTask["health"] = "HEALTHY";
-  let lastStatus = "RUNNING";
-  if (!onBox) running = 0;
-  else if (s.desired === 0) running = s.stopAt && now - s.stopAt < 4_000 ? 1 : 0;
-  else if (inProg) {
-    const e = now - inProg.createdAt;
-    const fresh = inProg.id === s.createDep; // a new service has no old task serving during its first rollout
-    running = e < 6_000 ? (fresh ? 0 : s.desired) : e < 10_000 ? 0 : s.desired;
-    health = e < 18_000 ? "UNKNOWN" : "HEALTHY";
-    lastStatus = (e >= 6_000 || fresh) && e < 10_000 ? "PENDING" : "RUNNING";
-  } else if (s.startAt && now - s.startAt < 15_000) {
-    running = now - s.startAt < 6_000 ? 0 : s.desired;
-    health = "UNKNOWN";
-    lastStatus = now - s.startAt < 6_000 ? "PENDING" : "RUNNING";
-  } else if (s.scaleAt && s.scaleFrom !== undefined && s.scaleFrom < s.desired && now - s.scaleAt < 10_000) running = s.scaleFrom; // new tasks still starting
-  else running = s.desired;
+  const starting = !inProg && s.startAt !== undefined && now - s.startAt < 15_000;
+  // The tasks up right now; while there are none, the first one still to come is listed as pending. A host that is coming
+  // back has its tasks already, and needs the same moment to run them.
+  const up = !onBox || (starting && now - s.startAt! < START_MS) ? [] : s.tasks.flat().filter((t) => t.start <= now && now < (t.end ?? Infinity));
+  const next = onBox && !up.length ? s.tasks.flat().filter((t) => t.end === undefined).slice(0, 1) : [];
+  const running = up.length;
   const hasHc = !!s.healthcheck;
-  if (!hasHc) health = "UNKNOWN";
-  const tasks: RawTask[] = [];
+  // A new task hasn't reported yet; the one a rollout replaces stays healthy until it stops.
+  const waiting = (t: MTask) => starting || (!!inProg && t.start >= inProg.createdAt && now - inProg.createdAt < 18_000);
+  const healthOf = (t: MTask): RawTask["health"] => (hasHc && !waiting(t) ? "HEALTHY" : "UNKNOWN");
+  const digests = Object.fromEntries(containersOf(s, td.image).map((c) => [c.name, digestOf(c.image)]));
   // A running task's ENI address and the digest its container runs (F18, F68); EC2 tasks run on the staging box.
-  const live = (id: string, status: string) => ({
-    ...(status === "RUNNING" && taskIp(s, id) ? { privateIp: taskIp(s, id) } : {}), imageDigests: { [s.name]: digestOf(td.image) },
+  const live = (t: MTask, lastStatus: "RUNNING" | "PENDING"): RawTask => ({
+    id: t.id, taskDefinition: td.arn, lastStatus, desiredStatus: "RUNNING", health: healthOf(t), hasHealthcheck: hasHc,
+    startedAt: t.start, cpu: s.cpu, memory: s.memory, imageDigests: digests,
+    ...(lastStatus === "RUNNING" && taskIp(s, t.id) ? { privateIp: taskIp(s, t.id) } : {}),
     ...(s.launch === "EC2" ? { host: BOX_ID } : {}),
   });
-  if (onBox && (running > 0 || lastStatus === "PENDING")) {
-    tasks.push({
-      id: task.id, taskDefinition: td.arn, lastStatus, desiredStatus: "RUNNING", health, hasHealthcheck: hasHc,
-      startedAt: task.start, cpu: s.cpu, memory: s.memory, ...live(task.id, lastStatus),
-    });
-    // Scaled services: the other running tasks (same health; the newest started when the count went up).
-    for (let i = 1; i < running; i++) {
-      const id = hex40(`${task.id}/${i}`).slice(0, 32);
-      tasks.push({
-        id, taskDefinition: td.arn, lastStatus: "RUNNING", desiredStatus: "RUNNING", health, hasHealthcheck: hasHc,
-        startedAt: s.scaleAt && i >= (s.scaleFrom ?? 1) ? s.scaleAt + 8_000 : task.start, cpu: s.cpu, memory: s.memory, ...live(id, "RUNNING"),
-      });
-    }
-  }
-  const prev = s.tasks[s.tasks.length - 2];
-  if (prev?.end) tasks.push({
-    id: prev.id, taskDefinition: td.arn, lastStatus: "STOPPED", desiredStatus: "STOPPED", health: "UNKNOWN", hasHealthcheck: hasHc,
-    startedAt: prev.start, stoppedAt: prev.end, stoppedReason: "Scaling activity initiated by (deployment ecs-svc)", exitCode: 0, imageDigests: { [s.name]: digestOf(td.image) },
-  });
+  // The last generation that is over.
+  const gone = s.tasks.filter((gen) => gen.every((t) => now >= (t.end ?? Infinity))).at(-1) ?? [];
+  const tasks: RawTask[] = [
+    ...up.map((t) => live(t, "RUNNING")), ...next.map((t) => live(t, "PENDING")),
+    ...gone.map((t): RawTask => ({
+      id: t.id, taskDefinition: td.arn, lastStatus: "STOPPED", desiredStatus: "STOPPED", health: "UNKNOWN", hasHealthcheck: hasHc,
+      startedAt: t.start, stoppedAt: t.end, stoppedReason: "Scaling activity initiated by (deployment ecs-svc)", exitCode: 0, imageDigests: digests,
+    })),
+  ];
   const registry = registryOf(s);
   return {
     name: s.name, cluster: s.cluster, status: s.deletedAt ? "DRAINING" : "ACTIVE", desired: s.desired, running,
-    pending: !onBox || s.desired === 0 ? 0 : Math.max(lastStatus === "PENDING" ? 1 : 0, s.desired - running),
+    pending: onBox ? Math.max(0, s.desired - running) : 0,
     launchType: s.launch,
     deployments: s.deployments.map((d) => ({ ...d, running: d.status === "PRIMARY" ? running : d.running, desired: d.status === "PRIMARY" ? s.desired : d.desired })),
     tasks,
     taskDef: {
       arn: sd.arn, family: famOf(s), revision: sd.revision, image: sd.image, cpu: s.cpu, memory: s.memory,
-      memoryReservation: s.memoryReservation, networkMode: s.launch === "EC2" ? "host" : "awsvpc", launchTypes: [s.launch],
+      memoryLimit: s.launch === "EC2" ? Number(s.memory) : undefined, memoryReservation: s.memoryReservation, networkMode: s.launch === "EC2" ? "host" : "awsvpc", launchTypes: [s.launch],
       arch: s.kind === "console" ? "arm64" : undefined, // the console itself runs on Graviton in the demo
       healthcheck: s.healthcheck, ports: s.port ? [s.port] : [], logGroup: logGroup(s.env, s.name), registeredAt: sd.registeredAt,
-      main: s.name,
+      main: mainOf(s),
       containers: [{
-        name: s.name, image: sd.image, essential: true, ports: s.port ? [s.port] : [], ...(sd.portName && s.port ? { portNames: { [String(s.port)]: sd.portName } } : {}),
+        name: mainOf(s), image: sd.image, essential: true, ports: s.port ? [s.port] : [],
+        ...(sd.portName && s.port ? { portNames: { [String(s.port)]: sd.portName } } : {}),
         logGroup: logGroup(s.env, s.name), logStreamPrefix: "ecs", envHosts: hostsFromEnv(sd.env.environment),
-      }],
+      }, ...(s.sidecar ? [{
+        name: s.sidecar.name, image: s.sidecar.image, essential: false, ports: [], logGroup: s.sidecar.logGroup, logStreamPrefix: "ecs", envHosts: [],
+      }] : [])],
       ...taskDefExtras(s),
     },
     targetGroupArns: s.tgArn ? [s.tgArn] : [],
+    ...(s.tgArn ? { servedBy: { [s.tgArn]: { container: mainOf(s), port: s.port ?? 0 } } } : {}),
+    minHealthyPercent: 0, // every rollout here stops the old task before it starts the new one
     circuitBreaker: true,
+    circuitBreakerRollback: true,
     createdAt: s.bornAt ?? T0 - 20 * 86_400_000,
     tags: tagsOf(s),
     securityGroups: s.net?.sgs ?? (s.env === "production" ? [PROD_SG[s.name]] : []),
@@ -783,125 +825,43 @@ function probeIn(E: Estate, cluster: string, name: string, url: string): ProbeRe
 export const mockProbe = (cluster: string, name: string, url: string): ProbeResult => probeIn(estate(REGION), cluster, name, url);
 
 // ---------- logs ----------
-// Time is cut into slots sized so each holds ~2 lines on average; busy services get 1ms slots with several lines each.
-const HOSTS = ["ip-10-0-1-23", "ip-10-0-2-41"];
-const URLS = [
-  "/api/v1/products?category=shoes&page=3", "/api/v1/products/sku/AC-88213", "/api/v1/cart", "/api/v1/orders", "/api/v1/checkout/session",
-  "/api/v1/search?q=running%20shoes", "/api/v1/customers/me", "/api/v1/recommendations", "/health", "/api/v1/products/filters",
-];
-const QUEUES = ["order-events", "inventory-sync", "email-outbox", "search-index", "webhooks"];
+// Who writes to which log group (mock-logs.ts makes the lines): one per service container (logGroup above), and the
+// Lambda functions' own (AWS's naming), a function instance per stream.
 
-function message(kind: MSvc["kind"], ts: number, r: number, r2: number): string {
-  const iso = new Date(ts).toISOString();
-  const lvl = r2 < 0.012 ? "error" : r2 < 0.06 ? "warn" : r2 < 0.1 ? "debug" : "info";
-  const req = `req-${Math.floor(r * 1e6).toString(36)}`;
-  switch (kind) {
-    // Node service logging pino JSON.
-    case "api": {
-      if (lvl === "error") return JSON.stringify({ level: 50, time: ts, pid: 1, hostname: HOSTS[0], reqId: req, err: { type: "PrismaClientKnownRequestError", message: "Unique constraint failed on the fields: (`cart_id`,`product_id`)", stack: "PrismaClientKnownRequestError: Unique constraint failed\n    at Kn.handleRequestError (/app/node_modules/@prisma/client/runtime/library.js:121:7753)\n    at CartService.addItem (/app/dist/modules/cart/cart.service.js:88:21)" }, msg: "cart add failed" });
-      if (lvl === "warn") return JSON.stringify({ level: 40, time: ts, pid: 1, hostname: HOSTS[0], reqId: req, durationMs: 800 + Math.floor(r * 2400), msg: "slow query", model: "products", op: "findMany" });
-      if (r < 0.03) return JSON.stringify({ level: 30, time: ts, pid: 1, hostname: HOSTS[0], msg: "cron: abandoned-cart-reminders finished", processed: Math.floor(r * 400) });
-      const url = pick(URLS, r * 7.13);
-      const status = r2 > 0.985 ? 404 : url.includes("orders") && r > 0.8 ? 201 : 200;
-      return JSON.stringify({ level: lvl === "debug" ? 20 : 30, time: ts, pid: 1, hostname: HOSTS[0], reqId: req, req: { method: url.includes("cart") && r > 0.5 ? "POST" : "GET", url }, res: { statusCode: status }, responseTime: Math.round((5 + r * 180) * 10) / 10, msg: "request completed" });
-    }
-    // Go worker logging logfmt (slog text handler).
-    case "worker": {
-      if (lvl === "error") return `time=${iso} level=ERROR msg="webhook delivery failed" target=fulfillment order=${Math.floor(r * 9e6)} err="503 Service Unavailable"`;
-      if (lvl === "warn") return `time=${iso} level=WARN msg="email provider rate limited, backing off" retry_in=${1 + Math.floor(r * 8)}s attempt=${1 + Math.floor(r2 * 5)}`;
-      if (r < 0.05) return `time=${iso} level=INFO msg="admin request" method=GET path=/admin/jobs/health status=200 took=${Math.floor(r * 90)}ms`;
-      return `time=${iso} level=${lvl.toUpperCase()} msg="queue batch committed" queue=${pick(QUEUES, r * 3.3)} partition=${Math.floor(r * 12)} offset=${1_800_000 + Math.floor(ts / 97) % 900_000} records=${50 + Math.floor(r * 450)} took=${8 + Math.floor(r2 * 80)}ms`;
-    }
-    case "billing":
-      if (lvl === "error") return JSON.stringify({ level: 50, time: ts, msg: "invoice rejected", reason: "tax region missing", invoice: `INV-${Math.floor(r * 50000)}` });
-      return JSON.stringify({ level: lvl === "warn" ? 40 : 30, time: ts, msg: r < 0.4 ? "invoice batch processed" : "request completed", batch: "nightly", invoices: Math.floor(r * 2000), responseTime: Math.round(r * 90) });
-    case "caddy": {
-      const host = r < 0.62 ? "api.staging.acme.dev" : r < 0.9 ? "jobs.staging.acme.dev" : "billing.staging.acme.dev";
-      // Long-tailed latency: exponential around ~35ms, slower for the API host.
-      const dur = (0.004 + -Math.log(1 - Math.min(r2, 0.999)) * (host.startsWith("api") ? 0.04 : 0.018)) * (r2 > 0.995 ? 6 : 1);
-      const status = lvl === "error" ? 502 : r2 > 0.97 ? 404 : r > 0.95 ? 201 : 200;
-      return JSON.stringify({ level: lvl === "error" ? "error" : "info", ts: ts / 1000, logger: "http.log.access.log0", msg: "handled request", request: { host, method: r > 0.8 ? "POST" : "GET", uri: pick(URLS, r * 3.1) }, status, duration: Math.round(dur * 100000) / 100000 });
-    }
-    case "redis":
-      return `1:M ${new Date(ts).toUTCString().slice(5, 25)}.${String(ts % 1000).padStart(3, "0")} ${r < 0.5 ? "* 100 changes in 300 seconds. Saving..." : "* Background saving terminated with success"}`;
-    case "console":
-      return JSON.stringify({ level: 30, time: ts, msg: "request completed", req: { method: "GET", url: pick(["/api/overview?env=staging", "/api/logs/tail", "/api/ci/runs"], r) }, res: { statusCode: 200 }, responseTime: Math.round(r * 40) });
-  }
+const VOICE: Record<MSvc["kind"], Voice> = { api: "api", worker: "worker", billing: "billing", caddy: "caddy", redis: "redis", console: "console" };
+const STAGING_VOICE: Partial<Record<MSvc["kind"], Voice>> = { worker: "worker-text", billing: "billing-dev" };
+const voiceOf = (s: MSvc): Voice => (s.env === "staging" ? STAGING_VOICE[s.kind] : undefined) ?? VOICE[s.kind];
+
+function lambdaGroup(name: string, fn: { name: string; runtime: string }): SimGroup {
+  // A new instance about every six hours, each alive for six to nine: streams overlap as they do for a busy function.
+  const every = 6 * HOUR;
+  const last = Math.floor(Date.now() / every);
+  const writers = Array.from({ length: 60 }, (_, i): SimWriter => {
+    const k = last - 59 + i;
+    const start = k * every;
+    const day = new Date(start).toISOString().slice(0, 10).replace(/-/g, "/");
+    const key = `${fn.name}/${k}`;
+    return { stream: `${day}/[$LATEST]${hex40(key).slice(0, 32)}`, start, end: start + every * (1 + rnd(key) * 0.5) };
+  });
+  // The retired cron function hasn't run in a year: its group is there, and empty.
+  const idle = fn.name === LAMBDA.legacyCleanup.name;
+  const voice = fn.runtime.startsWith("python") ? "lambda-python" : "lambda-node";
+  return { name, account: ACCT, voice, rate: 0.03 * RATE_MULT, retentionDays: 14, writers: idle ? [] : writers };
 }
 
-const slotMs = (s: MSvc) => Math.min(2000, Math.max(1, Math.round(1000 / (s.rate * 0.5))));
-
-function slotLines(s: MSvc, slot: number, out: { ts: number; msg: string }[]) {
-  const size = slotMs(s);
-  const seed = strHash(`${s.env}/${s.name}`);
-  const expect = s.rate * (size / 1000);
-  const n = Math.floor(expect) + (h32(seed ^ slot) < expect % 1 ? 1 : 0);
-  for (let j = 0; j < n; j++) {
-    const r1 = h32(seed + slot * 7 + j * 131);
-    const r2 = h32(seed ^ (slot * 31 + 11 + j * 17));
-    const ts = slot * size + Math.floor(((j + r1) / n) * size);
-    out.push({ ts, msg: message(s.kind, ts, r1, r2) });
-  }
-}
-
-// Log groups are /ecs/acme-<env>/<service> (logGroup above).
-const svcFromGroup = (E: Estate, group: string) => {
-  const m = /^\/ecs\/acme-([^/]+)\/(.+)$/.exec(group);
-  if (!m || !Object.values(E.clusters).some((c) => c.env === m[1])) throw Object.assign(new Error("ResourceNotFoundException"), { name: "ResourceNotFoundException" });
-  return svcOf(E, m[1], m[2]);
-};
-const streamName = (s: MSvc, t: MTask) => `ecs/${s.name}/${t.id}`;
-const taskOf = (s: MSvc, stream: string) => s.tasks.find((t) => streamName(s, t) === stream);
-const liveEnd = (E: Estate, s: MSvc, t: MTask, now: number) => {
-  const running = rawService(E, s, now).running > 0;
-  return t.end ?? (running ? now : Math.min(now, s.stopAt ?? now));
-};
-
-// CloudWatch filter pattern subset: "exact phrase", term (AND), ?term (OR group), -term, { $.field op value }.
-function cwPattern(p?: string): ((m: string) => boolean) | undefined {
-  if (!p?.trim()) return undefined;
-  const t = p.trim();
-  const json = /^\{\s*\$\.([\w.]+)\s*(=|!=|>=|<=|>|<)\s*("?)([^"}]*)\3\s*\}$/.exec(t);
-  if (json) {
-    const [, key, op, , raw] = json;
-    const leaf = key.split(".").pop()!;
-    return (m) => {
-      const v = new RegExp(`"${leaf}"\\s*:\\s*"?([^",}]*)`).exec(m)?.[1];
-      if (v === undefined) return false;
-      const a = Number(v), b = Number(raw);
-      if (op === "=" || op === "!=") return (Number.isFinite(a) && Number.isFinite(b) ? a === b : v === raw) === (op === "=");
-      return Number.isFinite(a) && (op === ">" ? a > b : op === ">=" ? a >= b : op === "<" ? a < b : a <= b);
+function logGroupOf(E: Estate, group: string): SimGroup {
+  if (E.region === REGION) for (const fn of Object.values(LAMBDA)) if (LOG_GROUPS.lambda(fn.name) === group) return lambdaGroup(group, fn);
+  for (const s of E.svcs.values()) {
+    const sidecar = s.sidecar?.logGroup === group ? s.sidecar : undefined;
+    if (!sidecar && logGroup(s.env, s.name) !== group) continue;
+    rawService(E, s, Date.now()); // settles rollouts first, so the tasks are the ones running now
+    const writers = s.tasks.flat().map((t) => ({ stream: `ecs/${sidecar?.name ?? mainOf(s)}/${t.id}`, start: t.start, end: t.end }));
+    return {
+      name: group, account: ACCT, service: s.name, voice: sidecar?.voice ?? voiceOf(s), rate: sidecar ? sidecar.rate * RATE_MULT : s.rate,
+      retentionDays: s.env === "staging" ? 7 : 30, writers,
     };
   }
-  const terms = [...t.matchAll(/(-|\?)?"([^"]+)"|(-|\?)?(\S+)/g)].map((m) => ({ mod: m[1] ?? m[3] ?? "", v: m[2] ?? m[4] }));
-  const any = terms.filter((x) => x.mod === "?"), all = terms.filter((x) => x.mod === ""), none = terms.filter((x) => x.mod === "-");
-  return (m) => all.every((x) => m.includes(x.v)) && none.every((x) => !m.includes(x.v)) && (!any.length || any.some((x) => m.includes(x.v)));
-}
-
-// Scan slots in one direction collecting up to `limit` lines inside [lo, hi].
-function scan(s: MSvc, lo: number, hi: number, dir: 1 | -1, limit: number, match?: string, pred?: (m: string) => boolean) {
-  const out: { ts: number; msg: string }[] = [];
-  const size = slotMs(s);
-  const a = Math.floor(lo / size);
-  const b = Math.floor(hi / size);
-  const MAX = 3_000_000;
-  const buf: { ts: number; msg: string }[] = [];
-  let steps = 0;
-  outer: for (let slot = dir === 1 ? a : b; dir === 1 ? slot <= b : slot >= a; slot += dir) {
-    if (++steps > MAX) break;
-    buf.length = 0;
-    slotLines(s, slot, buf);
-    if (dir === -1) buf.reverse();
-    for (const l of buf) {
-      if (l.ts < lo || l.ts > hi) continue;
-      if (match && !l.msg.includes(match)) continue;
-      if (pred && !pred(l.msg)) continue;
-      out.push(l);
-      if (out.length >= limit) break outer;
-    }
-  }
-  if (dir === -1) out.reverse();
-  return { out, exhausted: steps <= MAX };
+  throw noSuchGroup();
 }
 
 // ---------- CI simulation ----------
@@ -968,7 +928,7 @@ function buildRuns(repo: string, now: number, back = 0): MRun[] {
   for (const branch of BRANCHES) {
     const list = pushes(repo, branch);
     // A live push on staging that restarts every 9 minutes (repos with a test workflow), so there is always
-    // something in progress to watch.
+    // something in progress to watch. It is tested and never deployed: no simulated service would run its commit.
     const liveAt = (Math.floor(now / (9 * MIN)) - back) * 9 * MIN;
     const live: Push | null = branch === STAGING_BRANCH && tested
       ? { sha: hex40(`${repo}:live:${liveAt}`), at: liveAt, title: pick(TITLES, rnd(`${liveAt}${repo}`)), author: AUTHORS[0], failed: false }
@@ -979,7 +939,7 @@ function buildRuns(repo: string, now: number, back = 0): MRun[] {
         const id = 17_000_000_000 + (strHash(`${repo}:${branch}:${p.sha}:${wf.name}`) % 900_000_000);
         const failJob = p.failed && wf.name !== "deploy" ? 0 : -1;
         const isDeploy = wf.name === "deploy";
-        if (isDeploy && p.failed) continue;
+        if (isDeploy && (p.failed || p === live)) continue;
         const start = p.at + offset * 1000 + wi * 2000;
         if (!isDeploy) offset = Math.max(...wf.jobs.map((j) => j.steps.reduce((a, s) => a + s.secs, 0))) + 8;
         out.push({
@@ -1007,10 +967,10 @@ function buildRuns(repo: string, now: number, back = 0): MRun[] {
     const done = now - m.startedAt >= total;
     m.run.status = now < m.startedAt ? "queued" : done ? "completed" : "in_progress";
     m.run.conclusion = done ? (m.failAt ? "failure" : "success") : null;
-    m.run.createdAt = new Date(m.startedAt).toISOString();
+    m.run.startedAt = new Date(m.startedAt).toISOString(); // this attempt; createdAt stays with the first, as on GitHub
     m.run.updatedAt = new Date(Math.min(now, m.startedAt + total)).toISOString();
   }
-  return out.filter((m) => m.startedAt <= now + 60_000).sort((a, b) => b.startedAt - a.startedAt);
+  return out.filter((m) => m.startedAt <= now + 60_000).sort((a, b) => b.run.createdAt.localeCompare(a.run.createdAt));
 }
 
 function jobsOf(m: MRun, now: number): CiJob[] {
@@ -1070,73 +1030,6 @@ function junitXml(kind: string, failed: boolean) {
   return `<testsuites><testsuite name="${kind}">${cases.join("")}</testsuite></testsuites>`;
 }
 
-// ---------- Insights emulation: filter @message like /re/ | "text", and stats count(*) by bin(Nm) ----------
-const insights = new Map<string, { readyAt: number; result: InsightsResult }>();
-// Performance queries over Caddy access logs: stats count/avg/pct(duration) by bin(X)[, request.host], optional status >= 500.
-function runStatsInsights(E: Estate, groups: string[], query: string, start: number, end: number): InsightsResult {
-  const bin = /by\s+bin\((\d+)([smh])\)/i.exec(query)!;
-  const size = Number(bin[1]) * (bin[2] === "h" ? HOUR : bin[2] === "m" ? MIN : 1000);
-  const byHost = /request\.host/.test(query.split(/\bby\b/i)[1] ?? "");
-  const only5xx = /status\s*>=\s*500/.test(query);
-  const groupsMap = new Map<string, number[]>();
-  let scanned = 0;
-  for (const g of groups) {
-    const s = svcFromGroup(E, g);
-    const { out } = scan(s, start, end, 1, 2_000_000);
-    scanned += out.length;
-    for (const e of out) {
-      if (!e.msg.includes("http.log.access")) continue;
-      const status = Number(/"status":(\d+)/.exec(e.msg)?.[1] ?? 0);
-      if (only5xx && status < 500) continue;
-      const host = /"host":"([^"]+)"/.exec(e.msg)?.[1] ?? "";
-      const k = `${Math.floor(e.ts / size) * size}|${byHost ? host : ""}`;
-      const dur = Number(/"duration":([\d.]+)/.exec(e.msg)?.[1] ?? 0);
-      (groupsMap.get(k) ?? groupsMap.set(k, []).get(k)!).push(dur);
-    }
-  }
-  const iso = (t: number) => new Date(t).toISOString().replace("T", " ").replace("Z", "");
-  const pct = (a: number[], p: number) => a[Math.min(a.length - 1, Math.floor((p / 100) * a.length))];
-  const rows = [...groupsMap.entries()].map(([k, durs]) => {
-    const [t, host] = k.split("|");
-    durs.sort((a, b) => a - b);
-    const row: Record<string, string> = { [`bin(${bin[1]}${bin[2]})`]: iso(Number(t)) };
-    if (byHost) row["request.host"] = host;
-    if (only5xx) row.e = String(durs.length);
-    else Object.assign(row, { n: String(durs.length), avg: String(durs.reduce((a, b) => a + b, 0) / durs.length), p50: String(pct(durs, 50)), p90: String(pct(durs, 90)), p99: String(pct(durs, 99)) });
-    return row;
-  });
-  return { status: "Complete", rows, stats: { recordsMatched: rows.length, recordsScanned: scanned, bytesScanned: scanned * 260 } };
-}
-
-function runInsights(E: Estate, groups: string[], query: string, start: number, end: number, limit: number): InsightsResult {
-  if (/pct\(duration/.test(query) || (/status\s*>=\s*500/.test(query) && /by\s+bin/.test(query))) return runStatsInsights(E, groups, query, start, end);
-  const re = /\/((?:[^/\\]|\\.)+)\/([a-z]*)/.exec(query);
-  const lit = /like\s+"([^"]+)"/.exec(query) ?? /"([^"]+)"/.exec(query);
-  const test = re ? ((m: string) => new RegExp(re[1], re[2]).test(m)) : lit ? ((m: string) => m.includes(lit[1])) : () => true;
-  const levelErr = /level\s*>=?\s*50|level\s*=\s*"?error/i.test(query);
-  const rows: { ts: number; msg: string; stream: string }[] = [];
-  let scanned = 0;
-  for (const g of groups) {
-    const s = svcFromGroup(E, g);
-    const { out } = scan(s, Math.max(start, end - 6 * HOUR), end, -1, 20_000);
-    scanned += out.length;
-    for (const e of out) if (test(e.msg) && (!levelErr || /"level":5\d|level=ERROR/.test(e.msg))) rows.push({ ...e, stream: `${s.name}/${s.tasks[s.tasks.length - 1].id}` });
-  }
-  rows.sort((a, b) => b.ts - a.ts);
-  const bin = /stats\s+count\(\*\)(?:\s+as\s+\w+)?\s+by\s+bin\((\d+)([smh])\)/i.exec(query);
-  const iso = (t: number) => new Date(t).toISOString().replace("T", " ").replace("Z", "");
-  let out: Record<string, string>[];
-  if (bin) {
-    const size = Number(bin[1]) * (bin[2] === "h" ? HOUR : bin[2] === "m" ? MIN : 1000);
-    const counts = new Map<number, number>();
-    for (const r of rows) counts.set(Math.floor(r.ts / size) * size, (counts.get(Math.floor(r.ts / size) * size) ?? 0) + 1);
-    out = [...counts.entries()].sort((a, b) => b[0] - a[0]).map(([t, c]) => ({ [`bin(${bin[1]}${bin[2]})`]: iso(t), "count(*)": String(c) }));
-  } else {
-    out = rows.slice(0, limit).map((r) => ({ "@timestamp": iso(r.ts), "@message": r.msg, "@logStream": r.stream }));
-  }
-  return { status: "Complete", rows: out, stats: { recordsMatched: rows.length, recordsScanned: scanned, bytesScanned: scanned * 220 } };
-}
-
 // ---------- exports ----------
 // The simulated account in one region (default: us-east-1, the Acme shop). Retired when the AWS connection changes
 // (connection-state.ts), like awsCloud.
@@ -1155,7 +1048,8 @@ function simulatedCloud(region: string): Cloud {
         const mine = [...E.svcs.values()].filter((s) => s.env === c.env);
         return {
           name, arn: `arn:aws:ecs:${E.region}:${ACCT}:cluster/${name}`, status: "ACTIVE", tags: { "console:branch": c.branch },
-          activeServices: mine.length, runningTasks: mine.length, capacityProviders: c.ec2 ? [] : ["FARGATE", "FARGATE_SPOT"],
+          activeServices: mine.length, runningTasks: mine.reduce((a, s) => a + s.desired, 0),
+          capacityProviders: c.ec2 ? [] : ["FARGATE", "FARGATE_SPOT"],
           containerInstances: c.ec2 ? 1 + [...E.extraHosts.values()].filter((h) => h.env === c.env && registered(h, Date.now())).length : 0,
         };
       });
@@ -1220,23 +1114,14 @@ function simulatedCloud(region: string): Cloud {
     async targetGroupLbs(arns) {
       return Object.fromEntries(arns.map((a) => [a, a === STANDALONE_ALB.tg.arn ? STANDALONE_ALB.arn : ALB]));
     },
-    async logAround(group, stream, ts, n) {
-      const s = svcFromGroup(E, group);
-      const t = taskOf(s, stream);
-      const lo = t?.start ?? ts - HOUR;
-      const hi = t ? liveEnd(E, s, t, Date.now()) : Date.now();
-      return { before: scan(s, lo, ts - 1, -1, n).out, after: scan(s, ts, hi, 1, n + 1).out };
+    async logAround(group, stream, ts, n, gate = (read) => read()) {
+      return readAround((o) => gate(() => this.logEvents(group, stream, o)), ts, n);
     },
     async insightsStart(groups, query, start, end, limit) {
-      const id = `mock-q-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6)}`;
-      insights.set(id, { readyAt: Date.now() + 900, result: runInsights(E, groups, query, start, Math.min(end, Date.now()), limit) });
-      return id;
+      return insightsStart(groups.map((g) => logGroupOf(E, g)), query, start, end, limit);
     },
     async insightsResults(id) {
-      const q = insights.get(id);
-      if (!q) return { status: "Unknown", rows: [] };
-      if (Date.now() < q.readyAt) return { status: "Running", rows: [] };
-      return q.result;
+      return insightsResults(id);
     },
     async targetHealth(arns) {
       const now = Date.now();
@@ -1247,44 +1132,16 @@ function simulatedCloud(region: string): Cloud {
         return healthOf(arn, tgTargets(E, s, now));
       });
     },
-    async metrics(specs: MetricSpec[], minutes) {
-      const now = Date.now();
-      const step = periodFor(minutes) * 1000; // the period CloudWatch would use (F03): 1 min, 5 min or 1 h
-      const out: Record<string, [number, number][]> = {};
-      for (const sp of specs) {
-        const key = `${sp.metric}:${Object.values(sp.dims).join("/")}`;
-        const BASES: Record<string, number> = {
-          FreeStorageSpace: 12e9, DatabaseConnections: 18, CPUCreditBalance: 180, RequestCountPerTarget: 400 + rnd(key) * 900, RequestCount: 1800,
-          HTTPCode_Target_5XX_Count: 0.6, HTTPCode_ELB_5XX_Count: 0.15, TargetResponseTime: 0.045 + rnd(key) * 0.05, ReadLatency: 0.0012, WriteLatency: 0.0021, ReadIOPS: 45,
-          WriteIOPS: 30, FreeableMemory: 9.5e9, NetworkIn: 38e6, NetworkOut: 52e6, ActiveConnectionCount: 1400, HealthyHostCount: 1, UnHealthyHostCount: 0,
-          HTTPCode_ELB_503_Count: 0.02, // nearly none: the load balancer can route every request
-        };
-        // Every Sum (requests, error counts, evictions, network bytes) scales with the period, as CloudWatch's does (F03);
-        // percentiles differ by statistic.
-        const perBin = sp.stat === "Sum" || sp.metric === "RequestCount" || sp.metric.endsWith("_Count") || sp.metric === "ActiveConnectionCount" ? step / MIN : 1;
-        const statMul = sp.stat === "p50" ? 0.62 : sp.stat === "p90" ? 1.9 : sp.stat === "p99" ? 4.2 : 1;
-        // ALB request metrics share one traffic curve; each target group takes a fixed share, so the parts sum to the total.
-        const albReq = sp.metric === "RequestCount" || sp.metric === "RequestCountPerTarget";
-        const share = (tg: string) => 0.12 + rnd(tg) * 0.26;
-        const prodTgs = [...E.svcs.values()].filter((x) => x.env === "production" && x.tgArn).map((x) => x.tgArn!.split(":").pop()!);
-        const albBase = 1800 * (sp.dims.TargetGroup ? share(sp.dims.TargetGroup) : prodTgs.reduce((a, tg) => a + share(tg), 0));
-        const base = albReq ? albBase * (step / MIN) : (BASES[sp.metric] ?? (sp.metric.startsWith("Memory") ? 35 + rnd(key) * 30 : 6 + rnd(key) * 22)) * perBin * statMul;
-        const curve = albReq ? "alb-requests" : key;
-        const pts: [number, number][] = [];
-        for (let t = Math.floor((now - minutes * MIN) / step) * step; t <= now; t += step) {
-          const wave = Math.sin(t / (17 * MIN) + rnd(curve) * 6) * 0.25 + Math.sin(t / (3 * MIN)) * 0.08;
-          const noise = (h32(strHash(curve) ^ Math.floor(t / step)) - 0.5) * 0.2;
-          pts.push([t, Math.max(0, base * (1 + wave + noise))]);
-        }
-        out[sp.id] = pts;
-      }
-      return out;
+    async metrics(specs, window) {
+      // The target groups behind the production load balancer: its numbers are theirs added up.
+      const tgs = [...E.svcs.values()].filter((x) => x.env === "production" && x.tgArn).map((x) => x.tgArn!.split(":").pop()!);
+      return simMetrics(specs, window, tgs);
     },
     async revisions(family) {
       const s = [...E.svcs.values()].find((x) => famOf(x) === family);
       if (!s) return [];
       return [...s.revs].reverse().map<RawRevision>((r) => ({
-        arn: r.arn, revision: r.revision, image: r.image, registeredAt: r.registeredAt, status: "ACTIVE", containers: [{ name: s.name, image: r.image, essential: true }],
+        arn: r.arn, revision: r.revision, image: r.image, registeredAt: r.registeredAt, status: "ACTIVE", cpu: s.cpu, memory: s.memory, containers: containersOf(s, r.image),
       }));
     },
     async imageTags(repository) {
@@ -1309,6 +1166,13 @@ function simulatedCloud(region: string): Cloud {
       }
       return { exists: false };
     },
+    async imagesExist(repository, refs) {
+      return Promise.all(refs.map((ref) => this.imageExists(repository, ref)));
+    },
+    async alarmsFiring() {
+      const { simAlarms } = await import("./providers/mock/alarms.ts");
+      return { metric: (await simAlarms(E.region)).metric.filter((a) => a.StateValue === "ALARM"), composite: [] };
+    },
     async events(cluster, service) {
       const s = svcOf(E, envOfCluster(E, cluster) ?? cluster, service);
       const now = Date.now();
@@ -1326,16 +1190,17 @@ function simulatedCloud(region: string): Cloud {
       if (change.desired === 0) {
         s.desired = 0;
         s.stopAt = now;
-        s.tasks[s.tasks.length - 1].end = now + 4_000;
+        stopTasks(s, now + 4_000);
       } else if (change.desired !== undefined && change.desired > 0 && s.desired > 0) {
         // Scaling a running service: no restart, the extra tasks start (or the surplus stops) alongside.
-        s.scaleFrom = s.desired;
-        s.scaleAt = now;
+        stopTasks(s, now, change.desired);
+        const last = s.tasks[s.tasks.length - 1];
+        last.push(...newTasks("", now + 8_000, Math.max(0, change.desired - s.desired), last));
         s.desired = change.desired;
       } else if (change.desired !== undefined && change.desired > 0) {
         s.desired = change.desired;
         s.startAt = now;
-        s.tasks.push({ id: hex40(`${service}/start/${now}`).slice(0, 32), start: now + 6_000 });
+        s.tasks.push(newTasks(`${service}/start/${now}`, now + START_MS, s.desired));
       }
       if (change.force || change.taskDefinition) {
         const to = change.taskDefinition ? s.revs.findIndex((r) => r.arn === change.taskDefinition) : s.live;
@@ -1345,7 +1210,13 @@ function simulatedCloud(region: string): Cloud {
         const id = `ecs-svc/${Math.floor(rnd(`${service}${now}`) * 1e18)}`;
         s.deployments.unshift({ id, status: "PRIMARY", rolloutState: "IN_PROGRESS", taskDefinition: s.revs[to].arn, desired: 1, running: 0, pending: 1, failedTasks: 0, createdAt: now, updatedAt: now });
         // A revision whose image is gone would fail to pull — simulate the circuit breaker rolling it back.
-        s.pendingSwitch = { to, dep: id, fail: !s.revs[to].imagePresent };
+        const fail = !s.revs[to].imagePresent;
+        s.pendingSwitch = { to, dep: id, fail };
+        // The tasks change hands now, for moments still to come: done when the rollout ends, it would rewrite lines already read.
+        if (!fail && s.desired > 0) {
+          stopTasks(s, now + STOP_OLD_MS);
+          s.tasks.push(newTasks(`${s.name}/${id}`, now + START_NEW_MS, s.desired));
+        }
       }
       return `mock-${now.toString(36)}`;
     },
@@ -1364,55 +1235,35 @@ function simulatedCloud(region: string): Cloud {
       E.rds[id] = { ...E.rds[id], ...(action === "stop" ? { state: "stopping", to: "stopped" } : { state: "starting", to: "available" }), at: now + 20_000 };
       return `mock-${now.toString(36)}`;
     },
+    async logGroup(name) {
+      return { retentionDays: logGroupOf(E, name).retentionDays };
+    },
     async logStreams(group, prefix) {
-      const s = svcFromGroup(E, group);
-      const now = Date.now();
-      return s.tasks.slice(-3).map((t) => ({ name: streamName(s, t), lastEventAt: liveEnd(E, s, t, now) })).filter((x) => !prefix || x.name.startsWith(prefix)).sort((a, b) => b.lastEventAt - a.lastEventAt);
+      return logStreams(logGroupOf(E, group), prefix);
     },
     async logEvents(group, stream, o) {
-      const s = svcFromGroup(E, group);
-      const t = taskOf(s, stream);
-      if (!t) throw Object.assign(new Error("ResourceNotFoundException: stream"), { name: "ResourceNotFoundException" });
-      const now = Date.now();
-      const end = liveEnd(E, s, t, now);
-      const [dir, at] = o.token ? [o.token[0], Number(o.token.slice(2))] : [o.fromHead ? "h" : "t", 0];
-      let res: { out: { ts: number; msg: string }[] };
-      if (dir === "f") res = scan(s, at + 1, end, 1, o.limit);
-      else if (dir === "b") res = scan(s, Math.max(t.start, at - 12 * HOUR), at - 1, -1, o.limit);
-      else if (dir === "h") res = scan(s, t.start, end, 1, o.limit);
-      else {
-        const to = o.end !== undefined ? Math.min(end, o.end - 1) : end;
-        res = scan(s, Math.max(t.start, to - 12 * HOUR), to, -1, o.limit);
-      }
-      const ev = res.out;
-      const first = ev[0]?.ts ?? (dir === "b" ? at : end);
-      const last = ev[ev.length - 1]?.ts ?? (dir === "f" ? at : end);
-      return { events: ev, forward: `f/${last}`, backward: `b/${first}` };
+      return logEvents(logGroupOf(E, group), stream, o);
     },
     async filterLogs(group, o) {
-      const s = svcFromGroup(E, group);
-      const from = o.token ? Number(o.token.slice(2)) : o.start;
-      const { out, exhausted } = scan(s, from, Math.min(o.end, Date.now()), 1, o.limit, undefined, cwPattern(o.pattern));
-      const last = out[out.length - 1]?.ts;
-      const more = out.length >= o.limit || !exhausted;
-      const task = s.tasks[s.tasks.length - 1];
-      return {
-        events: out.map((e) => ({ ...e, stream: streamName(s, s.tasks.find((t) => e.ts >= t.start && (!t.end || e.ts <= t.end)) ?? task) })),
-        next: more ? `s/${(last ?? from) + 1}` : undefined,
-      };
+      return filterLogs(logGroupOf(E, group), o);
     },
     probe: (cluster, name, url) => probeIn(E, cluster, name, url),
     async containerEnv(arn) {
       const s = [...E.svcs.values()].find((x) => x.revs.some((r) => r.arn === arn));
       const r = s?.revs.find((x) => x.arn === arn);
       if (!s || !r) throw Object.assign(new Error("ClientException: Unable to describe task definition."), { name: "ClientException" });
-      return [{ container: s.name, environment: r.env.environment.map((e) => ({ ...e })), secrets: r.env.secrets.map((e) => ({ ...e })), files: [...r.env.files] }];
+      return [
+        {
+          container: mainOf(s), environment: r.env.environment.map((e) => ({ ...e })), secrets: r.env.secrets.map((e) => ({ ...e })), files: [...r.env.files],
+        },
+        ...(s.sidecar ? [{ container: s.sidecar.name, environment: [], secrets: [], files: [] }] : []),
+      ];
     },
     async registerWithEnv(arn, edits) {
       const s = [...E.svcs.values()].find((x) => x.revs.some((r) => r.arn === arn));
       const base = s?.revs.find((x) => x.arn === arn);
       if (!s || !base) throw Object.assign(new Error("ClientException: Unable to describe task definition."), { name: "ClientException" });
-      const edit = edits.find((e) => e.container === s.name);
+      const edit = edits.find((e) => e.container === mainOf(s));
       const revision = Math.max(...s.revs.map((r) => r.revision)) + 1;
       const next: MRev = {
         ...base, revision, arn: base.arn.replace(/:\d+$/, `:${revision}`), registeredAt: Date.now(), imagePresent: true,
@@ -1515,9 +1366,9 @@ function simulatedCloud(region: string): Cloud {
         }],
         healthcheck: from?.healthcheck, cpu: c.cpu, memory: c.memory, memoryReservation: from?.memoryReservation, port: from?.port ?? c.port ?? 0, rate: from?.rate ?? 3,
         ...(from ? {} : { blank: true }),
-        tasks: [{ id: hex40(`${spec.name}/${now}/first`).slice(0, 32), start: now + 10_000 }],
+        tasks: spec.desired ? [newTasks(`${spec.name}/${now}/first`, now + START_NEW_MS, spec.desired)] : [],
         family: c.rev.arn.split("/").pop()!.replace(/:\d+$/, ""), tags: { ...spec.tags },
-        net: spec.network ? { subnets: [...spec.network.subnets], sgs: [...spec.network.securityGroups] } : undefined, createDep: dep, bornAt: now,
+        net: spec.network ? { subnets: [...spec.network.subnets], sgs: [...spec.network.securityGroups] } : undefined, bornAt: now,
       });
       return `mock-${now.toString(36)}`;
     },
@@ -1528,8 +1379,7 @@ function simulatedCloud(region: string): Cloud {
       const now = Date.now();
       rawService(E, s, now);
       Object.assign(s, { desired: 0, deletedAt: now, ...(s.desired > 0 ? { stopAt: now } : {}) });
-      const last = s.tasks[s.tasks.length - 1];
-      last.end ??= now + 4_000;
+      stopTasks(s, now + 4_000);
       return `mock-${now.toString(36)}`;
     },
     async runTask(spec) {
@@ -1541,7 +1391,7 @@ function simulatedCloud(region: string): Cloud {
       if (seen?.taskArn) return { taskArn: seen.taskArn, requestId: seen.requestId };
       const now = Date.now();
       const id = hex40(`${spec.service}/run/${now}`).slice(0, 32);
-      (s.oneOff ??= []).push({ id, at: now, container: spec.override?.container ?? s.name, command: !!spec.override });
+      (s.oneOff ??= []).push({ id, at: now, container: spec.override?.container ?? mainOf(s), command: !!spec.override });
       const res = { taskArn: `arn:aws:ecs:${E.region}:${ACCT}:task/${spec.cluster}/${id}`, requestId: `mock-${now.toString(36)}` };
       if (spec.clientToken) tokens.set(`run-task:${spec.clientToken}`, res);
       return res;
@@ -1702,8 +1552,12 @@ export function mockCi(born?: number): Ci {
 function simulatedCi(): Ci {
   return {
     kind: "mock",
-    async runs(repo, branch, limit) {
-      return buildRuns(repo, Date.now()).filter((m) => !branch || m.run.branch === branch).slice(0, limit).map((m) => m.run);
+    async runs(repo, branch, limit, { status, from = 0, to = Infinity } = {}) {
+      const wanted = ({ run }: MRun) => {
+        const at = Math.floor(Date.parse(run.createdAt) / 1000) * 1000;
+        return (!branch || run.branch === branch) && (!status || run.status === status || run.conclusion === status) && at >= from && at <= to;
+      };
+      return buildRuns(repo, Date.now()).filter(wanted).slice(0, limit).map((m) => m.run);
     },
     async run(repo, id) {
       return findRun(repo, id).run;

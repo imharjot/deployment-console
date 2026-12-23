@@ -16,8 +16,10 @@ import { useToast } from "@/components/toast";
 import { Empty, Skeleton, TimeAgo } from "@/components/ui";
 import { ApiError } from "@/lib/client/api";
 import { stamp } from "@/lib/client/format";
+import { openResource, useOpenResource } from "@/lib/client/open-resource";
 import { useRegionFilter } from "@/lib/client/region";
 import { coverageFreshness } from "@/lib/inventory/vanish";
+import { PAGE_TITLE } from "../_components/page-frame";
 
 const STALE_MS = 10 * 60_000;
 
@@ -28,7 +30,7 @@ export default function ResourcesPage() {
   const { region: globalRegion, setRegion } = useRegionFilter();
   const [filters, setFiltersState] = useState<TableFilters>(DEFAULT_TABLE);
   const [ready, setReady] = useState(false);
-  const [open, setOpen] = useState<string | null>(null);
+  const open = useOpenResource();
   const [search, setSearch] = useState("");
 
   // URL → filters, after hydration (the URL is only readable in the browser).
@@ -36,7 +38,6 @@ export default function ResourcesPage() {
     const u = new URLSearchParams(window.location.search);
     /* eslint-disable react-hooks/set-state-in-effect -- URL is only readable after hydration */
     setFiltersState(tableFromParams(u));
-    setOpen(u.get("r"));
     setSearch(window.location.search);
     setReady(true);
     /* eslint-enable react-hooks/set-state-in-effect */
@@ -53,9 +54,7 @@ export default function ResourcesPage() {
   useEffect(() => {
     if (!ready) return;
     const p = tableToParams(f, new URLSearchParams(window.location.search));
-    for (const k of ["kinds", "problems", "view"]) p.delete(k); // carried over from the map once, then the table's own
-    if (open) p.set("r", open);
-    else p.delete("r");
+    for (const k of ["kinds", "problems", "view", "layers", "conn", "lanes", "edges"]) p.delete(k); // the map's spelling (/map?view=table): read once, then the table's own
     const s = p.toString();
     if (s !== window.location.search.slice(1)) window.history.replaceState(window.history.state, "", `${window.location.pathname}${s ? `?${s}` : ""}`);
     // eslint-disable-next-line react-hooks/set-state-in-effect -- mirrors the URL for "Save view" and the map link
@@ -77,16 +76,15 @@ export default function ResourcesPage() {
   useEffect(() => {
     if (!view || !open || view.resources.some((r) => r.key === open)) return;
     toast.push({ tone: "info", title: "That resource is no longer in the inventory", body: "It may have been deleted, or it is outside what the console reads." }, 6000);
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- ?r= is outside input, checked once the inventory has loaded
-    setOpen(null);
+    openResource(null);
   }, [view, open, toast]);
 
   return (
-    <div className="mx-auto flex h-[calc(100dvh-3.5rem)] min-h-[560px] w-full max-w-[1800px] flex-col gap-3 px-4 pb-4 pt-4 sm:gap-4 sm:px-6 sm:pt-6 max-sm:h-[calc(100dvh-3.25rem-env(safe-area-inset-top))]">
+    <div className="mx-auto flex h-[calc(100dvh-3.5rem-var(--section-bar,0px))] min-h-[560px] w-full max-w-[1800px] flex-col gap-3 px-4 pb-4 pt-4 sm:gap-4 sm:px-6 sm:pt-6 max-sm:h-[calc(100dvh-3.25rem-env(safe-area-inset-top)-var(--section-bar,0px))]">
       <header className="flex flex-none flex-wrap items-end justify-between gap-x-6 gap-y-2">
         <div className="min-w-0">
-          <h1 className="text-[32px] leading-none sm:text-[40px]">All resources</h1>
-          <p className="mt-2 truncate text-[13.5px] text-fg-3">
+          <h1 className={PAGE_TITLE}>All resources</h1>
+          <p className="truncate text-[13.5px] text-fg-3">
             {view ? (
               <>
                 {view.resources.length.toLocaleString()} rows, including the ones the map doesn&apos;t draw ·{" "}
@@ -115,7 +113,7 @@ export default function ResourcesPage() {
       ) : view ? (
         <>
           <FreshnessBanner f={freshness} onRetry={() => void mutate(INVENTORY_KEY)} className="flex-none" />
-          <ResourceTable resources={view.resources} envs={view.envs} regions={view.regions ?? [view.region]} filters={f} onFilters={setFilters} selected={open} onOpen={setOpen} />
+          <ResourceTable resources={view.resources} edges={view.edges} envs={view.envs} regions={view.regions ?? [view.region]} filters={f} onFilters={setFilters} selected={open} onOpen={openResource} />
         </>
       ) : null}
       <AnimatePresence>
@@ -125,8 +123,8 @@ export default function ResourcesPage() {
             r={openRes}
             view={view}
             visible={visible}
-            onClose={() => setOpen(null)}
-            onSelect={(k) => setOpen(k)}
+            onClose={() => openResource(null)}
+            onSelect={openResource}
           />
         )}
       </AnimatePresence>

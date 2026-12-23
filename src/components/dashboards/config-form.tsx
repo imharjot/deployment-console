@@ -29,11 +29,12 @@ const INPUT = "h-10 w-full min-w-0 rounded-lg border border-line bg-panel-2 px-3
 const LABEL = "mb-1.5 block text-[13.5px] font-medium text-fg-2";
 
 const ENUM_LABEL: Record<string, Record<string, string>> = {
-  minutes: { "15": "15 minutes", "60": "1 hour", "360": "6 hours", "1440": "24 hours", "10080": "7 days" },
-  hours: { "1": "1 hour", "6": "6 hours", "24": "24 hours", "168": "7 days" },
+  minutes: { "15": "15 minutes", "60": "1 hour", "360": "6 hours", "1440": "24 hours", "10080": "7 days", "43200": "30 days" },
+  hours: { "1": "1 hour", "6": "6 hours", "24": "24 hours", "168": "7 days", "720": "30 days" },
   hops: { "1": "1 hop", "2": "2 hops" },
   kind: { deploys: "Deploys and rollbacks", all: "Everything" },
   status: { pending: "Pending" },
+  show: { list: "A list", blocks: "A block for each: its last deployment, error lines and actions" },
 };
 
 function FieldBox({ label, hint, children, wide }: { label: string; hint?: string; children: ReactNode; wide?: boolean }) {
@@ -137,9 +138,12 @@ function ConfigField({ type, name, schema, config, set }: { type: WidgetType; na
   }
   if (name === "services") {
     const list = envId ? [...new Map(resources.filter((r) => r.logs && r.env === envId).map((r) => [r.id, r])).values()] : [];
+    const chosen = Array.isArray(v) ? (v as string[]) : [];
+    // One container of a service, or a service that is gone, isn't in the list: shown as well, so it can be taken out.
+    const others = chosen.filter((x) => !list.some((r) => r.id === x));
     return (
       <FieldBox label={label} wide hint={envId ? undefined : "Choose the environment first."}>
-        <Checks label={label} options={list.map((r) => ({ value: r.id, label: r.name }))} value={Array.isArray(v) ? (v as string[]) : []} onChange={(x) => set(name, x.length ? x : undefined)} />
+        <Checks label={label} options={[...list.map((r) => ({ value: r.id, label: r.name })), ...others.map((x) => ({ value: x, label: x }))]} value={chosen} onChange={(x) => set(name, x.length ? x : undefined)} />
       </FieldBox>
     );
   }

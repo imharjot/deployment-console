@@ -154,7 +154,7 @@ function RunBody({ run, live, compact, proposalActions, refresh, className }: {
             <span className="font-mono text-[12.5px]" title={run.policyHash ?? run.principal?.policyHash ?? undefined}>{shortHash(run.policyHash ?? run.principal?.policyHash)}</span>
           </Fact>
           <Fact label="Started">
-            <span title={stamp(run.createdAt)}><TimeAgo at={run.createdAt} /></span>
+            <TimeAgo at={run.createdAt} />
             {run.finishedAt ? <> · finished <TimeAgo at={run.finishedAt} /></> : null}
           </Fact>
         </dl>
@@ -281,9 +281,7 @@ function Timeline({ steps, more }: { steps: RunStep[]; more: number }) {
               <Chip tone={state.tone}>{state.label}</Chip>
               {(s.attempt ?? 1) > 1 && <span className="text-[12px] text-fg-3">attempt {s.attempt}</span>}
               {s.updatedAt && (
-                <span className="text-[12px] text-fg-3" title={stamp(s.updatedAt)}>
-                  <TimeAgo at={s.updatedAt} />
-                </span>
+                <TimeAgo at={s.updatedAt} className="text-[12px] text-fg-3" />
               )}
             </div>
             {s.evidence?.length || s.evidenceId ? <div className="mt-0.5 font-mono text-[12px] text-fg-3">→ {s.evidence?.length ? s.evidence.join(", ") : s.evidenceId}</div> : null}

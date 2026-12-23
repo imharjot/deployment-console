@@ -1,7 +1,8 @@
 "use client";
 // The card every widget sits in: an icon and title, an "open" link, its own freshness line (R21, from the widget's own
-// data) and — in edit mode — the toolbar the grid passes down. Each widget also has its own error boundary, so one
-// broken widget never takes the dashboard down, and it can still be removed.
+// data) and — in edit mode — the toolbar the grid passes down. A widget with nothing to show is one line
+// (`line`). Each widget also has its own error boundary, so one broken widget never takes the dashboard down, and it can
+// still be removed.
 import Link from "next/link";
 import { ArrowUpRight, Lock, RefreshCw, TriangleAlert } from "lucide-react";
 import { Component, createContext, useContext, type ComponentType, type ReactNode } from "react";
@@ -10,19 +11,25 @@ import { Skeleton, cx } from "@/components/ui";
 import type { RegionFilter } from "@/lib/client/region";
 import { WIDGETS, neededRole, type Widget } from "@/lib/dashboards";
 import type { Freshness } from "@/lib/freshness";
+import { last, type TimeRange } from "@/lib/timerange";
 
 export interface FrameInfo {
   widget: Widget;
   region: RegionFilter; // the global region filter
+  range?: TimeRange; // the board's one time range, when it is set: it wins over the widget's own window
   toolbar?: ReactNode; // edit mode: move, resize, configure, remove
 }
 
 export const FrameCtx = createContext<FrameInfo | null>(null);
 export const useFrame = () => useContext(FrameCtx)!;
+// The window a widget shows: the board's, else its own.
+export function useWindow(minutes: number): TimeRange {
+  return useFrame().range ?? last(minutes);
+}
 
 type Icon = ComponentType<{ className?: string; strokeWidth?: number; "aria-hidden"?: boolean }>;
 
-export function Frame({ icon: I, title, href, hrefLabel = "Open", freshness, onRetry, extra, children, bodyClassName }: {
+export function Frame({ icon: I, title, href, hrefLabel = "Open", freshness, onRetry, extra, line, children, bodyClassName }: {
   icon: Icon;
   title?: string;
   href?: string;
@@ -30,11 +37,36 @@ export function Frame({ icon: I, title, href, hrefLabel = "Open", freshness, onR
   freshness?: Freshness;
   onRetry?: () => void;
   extra?: ReactNode; // small header content (a count)
-  children: ReactNode;
+  line?: string; // there is nothing to show, and this says so: the card becomes one line, and the grid gives it no more
+  children?: ReactNode;
   bodyClassName?: string;
 }) {
   const { widget, toolbar } = useFrame();
   const name = widget.title ?? title ?? WIDGETS[widget.type].label;
+  const open = href && (
+    <Link
+      href={href}
+      title={hrefLabel}
+      aria-label={`${hrefLabel}: ${name}`}
+      className={cx("press -my-1 ml-auto grid size-7 flex-none place-items-center rounded-md text-fg-3 pointer-coarse:size-10", "hover:bg-panel-3 hover:text-fg")}
+    >
+      <ArrowUpRight className="size-3.5" aria-hidden />
+    </Link>
+  );
+  if (line && !toolbar)
+    return (
+      <section
+        data-line
+        aria-label={name}
+        className="flex h-11 min-w-0 items-center gap-2 overflow-hidden rounded-2xl border border-line bg-panel px-3.5 shadow-card"
+      >
+        <I className="size-3.5 flex-none text-fg-3" strokeWidth={1.75} aria-hidden />
+        <h3 className="max-w-[55%] flex-none truncate text-[14px] font-medium tracking-[-0.005em]" title={name}>{name}</h3>
+        <span className="min-w-0 truncate text-[13px] text-fg-3" title={line}>{line}</span>
+        <FreshnessBanner f={freshness} compact />
+        {open}
+      </section>
+    );
   return (
     <section aria-label={name} className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-line bg-panel shadow-card">
       {toolbar}
@@ -42,11 +74,7 @@ export function Frame({ icon: I, title, href, hrefLabel = "Open", freshness, onR
         <I className="size-3.5 flex-none text-fg-3" strokeWidth={1.75} aria-hidden />
         <h3 className="min-w-0 truncate text-[14px] font-medium tracking-[-0.005em]" title={name}>{name}</h3>
         {extra}
-        {href && (
-          <Link href={href} title={hrefLabel} aria-label={`${hrefLabel}: ${name}`} className="press -my-1 ml-auto grid size-7 flex-none place-items-center rounded-md text-fg-3 hover:bg-panel-3 hover:text-fg pointer-coarse:size-10">
-            <ArrowUpRight className="size-3.5" aria-hidden />
-          </Link>
-        )}
+        {open}
       </header>
       {freshness && (
         <div className="flex min-w-0 flex-none items-center gap-1.5 px-3.5 pb-1">
@@ -58,7 +86,9 @@ export function Frame({ icon: I, title, href, hrefLabel = "Open", freshness, onR
           )}
         </div>
       )}
-      <div className={cx("min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-3.5 pb-3", bodyClassName)}>{children}</div>
+      <div className={cx("min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-3.5 pb-3", bodyClassName)}>
+        {line ? <Quiet>{line}</Quiet> : children}
+      </div>
     </section>
   );
 }

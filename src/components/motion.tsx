@@ -74,7 +74,7 @@ export const usePhone = () => useMediaQuery("(max-width: 639px)");
 
 // ---------- overlays ----------
 const noop = () => () => {};
-// Page-level overlays render into <body> so the route transition's transform never re-anchors `fixed`.
+// Page-level overlays render into <body> so no ancestor's transform or overflow re-anchors or clips `fixed`.
 export function Portal({ children }: { children: ReactNode }) {
   const client = useSyncExternalStore(noop, () => true, () => false);
   return client ? createPortal(children, document.body) : null;
@@ -303,7 +303,7 @@ export function Swap({ id, children, className, bodyClassName }: { id: string; c
 const EMPTY: ReadonlySet<string> = new Set();
 type Seen = { sig: string | null; prev: Set<string> | null; fresh: ReadonlySet<string>; gen: number };
 // Tracks list keys across data snapshots. `fresh` = keys that arrived since the previous snapshot
-// (never on first load). A wholesale change (nothing carried over, or > 12 new) is a different dataset,
+// (never on first load: pass undefined until there is data, since an empty list is a snapshot too). A wholesale change (nothing carried over, or > 12 new) is a different dataset,
 // not arrivals: it bumps `gen` instead, so callers can crossfade the whole list (key a <Swap> on it).
 export function useFresh(keys: readonly string[] | undefined): { fresh: ReadonlySet<string>; gen: number } {
   const sig = keys ? keys.join("\u0001") : null;
@@ -319,12 +319,11 @@ export function useFresh(keys: readonly string[] | undefined): { fresh: Readonly
 const ROW = { li: motion.li, div: motion.div, tr: motion.tr } as const;
 
 // A list row that animates in and out. Fresh rows (new data) expand into place and flash an accent
-// tint; rows present on first paint fade up with a light stagger. `still` renders a plain element
+// tint; rows there on first paint simply appear. `still` renders a plain element
 // (big tables). `className` styles the inner box so the height collapse never stops at padding.
-export function Row({ as = "li", fresh = false, index = 0, still = false, className, children }: {
+export function Row({ as = "li", fresh = false, still = false, className, children }: {
   as?: keyof typeof ROW;
   fresh?: boolean;
-  index?: number;
   still?: boolean;
   className?: string;
   children: ReactNode;
@@ -338,8 +337,8 @@ export function Row({ as = "li", fresh = false, index = 0, still = false, classN
     // Table rows can't collapse their height: fade and nudge in, leave at once.
     return (
       <motion.tr
-        initial={{ opacity: 0, y: arrived ? -4 : 3 }}
-        animate={{ opacity: 1, y: 0, transition: { ...enter, delay: arrived ? 0 : Math.min(index, 10) * 0.02 } }}
+        initial={arrived && { opacity: 0, y: -4 }}
+        animate={{ opacity: 1, y: 0, transition: enter }}
         exit={{ opacity: 0, transition: { duration: 0 } }} // a fading row that can't collapse would linger, then snap
         className={clsx(className, arrived && "row-arrive")}
       >
@@ -350,8 +349,8 @@ export function Row({ as = "li", fresh = false, index = 0, still = false, classN
   const M = ROW[as];
   return (
     <M
-      initial={arrived ? { opacity: 0, y: -6, height: 0, overflowY: "clip" } : { opacity: 0, y: 4 }}
-      animate={arrived ? { opacity: 1, y: 0, height: "auto", transition: enter, transitionEnd: { overflowY: "visible" } } : { opacity: 1, y: 0, transition: { ...enter, delay: Math.min(index, 10) * 0.02 } }}
+      initial={arrived && { opacity: 0, y: -6, height: 0, overflowY: "clip" }}
+      animate={arrived ? { opacity: 1, y: 0, height: "auto", transition: enter, transitionEnd: { overflowY: "visible" } } : { opacity: 1, y: 0 }}
       exit={{ opacity: 0, height: 0, overflowY: "clip", transition: exit }}
     >
       <div className={clsx(className, arrived && "row-arrive")}>{children}</div>

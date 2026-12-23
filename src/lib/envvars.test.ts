@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
-  applyJsonKeys, backingOfFile, backingOfSecret, buildRefIndex, duplicateNames, editEnvFile, envFileVars, groupEdits, jsonKeyValue, nameProblem, parseDotenv,
-  parseEnvFile, parseSecretRef, refLabel, sharingOf, summarize, withJsonKey,
+  applyDotenv, applyJsonKeys, backingOfFile, backingOfSecret, buildRefIndex, draftDirty, draftProblems, duplicateNames, editEnvFile, envFileVars, formatDotenv, groupEdits, jsonKeyValue,
+  keepLineEndings, nameProblem, parseDotenv, parseEnvFile, parseSecretRef, refLabel, sameRollout, sharingOf, summarize, textDirty, varChanges, withJsonKey, type DraftVar,
 } from "./envvars.ts";
 
 test("secret references: SSM names and ARNs, Secrets Manager with json key and version", () => {
@@ -51,6 +51,76 @@ test("dotenv text from the editor: last one wins, problems per line, comments ig
   const r = parseDotenv("# c\nA=1\nB = 2\n1BAD=x\nA=3\n\nECS_AGENT=1\nQ=\"kept\"\nexport E=1");
   assert.deepEqual(r.vars, [{ name: "A", value: "3" }, { name: "Q", value: '"kept"' }]);
   assert.equal(r.problems.length, 4);
+});
+
+const row = (name: string, value: string, o: Partial<DraftVar> = {}): DraftVar => ({ id: name, container: "api", name, value, original: value, source: "plain", ...o });
+
+test("editing as text: every value comes back as it was, and what a line can't hold is left out by name", () => {
+  const rows = [
+    row("LOG_LEVEL", "info"), row("GREETING", '"quoted" # not a comment'), row("EMPTY", ""), row("SPACES", "  kept  "), row("URL", "postgres://a:b@db/x?y=1"),
+    row("MULTI", "line1\nLOG_LEVEL=debug"), row("WINDOWS", "a\r\nb"), row("SEPARATOR", "a\u2028b"), row("spring.profile", "prod"), row("", "typed before its name"),
+    row("OTHER", "x", { container: "sidecar" }), row("KEY", "pem\nlines", { source: "ssm" }), row("GONE", "x", { deleted: true }),
+  ];
+  const { text, leftOut } = formatDotenv(rows, "api");
+  assert.equal(text, 'LOG_LEVEL=info\nGREETING="quoted" # not a comment\nEMPTY=\nSPACES=  kept  \nURL=postgres://a:b@db/x?y=1');
+  assert.deepEqual(leftOut, ["MULTI", "WINDOWS", "SEPARATOR", "spring.profile", "a variable with no name yet"]);
+  assert.deepEqual(applyDotenv(rows, "api", text), { rows, problems: [] }, "applied untouched, nothing changes, is deleted or added");
+});
+
+test("editing as text: changes, additions and removals reach the draft; a left-out variable can't be overwritten", () => {
+  const rows = [row("LOG_LEVEL", "info"), row("PORT", "80"), row("MULTI", "a\nb"), row("DRAFTED", "1", { original: undefined })];
+  const r = applyDotenv(rows, "api", "LOG_LEVEL=debug\nNEW=1");
+  assert.deepEqual(r.problems, []);
+  assert.deepEqual(r.rows.map((d) => [d.name, d.value, d.original, !!d.deleted]), [["LOG_LEVEL", "debug", "info", false], ["PORT", "80", "80", true], ["MULTI", "a\nb", "a\nb", false], ["NEW", "1", undefined, false]]);
+  assert.deepEqual(varChanges(r.rows).plain, [{ container: "api", set: { LOG_LEVEL: "debug", NEW: "1" }, remove: ["PORT"] }]);
+  const clash = applyDotenv(rows, "api", "LOG_LEVEL=info\nMULTI=x");
+  assert.equal(clash.rows, rows, "nothing is applied while there is a problem");
+  assert.match(clash.problems[0], /^MULTI .*in the list/);
+});
+
+test("a draft is unsaved work once anything in it differs, half-typed rows and text included", () => {
+  const draft = (rows: DraftVar[], text?: string) => ({ revision: "td:1", main: "api", rows, text });
+  const rows = [row("A", "1"), row("MULTI", "a\nb")];
+  assert.equal(draftDirty(null), false);
+  assert.equal(draftDirty(draft(rows)), false);
+  assert.equal(draftDirty(draft(rows, "A=1")), false, "text opened, nothing typed");
+  assert.equal(draftDirty(draft(rows, "A=2")), true);
+  assert.equal(draftDirty(draft([...rows, row("", "", { original: undefined })])), false, "an empty new row");
+  assert.equal(draftDirty(draft([...rows, row("", "typed", { original: undefined })])), true);
+  assert.equal(draftDirty(draft([row("A", "1", { deleted: true })])), true);
+});
+
+test("text typed under 'Edit as .env' is unsaved until it is applied; text only opened, or back as it was, isn't", () => {
+  const draft = (text?: string) => ({ revision: "td:1", main: "api", rows: [row("A", "1"), row("B", "changed", { original: "2" }), row("MULTI", "a\nb")], text });
+  assert.equal(textDirty(draft()), false, "the list is showing");
+  assert.equal(textDirty(draft("A=1\nB=changed")), false, "other changes of the draft stay in it: leaving the text loses nothing");
+  assert.equal(textDirty(draft("A=1\nB=changed\nPASTED=1")), true);
+});
+
+test("revealed values belong to the rollout they were read in", () => {
+  const at = { revision: "td:1", deployment: "ecs-svc/1" };
+  assert.equal(sameRollout(at, { ...at }), true);
+  assert.equal(sameRollout(at, { revision: "td:2", deployment: "ecs-svc/2" }), false, "a deploy");
+  assert.equal(sameRollout(at, { revision: "td:1", deployment: "ecs-svc/2" }), false, "a restart that read new secrets, on the same revision");
+});
+
+test("draft problems: what a save would drop or refuse is said while editing", () => {
+  const file = { source: "file" as const, file: "arn:aws:s3:::acme/api.env" };
+  assert.deepEqual(draftProblems([row("A", "1"), row("K", "x", { source: "ssm" }), row("F", "1", file), row("F", "2", file)]), [], "a file that repeats a name already is left alone");
+  const one = (...rows: DraftVar[]) => draftProblems(rows).join(";");
+  assert.match(one(row("", "x", { original: undefined })), /no name/);
+  assert.match(one(row("", "x", { ...file, original: undefined })), /no name/);
+  assert.match(one(row("1A", "x", { ...file, original: undefined })), /isn't a valid/);
+  assert.match(one(row("A", "1"), row("A", "2", { original: undefined })), /A is defined more than once in api/);
+  assert.match(one(row("F", "1", file), row("F", "2", { ...file, original: undefined })), /F is defined more than once in api\.env/);
+  assert.match(one(row("F", "a\nb", { ...file, original: "a" })), /line break/);
+  assert.match(one(row("K", "", { source: "ssm", original: "old" })), /can't be empty/);
+  assert.equal(one(row("K", "", { source: "ssm" })), "", "a secret nobody could read is empty and unchanged");
+});
+
+test("a textarea hands Windows line endings back as plain ones: the value keeps its own", () => {
+  assert.equal(keepLineEndings("a\r\nb", "a\nb\nc"), "a\r\nb\r\nc");
+  assert.equal(keepLineEndings("a\nb", "a\nbc"), "a\nbc");
 });
 
 test("summaries hold names only; duplicates across environment and secrets are caught", () => {
@@ -315,7 +385,7 @@ out.first.value = S.secrets.get(PARAM).value;
 // Reveal: values the developer may see, the shared-with-production one withheld; audited by name.
 out.reveal = (await revealVars("staging", "api", dev, "198.51.100.7")).values.map((v) => [v.container, v.name, v.value ?? null, v.error ?? null]);
 out.audit = (await readAudit(50)).filter((a) => a.action === "env.reveal").map((a) => [a.phase, a.user, a.ip ?? null, JSON.stringify(a.params ?? {})]);
-out.operations = await (await getDb()).all("SELECT action, state, targets FROM operations ORDER BY created_at");
+out.operations = await (await getDb()).all("SELECT action, state, targets, params, result FROM operations ORDER BY created_at");
 
 // Fingerprints: equality only, never values; the console's own service refused.
 out.fpStaging = await varFingerprints("staging", "api");
@@ -338,6 +408,12 @@ out.opsSave.value = S.secrets.get(OPSP).value;
 out.opsReveal = (await revealVars("staging", "caddy", admin)).values.find((v) => v.name === "OPS_TOKEN");
 out.opsFp = (await varFingerprints("staging", "caddy")).find((v) => v.name === "OPS_TOKEN");
 delete process.env.CONSOLE_SELF; invalidate("vars:refs");
+
+// A restart (what a save of secrets ends in) keeps the revision: only the deployment tells the values read before it.
+const rolloutOf = (v) => ({ revision: v.revision, deployment: v.deployment });
+out.rollouts = [rolloutOf(await listVars("staging", "caddy", admin)), rolloutOf(await revealVars("staging", "caddy", admin))];
+await base.updateService("acme-staging", "caddy", { force: true }); invalidate("svc:");
+out.rollouts.push(rolloutOf(await listVars("staging", "caddy", admin)), rolloutOf(await revealVars("staging", "caddy", admin)));
 
 // F06: the console's AWS identity was refused ecs:UpdateService.
 noteDenied("ecs:UpdateService");
@@ -438,13 +514,27 @@ test("reveal: allowed values, the shared-with-production one withheld, audited b
   assert.ok(!intent[3].includes("svc") && !intent[3].includes("new-pw"), "names, never values");
 });
 
+test("the list and a reveal both say which rollout they were read in, so values from before a restart can be told", () => {
+  const [list, reveal, listAfter, revealAfter] = o.rollouts as unknown as { revision: string; deployment?: string }[];
+  assert.ok(list.deployment, "the service's current deployment");
+  assert.deepEqual(reveal, list);
+  assert.equal(listAfter.revision, list.revision);
+  assert.notEqual(listAfter.deployment, list.deployment);
+  assert.deepEqual(revealAfter, listAfter);
+});
+
 test("saves and reveals are coordinator operations; refusals leave no operation behind", () => {
-  const ops = o.operations as unknown as { action: string; state: string; targets: string }[];
+  const ops = o.operations as unknown as { action: string; state: string; targets: string; params: string; result: string | null }[];
   const updates = ops.filter((x) => x.action === "env.update");
   assert.deepEqual(updates.map((x) => x.state), ["succeeded", "failed", "succeeded", "succeeded", "failed", "succeeded", "succeeded"], "r05, etag, r02op, plainDev, version, json, first");
   const keys = (JSON.parse(updates[2].targets) as { keys: string[] }).keys;
   assert.deepEqual(keys, ["ecs-service:us-east-1/acme-production/api", "ecs-service:us-east-1/acme-staging/api", "ecs-service:us-east-1/acme-staging/worker", "ssm:us-east-1/acme/shared/JWT_SIGNING_KEY"]);
   assert.ok(ops.some((x) => x.action === "env.reveal" && x.state === "succeeded"));
+  // What verifying the save needs: the revision it went to, or that it only restarted the service.
+  const [restart, deploy] = [updates[2], updates[3]].map((x) => ({ deploys: (JSON.parse(x.params) as { deploys: boolean }).deploys, to: (JSON.parse(x.result!) as { to?: string }).to }));
+  assert.deepEqual(restart, { deploys: false, to: undefined });
+  assert.equal(deploy.deploys, true);
+  assert.match(deploy.to!, /task-definition\/api-staging:124$/);
 });
 
 test("fingerprints: equal values compare equal across environments, values never appear, the console's own service is refused", () => {

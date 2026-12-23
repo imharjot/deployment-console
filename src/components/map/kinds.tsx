@@ -345,9 +345,11 @@ export const FAMILY: Record<EdgeFamily, { label: string; color: string; kinds: E
   },
 };
 
+// `allowed` reads "possible": an open path, with no sign that anything uses it. Only that and "mentioned" are broken lines.
 export const CONFIDENCE: Record<Edge["confidence"], { label: string; hint: string; dash?: string }> = {
   config: { label: "config", hint: "read from AWS configuration" },
-  allowed: { label: "allowed", hint: "allowed by a security group or IAM policy", dash: "calc(5px / var(--zc, 1)) calc(4px / var(--zc, 1))" },
+  confirmed: { label: "confirmed", hint: "a setting names it, and a security group or IAM policy lets it through" },
+  allowed: { label: "possible", hint: "a security group or IAM policy allows it; no sign that it is used", dash: "calc(5px / var(--zc, 1)) calc(4px / var(--zc, 1))" },
   mentioned: { label: "mentioned", hint: "a setting mentions it (env var, origin, target)", dash: "calc(1px / var(--zc, 1)) calc(3.5px / var(--zc, 1))" },
 };
 

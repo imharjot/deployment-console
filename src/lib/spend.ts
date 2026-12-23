@@ -65,7 +65,7 @@ export interface RawAnomaly {
 }
 
 export interface SpendSnapshot {
-  v: 1;
+  v: 2; // bumped when a stored snapshot would be read wrongly: 1 could hold a forecast for the whole month
   fetchedAt: number;
   today: Day;
   source: "aws" | "mock";
@@ -74,7 +74,7 @@ export interface SpendSnapshot {
   daily: Record<Day, Record<string, number>>; // day → AWS service → USD
   tagKey: string;
   tags: Part<{ rows: { tag: string; service: string; amount: number }[] }>; // month to date by (tagKey, aws:ecs:serviceName)
-  forecast: Part<{ amount: number | null }>; // spend AWS expects from today to month end; null = too little history
+  forecast: Part<{ amount: number | null }>; // spend AWS expects from today to month end, today included; null = too little history
   anomalies: Part<{ items: RawAnomaly[] }>;
 }
 
@@ -135,6 +135,42 @@ export function sumDays(daily: Daily, from: Day, toExclusive: Day, service?: str
   return s;
 }
 
+// Cost Explorer's SERVICE name for tax. It is booked once, on the 1st, as a share of the month's whole usage and grows
+// with it through the month, so it says nothing about what a day costs: a month so far carries less tax than a full one,
+// and the week after the 1st looks expensive.
+export const TAX = "Tax";
+
+const withoutTax = (daily: Daily): Daily =>
+  Object.fromEntries(Object.entries(daily).map(([d, all]) => [d, Object.fromEntries(Object.entries(all).filter(([service]) => service !== TAX))]));
+
+// What days cost at the current rate, for averages that are carried forward: no tax, and a one-day charge (a support plan,
+// a Marketplace fee, a domain) taken down to the most that service cost on any other day of the week before and after it.
+// A weekly job stays: a week away is another day like it. A rise stays from its second day on, and today's partial numbers
+// can already be that day.
+function dailyUsage(daily: Daily): Daily {
+  const all = withoutTax(daily);
+  return Object.fromEntries(Object.entries(all).map(([d, usage]) => {
+    const near = [...daysBetween(addDays(d, -7), d), ...daysBetween(addDays(d, 1), addDays(d, 8))];
+    const levelled = Object.entries(usage).map(([service, amount]) => {
+      const level = Math.max(0, ...near.map((x) => all[x]?.[service] ?? 0));
+      return [service, amount > 2 * level ? level : amount];
+    });
+    return [d, Object.fromEntries(levelled)];
+  }));
+}
+
+// Tax as a share of usage: this month's once it is booked, else last month's. Today's partial usage counts, because the tax
+// booked so far already covers it.
+function taxRate(daily: Daily, today: Day): number {
+  for (const from of [monthStart(today), prevMonthStart(today)]) {
+    const to = nextMonthStart(from);
+    const tax = sumDays(daily, from, to, TAX), usage = sumDays(withoutTax(daily), from, to);
+    if (tax > 0 && usage > 0) return tax / usage;
+  }
+  return 0;
+}
+
+// Tax is left out of both sides: last month's is complete, this month's is not.
 export interface SamePoint {
   days: number; // full days compared (today is partial, so it's left out of both sides)
   thisMonth: number;
@@ -146,8 +182,9 @@ export function samePoint(daily: Daily, today: Day): SamePoint | null {
   const days = dayOfMonth(today) - 1;
   if (days < 1) return null;
   const lm = prevMonthStart(today);
-  const thisMonth = sumDays(daily, monthStart(today), today);
-  const lastMonth = sumDays(daily, lm, addDays(lm, Math.min(days, daysInMonth(lm))));
+  const usage = withoutTax(daily);
+  const thisMonth = sumDays(usage, monthStart(today), today);
+  const lastMonth = sumDays(usage, lm, addDays(lm, Math.min(days, daysInMonth(lm))));
   return { days, thisMonth, lastMonth, changePct: lastMonth > 0.005 ? ((thisMonth - lastMonth) / lastMonth) * 100 : null };
 }
 
@@ -159,25 +196,26 @@ export interface Forecast {
 }
 
 // Month end = full days so far + the rest of the month. AWS's forecast covers [today, month end) when it has one;
-// otherwise the last 7 full days' average runs the rest of the month (explained in `note`). AWS's model learns from
-// months of history and lags a recent change (services scaled to zero, a new fleet): when the daily spend it assumes is
-// over twice, or under half, the 7-day average, the run-rate figure comes along and `note` says why.
+// otherwise the last 7 full days' average usage runs the rest of the month, with tax added at its share of usage
+// (explained in `note`). AWS's model learns from months of history and lags a recent change (services scaled to zero, a
+// new fleet): when the daily spend it assumes is over twice, or under half, the 7-day average, the run-rate figure comes
+// along and `note` says why.
 export function projectMonthEnd(daily: Daily, today: Day, forecast: SpendSnapshot["forecast"]): Forecast | null {
-  const done = sumDays(daily, monthStart(today), today);
-  const avg = sumDays(daily, addDays(today, -7), today) / 7;
+  const month = monthStart(today);
+  const done = sumDays(daily, month, today);
+  const avg = sumDays(dailyUsage(daily), addDays(today, -7), today) / 7;
   const left = daysInMonth(today) - dayOfMonth(today) + 1;
+  const runRate = (sumDays(withoutTax(daily), month, today) + avg * left) * (1 + taxRate(daily, today));
   if (forecast.status === "ok" && forecast.amount !== null) {
     const assumed = forecast.amount / left;
     const off = Math.max(assumed, avg) >= 1 && (assumed > 2 * avg || assumed < avg / 2);
-    const runRate = done + avg * left;
-    return {
-      monthEnd: done + forecast.amount, method: "aws",
-      ...(off ? { runRate, note: `AWS's forecast assumes ${usd(assumed)}/day for the rest of the month; the last 7 days averaged ${usd(avg)}/day — ${usd(runRate)} at that rate.` } : {}),
-    };
+    const note = `AWS's forecast assumes ${usd(assumed)}/day for the rest of the month; the last 7 days averaged ${usd(avg)}/day — ` +
+      `${usd(runRate)} at that rate, tax included.`;
+    return { monthEnd: done + forecast.amount, method: "aws", ...(off ? { runRate, note } : {}) };
   }
   if (!avg && !done) return null;
   const why = forecast.status === "ok" ? "AWS doesn't have enough history to forecast yet" : `AWS forecast unavailable (${forecast.reason})`;
-  return { monthEnd: done + avg * left, method: "run-rate", note: `${why} — projected from the last 7 days' average.` };
+  return { monthEnd: runRate, method: "run-rate", note: `${why} — projected from the last 7 days' average, tax included.` };
 }
 
 export interface Spike {
@@ -190,10 +228,13 @@ export interface Spike {
 }
 
 const DAYS_PER_MONTH = 730 / 24;
+const MATERIAL_USD = 1; // less than this, a day for a spike or in all for an anomaly, is not worth a headline
 
 // Services whose last-7-day daily average is more than `percent` above the prior 21 days' average. Today (partial)
-// is excluded; `minDailyUsd` keeps pennies from becoming headlines (a $0.02 → $0.05 day is +150 %).
-export function spikes(daily: Daily, today: Day, percent: number, minDailyUsd = 1): Spike[] {
+// is excluded, and so are tax and one-day charges (dailyUsage); `minDailyUsd` keeps pennies from becoming
+// headlines (a $0.02 → $0.05 day is +150 %).
+export function spikes(all: Daily, today: Day, percent: number, minDailyUsd = MATERIAL_USD): Spike[] {
+  const daily = dailyUsage(all);
   const recentFrom = addDays(today, -7), baseFrom = addDays(today, -28);
   const services = new Set(Object.entries(daily).filter(([d]) => d >= baseFrom && d < today).flatMap(([, v]) => Object.keys(v)));
   const out: Spike[] = [];
@@ -311,6 +352,12 @@ export function breakdowns(snap: Pick<SpendSnapshot, "tags" | "tagKey">, envs: E
   };
 }
 
+// Whether one explanation covers both breakdowns: neither has data and the same query or the same setup is missing. With
+// a tag of your own, spend by environment needs other steps than spend by ECS service.
+export function sameSetup({ envs, ecs }: { envs: EnvBreakdown; ecs: EcsBreakdown }): boolean {
+  return envs.status !== "ok" && envs.status === ecs.status && (envs.status === "unavailable" || envs.tagKey === SPLIT_COST_TAG);
+}
+
 // ---------- the views ----------
 
 export interface AnomalyView extends RawAnomaly {
@@ -332,13 +379,15 @@ export interface SpendView {
   estimated: boolean;
   monthToDate: number;
   lastMonth: number;
+  tax: { monthToDate: number; lastMonth: number }; // included in the two totals above
   samePoint: SamePoint | null;
   forecast: Forecast | null;
-  daily: { date: Day; amount: number; partial: boolean }[]; // last 30 days, oldest first; today is partial
+  daily: { date: Day; amount: number; tax: number; partial: boolean }[]; // last 30 days, oldest first; amount includes tax; today is partial
   services: { service: string; label: string; amount: number; lastMonth: number }[]; // month to date, largest first
   envs: EnvBreakdown;
   ecsServices: EcsBreakdown;
-  anomalies: { status: "ok"; items: AnomalyView[] } | { status: "unavailable"; reason: string; fix: string[] };
+  // Largest first; `smaller` holds those with less than $1 of impact.
+  anomalies: { status: "ok"; items: AnomalyView[]; smaller: AnomalyView[] } | { status: "unavailable"; reason: string; fix: string[] };
   spikes: Spike[];
   spikePercent: number;
 }
@@ -346,7 +395,7 @@ export interface SpendView {
 export interface SpendUnavailable {
   status: "unavailable";
   source: "aws" | "mock";
-  code: CeErrorCode;
+  code: CeErrorCode | "pending"; // pending: nothing failed, another console instance is taking the first snapshot
   reason: string;
   fix: string[];
   at: number;
@@ -386,6 +435,10 @@ export function buildSpend(s: SpendSnapshot, ctx: { envs: EnvRef[]; names: Recor
     .sort((a, b) => b.amount - a.amount || b.lastMonth - a.lastMonth);
   const { envs, ecs } = breakdowns(s, ctx.envs, ctx.names);
   const yesterday = addDays(s.today, -1);
+  const anomalies = (material: boolean, all: RawAnomaly[]) =>
+    all.filter((a) => a.impact >= MATERIAL_USD === material).sort((a, b) => b.impact - a.impact)
+      .map((a) => ({ ...a, label: a.service ? serviceLabel(a.service) : "Unattributed", open: !a.end || a.end >= yesterday }));
+  const day = (date: Day) => ({ date, amount: sumDays(s.daily, date, addDays(date, 1)), tax: s.daily[date]?.[TAX] ?? 0, partial: date === s.today });
   return {
     status: "ok",
     source: s.source,
@@ -399,15 +452,16 @@ export function buildSpend(s: SpendSnapshot, ctx: { envs: EnvRef[]; names: Recor
     estimated: s.estimated,
     monthToDate: sumDays(s.daily, w.month, w.tomorrow),
     lastMonth: sumDays(s.daily, w.lastMonth, w.month),
+    tax: { monthToDate: sumDays(s.daily, w.month, w.tomorrow, TAX), lastMonth: sumDays(s.daily, w.lastMonth, w.month, TAX) },
     samePoint: samePoint(s.daily, s.today),
     forecast: projectMonthEnd(s.daily, s.today, s.forecast),
-    daily: daysBetween(addDays(s.today, -29), w.tomorrow).map((date) => ({ date, amount: sumDays(s.daily, date, addDays(date, 1)), partial: date === s.today })),
+    daily: daysBetween(addDays(s.today, -29), w.tomorrow).map(day),
     services,
     envs,
     ecsServices: ecs,
     anomalies:
       s.anomalies.status === "ok"
-        ? { status: "ok", items: [...s.anomalies.items].sort((a, b) => b.impact - a.impact).map((a) => ({ ...a, label: a.service ? serviceLabel(a.service) : "Unattributed", open: !a.end || a.end >= yesterday })) }
+        ? { status: "ok", items: anomalies(true, s.anomalies.items), smaller: anomalies(false, s.anomalies.items) }
         : { status: "unavailable", reason: s.anomalies.reason, fix: fixFor(s.anomalies.code, "anomalies") },
     spikes: spikes(s.daily, s.today, ctx.spikePercent),
     spikePercent: ctx.spikePercent,

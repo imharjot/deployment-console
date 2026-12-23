@@ -8,6 +8,7 @@ import type { ConsoleConfig } from "../console-config.ts";
 import { PROXY_IMAGE, aliasTarget, attribute, envTagDecides, envTagOf, envsFromClusters, inferEdges, parseImageRef, placement, stageWordsOf, workloadGraph, type HostRef, type NodeRef, type SgRule } from "../discover.ts";
 import { clusterSkip, configWarnings, healthcheckProblem, unassignedOf, type DiscoveryWarning } from "../discovery-rules.ts";
 import { simulationTargets, type SampleRow, type SimulationCluster } from "../capability-rules.ts";
+import { serviceLogs, type ServiceLogs, type UnreadLogs } from "../log-targets.ts";
 import { regionalIds } from "../regions.ts";
 import type { EdgeKind, EnvInfo, RawBox, RawCache, RawCluster, RawDb, RawService, TopoEdge, TopoNode } from "../types.ts";
 import { cached } from "./cache.ts";
@@ -35,9 +36,11 @@ const DISCOVERY_STALE_MS = 5 * 60_000;
 export const inRegion = (name: string, region?: string) => (!region || region === homeRegion() ? name : `${name}@${region}`);
 
 // A region other than home that failed to answer is skipped (and reported) for a minute instead of slowing every call.
+// It keeps the clusters it last named: its environments are unreadable then, not gone.
 const RETRY_REGION_MS = 60_000;
-const g = globalThis as { __consoleRegionErrors?: Map<string, { until: number; error: string }> };
+const g = globalThis as { __consoleRegionErrors?: Map<string, { until: number; error: string }>; __consoleRegionClusters?: Map<string, RawCluster[]> };
 const regionErrors = () => (g.__consoleRegionErrors ??= new Map());
+const regionClusters = () => (g.__consoleRegionClusters ??= new Map());
 
 // Every region's ECS clusters, home first. The home region's failure is everyone's (thrown); another region's is noted.
 async function clustersByRegion(): Promise<{ home: string; byRegion: [string, RawCluster[]][] }> {
@@ -47,23 +50,25 @@ async function clustersByRegion(): Promise<{ home: string; byRegion: [string, Ra
       const read = async () => (await cached(`discovery:envs@${region}`, 60_000, async () => (await getCloud(region)).clusters(), { staleMs: DISCOVERY_STALE_MS })).value;
       if (region === home) return [region, await read()];
       const down = regionErrors().get(region);
-      if (down && down.until > Date.now()) return [region, []];
+      const known = () => regionClusters().get(region) ?? [];
+      if (down && down.until > Date.now()) return [region, known()];
       const born = generation();
       try {
         const clusters = await read();
         regionErrors().delete(region);
+        if (generation() === born) regionClusters().set(region, clusters);
         return [region, clusters];
       } catch (e) {
         // Cut off by a switch of the AWS connection: not this region's failure (the new connection reads it afresh).
         if (generation() === born && !isConnectionChanged(e)) regionErrors().set(region, { until: Date.now() + RETRY_REGION_MS, error: errText(e) });
-        return [region, []];
+        return [region, known()];
       }
     }),
   );
   return { home, byRegion };
 }
 
-// Regions other than home whose clusters didn't answer lately (their environments are missing for now).
+// Regions other than home whose clusters didn't answer lately (their environments are the last known ones, or missing).
 export function unreadRegions(): { region: string; error: string }[] {
   return [...regionErrors()].filter(([, x]) => x.until > Date.now()).map(([region, x]) => ({ region, error: x.error }));
 }
@@ -126,7 +131,8 @@ export interface ServiceMeta {
   healthcheckProblem?: string;
   migrations: string[];
   family?: string;
-  logs?: { group: string; prefix?: string; container: string };
+  logs?: ServiceLogs[]; // one per container that logs to CloudWatch, the main one first; undefined: none does
+  unread?: UnreadLogs[]; // the other containers, and why
   ports: number[];
   proxy: boolean; // looks like a reverse proxy (ingress when there is no load balancer)
   self: boolean;
@@ -157,7 +163,7 @@ function serviceMeta(env: EnvInfo, s: RawService, self?: SelfRef): ServiceMeta {
     ...(hcProblem ? { healthcheckProblem: `${tag["console:healthcheck"] !== undefined ? "console:healthcheck tag" : `services.${s.name}.healthcheck`} ${hcProblem}` } : {}),
     migrations: o.migrations ?? split(tag["console:migrations"]) ?? DEFAULT_MIGRATIONS,
     family: td?.family,
-    logs: main?.logGroup ? { group: main.logGroup, prefix: main.logStreamPrefix ? `${main.logStreamPrefix}/${main.name}/` : undefined, container: main.name } : undefined,
+    ...serviceLogs(td?.containers ?? [], main?.name),
     ports: main?.ports ?? td?.ports ?? [],
     proxy: !!img && PROXY_IMAGE.test(img.repository),
     self: tag["console:self"] === "true" || (!!self && ("unknown" in self || (self.cluster === s.cluster && self.family === td?.family))),
@@ -242,6 +248,8 @@ export interface Catalog {
   routes: { host: string; service: string; port?: number }[];
   ingress?: string; // node id: "lb:alb" or "service:<proxy>"
   warnings: string[];
+  at: number; // when its region was read
+  unread: { services?: string; databases?: string; caches?: string }; // why that list couldn't be read: none may be shown although there are some
 }
 
 export interface Inventory {
@@ -304,20 +312,21 @@ async function buildInventory(region: string, home: string): Promise<Inventory> 
   const envs = (await listEnvs()).filter((e) => e.region === region);
   const self = await selfRef();
   const where = region === home ? "" : `${region}: `; // errors outside the home region say which region
-  const read = { databases: true, caches: true };
+  const unread: Catalog["unread"] = {};
+  const unreadServices = new Map<string, string>(); // by environment
   const [perEnv, dbs, caches] = await Promise.all([
     Promise.all(
       envs.map(async (env) => ({
         env,
-        services: await settle(servicesOf(env.cluster, region), [], errors, `${env.id} services`),
+        services: await settle(servicesOf(env.cluster, region).catch((e) => { unreadServices.set(env.id, errText(e)); throw e; }), [], errors, `${env.id} services`),
         hosts:
           env.kind === "compose" ? await settle(cloud.instances([env.host!]), [], errors, `${env.id} box`)
           : env.kind === "ec2" || env.kind === "mixed" ? await settle(cloud.hosts(env.cluster), [], errors, `${env.id} hosts`)
           : [],
       })),
     ),
-    settle(cloud.databases().catch((e) => { read.databases = false; throw e; }), [], errors, `${where}RDS`),
-    settle(cloud.caches().catch((e) => { read.caches = false; throw e; }), [], errors, `${where}ElastiCache`),
+    settle(cloud.databases().catch((e) => { unread.databases = errText(e); throw e; }), [], errors, `${where}RDS`),
+    settle(cloud.caches().catch((e) => { unread.caches = errText(e); throw e; }), [], errors, `${where}ElastiCache`),
   ]);
 
   // Security groups referenced anywhere, and each env's VPCs.
@@ -369,6 +378,7 @@ async function buildInventory(region: string, home: string): Promise<Inventory> 
   const dbOwner = new Map(dbs.map((d) => [d.id, owner(`database:${d.id}`, d)]));
   const cacheOwner = new Map(caches.map((c) => [c.id, owner(`cache:${c.id}`, { id: c.id, tags: {} })]));
 
+  const at = Date.now();
   const catalogs = new Map<string, Catalog>();
   for (const d of drafts) {
     const mine = { databases: dbs.filter((x) => dbOwner.get(x.id) === d.env.id), caches: caches.filter((x) => cacheOwner.get(x.id) === d.env.id) };
@@ -407,14 +417,14 @@ async function buildInventory(region: string, home: string): Promise<Inventory> 
       // An invalid health-check URL is reported even on hidden services: it is a tag someone can set.
       if (m.healthcheckProblem) warnings.push(`${name}: ${m.healthcheckProblem} — not probed`);
       if (m.hidden) continue;
-      if (!m.logs) warnings.push(`${name}: no awslogs log configuration on its main container — logs unavailable`);
+      for (const u of m.unread ?? []) warnings.push(`${name}: the logs of container ${u.container} are unavailable, ${u.why}`);
       if (!m.infra && !m.repo) warnings.push(`${name}: no GitHub repo — tag the service console:repo=owner/name (or set services.${name}.repo)`);
     }
-    catalogs.set(d.env.id, { env: d.env, meta: d.meta, hosts: d.hosts, ...mine, edges, externals, routes: pinned?.routes ?? [], ingress, warnings });
+    catalogs.set(d.env.id, { env: d.env, meta: d.meta, hosts: d.hosts, ...mine, edges, externals, routes: pinned?.routes ?? [], ingress, warnings, at, unread: { ...unread, services: unreadServices.get(d.env.id) } });
   }
   const ids = new Set(catalogs.keys());
   return {
-    at: Date.now(),
+    at,
     catalogs,
     // A database whose tag names an environment with no ECS cluster (or "shared") isn't waiting for a tag: the cloud map
     // places it, so it isn't listed as unattributed.
@@ -422,8 +432,8 @@ async function buildInventory(region: string, home: string): Promise<Inventory> 
     errors,
     seen: {
       [region]: {
-        ...(read.databases ? { databases: dbs.map((x) => x.id) } : {}),
-        ...(read.caches ? { caches: [...new Set(caches.flatMap((x) => [x.id, ...(x.memberClusters ?? [])]))] } : {}),
+        ...(!unread.databases ? { databases: dbs.map((x) => x.id) } : {}),
+        ...(!unread.caches ? { caches: [...new Set(caches.flatMap((x) => [x.id, ...(x.memberClusters ?? [])]))] } : {}),
       },
     },
   };

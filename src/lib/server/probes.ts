@@ -7,7 +7,9 @@
 //
 // The failure counter lives on globalThis (F30): the sampler (instrumentation bundle) and the routes load separate
 // copies of this module, and with a counter each they disagreed — a route's failure plus a sampler's failure never
-// added up, and a success seen by one never reset the other. A count older than 60 s starts again from zero.
+// added up, and a success seen by one never reset the other. One failure is forgotten after 60 s: an open page asks every
+// 10 s. A URL that is known to fail stays so until it passes, however long ago that was. The background sync comes by only
+// every few minutes, so it asks a second time itself (`confirm`).
 import { LIMITS } from "../config.ts";
 import { safeFetch } from "../plugins/http.ts";
 import type { ProbeResult } from "../types.ts";
@@ -27,7 +29,7 @@ function count(url: string, pass: boolean): number {
     return 0;
   }
   const prev = failures.get(url);
-  const n = prev && now - prev.at <= PROBE_FAILURE_TTL_MS ? prev.n + 1 : 1;
+  const n = prev && (prev.n >= LIMITS.probeFailuresToFail || now - prev.at <= PROBE_FAILURE_TTL_MS) ? prev.n + 1 : 1;
   failures.set(url, { n, at: now });
   if (failures.size > 5_000) for (const [k, v] of failures) if (now - v.at > PROBE_FAILURE_TTL_MS) failures.delete(k);
   return n;
@@ -63,4 +65,12 @@ async function once(url: string): Promise<ProbeResult> {
   }
 }
 
-export const probe = (url: string) => cached(`probe:${url}`, 10_000, () => once(url)).then((r) => r.value);
+const CONFIRM_AFTER_MS = 2_000;
+
+export const probe = (url: string, confirm = false) =>
+  cached(`probe:${url}`, 10_000, async () => {
+    const first = await once(url);
+    if (first.pass || !confirm || first.consecutiveFailures >= LIMITS.probeFailuresToFail) return first;
+    await new Promise((r) => setTimeout(r, CONFIRM_AFTER_MS));
+    return once(url);
+  }).then((r) => r.value);

@@ -1,7 +1,8 @@
 // Settings sections, grouped the way people look for them: this device and me, the cloud the console reads, the
 // team, and where notifications go. The layout draws the side navigation and each section's header from this list;
-// the overview page draws its cards from it. Pages still enforce their own role.
-import { Cloud, LayoutGrid, Palette, Plug, PlugZap, ShieldCheck, UserRound, Users, type LucideIcon } from "lucide-react";
+// the overview page draws its rows from it. Pages still enforce their own role. Automation has pages of its own, outside
+// /settings: they are listed so that everyone finds them, also those whose menu doesn't have the entry.
+import { Bot, Cloud, LayoutGrid, Palette, Plug, PlugZap, ShieldCheck, Sparkles, UserRound, Users, type LucideIcon } from "lucide-react";
 import { ROLES, type Role } from "@/lib/rbac";
 
 export interface SettingsSection {
@@ -10,16 +11,15 @@ export interface SettingsSection {
   icon: LucideIcon;
   description: string;
   role?: Role; // the least role that can use it (shown as a lock for everyone below)
-  hue: string; // its identity hue (globals.css --hue-*), on its icon in the nav, header and overview card
 }
 
 export const SETTINGS_GROUPS: { label: string; items: SettingsSection[] }[] = [
   {
     label: "General",
     items: [
-      { href: "/settings", label: "Overview", icon: LayoutGrid, hue: "hue-slate", description: "Every setting at a glance, with what needs attention." },
-      { href: "/settings/interface", label: "Interface", icon: Palette, hue: "hue-pink", description: "Theme, motion and performance on this device." },
-      { href: "/settings/account", label: "Your account", icon: UserRound, hue: "hue-indigo", description: "Your profile, password and signed-in devices." },
+      { href: "/settings", label: "Overview", icon: LayoutGrid, description: "Every setting at a glance, with what needs attention." },
+      { href: "/settings/interface", label: "Interface", icon: Palette, description: "Theme, motion, performance and time zone on this device." },
+      { href: "/settings/account", label: "Your account", icon: UserRound, description: "Your profile, password and signed-in devices." },
     ],
   },
   {
@@ -29,17 +29,16 @@ export const SETTINGS_GROUPS: { label: string; items: SettingsSection[] }[] = [
         href: "/settings/aws",
         label: "AWS connection",
         icon: PlugZap,
-        hue: "hue-cyan",
         description: "The simulated account or yours: how the console signs in to AWS, its home region and the regions it reads. Switches without a restart.",
         role: "admin",
       },
-      { href: "/settings/environments", label: "Environments", icon: Cloud, hue: "hue-blue", description: "What discovery found: clusters and compose boxes, their services, databases and connections." },
-      { href: "/settings/permissions", label: "AWS permissions", icon: ShieldCheck, hue: "hue-orange", description: "What the console's AWS identity can read and change, and the IAM policy that grants the rest.", role: "operator" },
+      { href: "/settings/environments", label: "Environments", icon: Cloud, description: "What discovery found: clusters and compose boxes, their services, databases and connections." },
+      { href: "/settings/permissions", label: "AWS permissions", icon: ShieldCheck, description: "What the console's AWS identity can read and change, and the IAM policy that grants the rest.", role: "operator" },
     ],
   },
   {
     label: "Team",
-    items: [{ href: "/settings/users", label: "Users & roles", icon: Users, hue: "hue-violet", description: "Who can sign in and what they can do. Changes apply on their next request.", role: "admin" }],
+    items: [{ href: "/settings/users", label: "Users & roles", icon: Users, description: "Who can sign in and what they can do. Changes apply on their next request.", role: "admin" }],
   },
   {
     label: "Notifications",
@@ -48,8 +47,15 @@ export const SETTINGS_GROUPS: { label: string; items: SettingsSection[] }[] = [
         href: "/settings/integrations",
         label: "Integrations",
         icon: Plug,
-        hue: "hue-teal", description: "Alerts to chat when services go down or CI fails, and tickets from panels, log lines and CI runs. Credentials are encrypted at rest and never shown again.",
+        description: "Alerts to chat when services go down or CI fails, and tickets from panels, log lines and CI runs. Credentials are encrypted at rest and never shown again.",
       },
+    ],
+  },
+  {
+    label: "Automation",
+    items: [
+      { href: "/automation", label: "Agents & approvals", icon: Bot, description: "What agents asked for, their runs, workflows, API tokens and operations." },
+      { href: "/assistant", label: "Questions", icon: Sparkles, description: "What you asked the assistant, and what it found." },
     ],
   },
 ];

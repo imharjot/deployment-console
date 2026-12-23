@@ -9,7 +9,8 @@ import { inventoryPayload } from "@/lib/server/inventory";
 // Hidden and generic rows are sent slim (`slim: true`, no props — the detail call loads them). The response carries a
 // weak ETag per build (and per phase, and per note counts): a poll with If-None-Match gets 304 and no body (CC-17, F51).
 // `private, no-cache` lets the browser keep the last copy and revalidate it every time; nothing here is secret.
-const HEADERS = { "Cache-Control": "private, no-cache", Vary: "Cookie, Authorization" };
+// The ETag is weak because the same build is served gzipped or plain (handle() decides; both vary on Accept-Encoding).
+const HEADERS = { "Cache-Control": "private, no-cache", Vary: "Cookie, Authorization, Accept-Encoding" };
 
 export const GET = handle(async (req) => {
   const user = userOf(req);

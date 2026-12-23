@@ -1,9 +1,11 @@
 import { envOf, handle, json, userOf } from "@/lib/server/http";
 import { observability } from "@/lib/server/observe";
+import { metricRange } from "@/lib/server/resource-metrics";
 
-// ?minutes= is snapped to 60, 360, 1440 or 10080 (one cache key per window). The answer carries `freshness`.
+// The window: ?range=6h, ?from= and ?to=, or ?minutes=, up to 30 days, an hour without any. The answer carries the `window`
+// it was read for (whole buckets) and its `freshness`.
 export const GET = handle(async (req) => {
   userOf(req);
   const q = req.nextUrl.searchParams;
-  return json(await observability(envOf(q.get("env")), Number(q.get("minutes") ?? 60)));
+  return json(await observability(envOf(q.get("env")), metricRange(q, 60)));
 });

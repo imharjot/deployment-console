@@ -3,7 +3,7 @@ import path from "node:path";
 import { Marked, type Tokens } from "marked";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ALL_PAGES } from "../nav";
+import { ALL_PAGES, docHref } from "../nav";
 
 // Docs are the markdown files in /docs, rendered at build time (no runtime file access, works in standalone builds).
 export const dynamic = "force-static";
@@ -45,10 +45,8 @@ async function render(slug: string) {
       },
       link({ href, tokens }) {
         const text = this.parser.parseInline(tokens);
-        // "discovery.md#tags" → "/docs/discovery#tags" so the same links work on GitHub and in the app.
-        const local = /^(?!https?:|mailto:|#)([\w-]+)\.md(#.*)?$/.exec(href ?? "");
-        const to = local ? `/docs/${local[1] === "index" ? "" : local[1]}${local[2] ?? ""}` : href;
-        const ext = /^https?:/.test(href ?? "");
+        const to = docHref(href ?? "");
+        const ext = /^https?:/.test(to);
         return `<a href="${to}"${ext ? ' target="_blank" rel="noreferrer"' : ""}>${text}</a>`;
       },
     },

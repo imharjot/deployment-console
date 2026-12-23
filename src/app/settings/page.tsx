@@ -1,15 +1,14 @@
 "use client";
-// Settings → Overview: one card per section with a live line about its state, so nothing has to be hunted for.
+// Settings → Overview: one row per section with a live line about its state, so nothing has to be hunted for.
 // Reads only what other pages already poll (SWR shares the requests); admin-only data is asked for by admins only.
-import { ArrowRight, Lock } from "lucide-react";
+import { ChevronRight, Lock } from "lucide-react";
 import Link from "next/link";
 import useSWR from "swr";
-import { useTheme } from "@/components/shell";
 import type { IntegrationList } from "@/components/ticket-button";
-import { hue } from "@/components/hue";
 import { cx } from "@/components/ui";
 import { ROLE_INFO, displayName, useMe } from "@/components/user-menu";
 import { useCapability, useEnvList } from "@/lib/client/env";
+import { useTheme } from "@/lib/client/theme";
 import { usePerfChoice } from "@/lib/client/perf";
 import type { ConnectionView } from "@/lib/connection-rules";
 import { SETTINGS_SECTIONS, lockedFor, type SettingsSection } from "./sections";
@@ -42,41 +41,42 @@ export default function SettingsOverview() {
     "/settings/environments": envs ? { text: envs.length ? `${envs.length} environment${envs.length === 1 ? "" : "s"} · ${envs.map((e) => e.label).join(", ")}` : "No environments discovered yet", tone: envs.length ? "ok" : "warn" } : undefined,
     "/settings/permissions": cap ? (cap.readOnly ? { text: "Read-only identity: changes stay disabled", tone: "warn" } : cap.denied.length ? { text: `${cap.denied.length} action${cap.denied.length === 1 ? "" : "s"} denied or likely denied`, tone: "warn" } : { text: "Actions allowed", tone: "ok" }) : undefined,
     "/settings/users": users ? { text: `${users.length} user${users.length === 1 ? "" : "s"}`, tone: "muted" } : undefined,
+    "/automation": { text: "Approvals, runs, workflows, tokens", tone: "muted" },
+    "/assistant": { text: "Your questions and the answers", tone: "muted" },
     "/settings/integrations": integrations ? { text: enabled ? `${enabled} enabled of ${integrations.integrations.length}` : "None enabled yet", tone: enabled ? "ok" : "muted" } : undefined,
   };
 
   return (
-    <div className="stagger grid gap-3 sm:grid-cols-2 2xl:grid-cols-3">
+    <ul className="grid grid-cols-1 divide-y divide-line overflow-hidden rounded-2xl border border-line bg-panel shadow-card">
       {SETTINGS_SECTIONS.filter((s) => s.href !== "/settings").map((s) => (
-        <SectionCard key={s.href} s={s} status={status[s.href]} locked={lockedFor(s, role)} />
+        <SectionRow key={s.href} s={s} status={status[s.href]} locked={lockedFor(s, role)} />
       ))}
-    </div>
+    </ul>
   );
 }
 
-function SectionCard({ s, status, locked }: { s: SettingsSection; status?: Status; locked: boolean }) {
+function SectionRow({ s, status, locked }: { s: SettingsSection; status?: Status; locked: boolean }) {
   return (
-    <Link href={s.href} className="press lift group flex min-h-[168px] flex-col gap-3 rounded-2xl border border-line bg-panel p-5 shadow-card [--press-scale:0.985]">
-      <div className="flex items-center gap-3">
-        <span className="hue-chip grid size-10 flex-none place-items-center rounded-xl" style={hue(s.hue)}>
-          <s.icon className="size-[18px]" />
-        </span>
-        <span className="text-[16px] font-semibold">{s.label}</span>
-        {locked ? <Lock className="ml-auto size-4 text-fg-3" aria-label={`${s.role}s only`} /> : <ArrowRight className="ml-auto size-4 -translate-x-1 text-fg-3 opacity-0 transition-[opacity,translate] duration-200 group-hover:translate-x-0 group-hover:opacity-100" />}
-      </div>
-      <p className="text-[14px] leading-relaxed text-fg-2">{s.description}</p>
-      <div className="mt-auto flex items-center gap-2 text-[13px]">
-        {locked ? (
-          <span className="text-fg-3">{s.role === "admin" ? "Admins" : "Operators and admins"} only</span>
-        ) : status ? (
-          <>
-            <span className={cx("size-1.5 flex-none rounded-full", status.tone === "ok" ? "bg-up" : status.tone === "warn" ? "bg-degraded" : "bg-fg-3")} />
-            <span className={cx("truncate", status.tone === "warn" ? "text-degraded" : "text-fg-2")}>{status.text}</span>
-          </>
-        ) : (
-          <span className="h-3.5 w-32 rounded bg-panel-2" />
-        )}
-      </div>
-    </Link>
+    <li>
+      <Link href={s.href} className="flex min-h-16 items-center gap-3 px-4 py-3 transition-colors duration-150 hover:bg-panel-2 focus-visible:outline-offset-[-2px] sm:px-5">
+        <s.icon className="size-[18px] flex-none text-fg-3" strokeWidth={1.75} />
+        <div className="min-w-0 flex-1 sm:flex sm:items-center sm:justify-between sm:gap-6">
+          <div className="flex-none text-[14.5px] font-medium">{s.label}</div>
+          <div className="mt-0.5 flex min-w-0 items-center gap-2 text-[13px] sm:mt-0">
+            {locked ? (
+              <span className="text-fg-3">{s.role === "admin" ? "Admins" : "Operators and admins"} only</span>
+            ) : status ? (
+              <>
+                {status.tone !== "muted" && <span className={cx("size-1.5 flex-none rounded-full", status.tone === "warn" ? "bg-degraded" : "bg-up")} />}
+                <span className={cx("truncate", status.tone === "warn" ? "text-degraded" : "text-fg-2")}>{status.text}</span>
+              </>
+            ) : (
+              <span className="h-3.5 w-32 rounded bg-panel-2" />
+            )}
+          </div>
+        </div>
+        {locked ? <Lock className="size-4 flex-none text-fg-3" aria-label={`${s.role}s only`} /> : <ChevronRight className="size-4 flex-none text-fg-3" aria-hidden />}
+      </Link>
+    </li>
   );
 }

@@ -1,9 +1,11 @@
-import { envOf, handle, json, userOf } from "@/lib/server/http";
-import { logTail, servicesParam } from "@/lib/server/logs";
+// Live: without a cursor the newest lines (with `older` to go back), with one what came since. Ask every 2 seconds; the
+// reads of CloudWatch are shared by everyone who follows a service.
+import { handle, json, userOf } from "@/lib/server/http";
+import { logTail } from "@/lib/server/logs";
+import { limitOf, scopeOf } from "../ask";
 
 export const GET = handle(async (req) => {
   userOf(req);
   const q = req.nextUrl.searchParams;
-  const env = envOf(q.get("env"));
-  return json(await logTail(await servicesParam(env, q.get("services") ?? q.get("service")), q.get("cursor"), Number(q.get("limit"))));
+  return json(await logTail(await scopeOf(q), q.get("cursor"), limitOf(q)));
 });

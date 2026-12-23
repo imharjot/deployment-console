@@ -176,7 +176,7 @@ function Permissions() {
                     <h3 id={`grp-${g.c}`} className="text-[15px] font-semibold text-fg">
                       {CATEGORY_LABEL[g.c]} <span className="font-normal text-fg-3">· {g.list.length}</span>
                     </h3>
-                    <div className="stagger grid gap-3 xl:grid-cols-2">
+                    <div className="grid gap-3 xl:grid-cols-2">
                       {g.list.map((p) => (
                         <ProviderCard key={p.id} p={p} status={status.get(p.id)} counts={counts.get(p.id)} write={writeCap[p.id]} multiRegion={multiRegion} off={!runsByConfig(p.id, config)} />
                       ))}

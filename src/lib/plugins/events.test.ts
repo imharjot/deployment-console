@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ciFailedEvent, createDeduper, eventKey, matches, newFailures, parseSubscription, route, type ConsoleEvent, type Subscription } from "./events.ts";
+import { ciFailedEvent, createGate, eventKey, matches, newFailures, parseSubscription, route, type ConsoleEvent, type Subscription } from "./events.ts";
 
 const svc = (type: "service.down" | "service.recovered", env = "staging", prot = false, at = 1): ConsoleEvent => ({
   type, at, url: "u", env, envLabel: env, protected: prot, key: "service:api", name: "api", state: type === "service.down" ? "DOWN" : "UP", previous: type === "service.down" ? "UP" : "DOWN", reasons: [],
@@ -38,13 +38,59 @@ test("route: only enabled, notify-capable, subscribed integrations", () => {
 });
 
 test("dedupe: same key per integration suppressed for the window, independent across integrations", () => {
-  const ok = createDeduper(60_000);
-  const k = eventKey(svc("service.down"));
-  assert.equal(ok("slack", k, 0), true);
-  assert.equal(ok("slack", k, 30_000), false); // flapping back down within a minute
-  assert.equal(ok("hook", k, 30_000), true);
-  assert.equal(ok("slack", eventKey(svc("service.recovered")), 30_000), true); // different news
-  assert.equal(ok("slack", k, 60_000), true); // window elapsed
+  const ask = createGate(60_000);
+  const run = { ...ci("staging"), runId: 9 } as ConsoleEvent;
+  assert.equal(ask("slack", run, 0), 0);
+  assert.equal(ask("slack", run, 30_000), undefined); // a watcher that fires twice
+  assert.equal(ask("hook", run, 30_000), 0);
+  assert.equal(ask("slack", svc("service.down"), 30_000), 0); // different news
+  assert.equal(ask("slack", run, 60_000), 0); // window elapsed
+});
+
+test("a state that comes back within the minute waits for its end; the last message always matches the state", () => {
+  const [down, up] = [svc("service.down"), svc("service.recovered")];
+  const ask = createGate(60_000);
+  assert.deepEqual([ask("slack", down, 0), ask("slack", down, 5_000), ask("slack", up, 20_000)], [0, undefined, 0], "said once, then the recovery");
+  assert.equal(ask("slack", down, 40_000), 20_000, "down again: at the end of the minute");
+  assert.equal(ask("slack", down, 45_000), undefined, "one of them waits already");
+  assert.equal(ask("slack", down, 60_000, true), 0, "still down then: said");
+  // It flaps on and ends as the last message says: nothing more.
+  assert.equal(ask("slack", up, 70_000), 10_000);
+  assert.equal(ask("slack", down, 75_000), undefined);
+  assert.equal(ask("slack", down, 80_000, true), undefined);
+  assert.equal(ask("slack", up, 200_000), 0);
+  assert.equal(ask("slack", svc("service.down", "production"), 200_000), 0, "another environment's");
+});
+
+test("one open incident is said once per level, however often the state changes, and again only after a recovery was said", () => {
+  const [down, degraded, up] = [svc("service.down"), { ...svc("service.down"), type: "service.degraded" } as ConsoleEvent, svc("service.recovered")];
+  const M = 60_000;
+  const [reachedDown, reachedDegraded] = [{ type: "service.down", heard: true }, { type: "service.degraded", heard: true }] as const;
+  const ask = createGate(M);
+  assert.equal(ask("slack", degraded, 0), 0, "it opens");
+  assert.equal(ask("slack", down, 10_000, false, reachedDegraded), 0, "it got worse");
+  assert.equal(ask("slack", degraded, 5 * M, false, reachedDown), undefined, "a crash loop goes back and forth");
+  assert.equal(ask("slack", down, 10 * M, false, reachedDown), undefined);
+  assert.equal(ask("slack", up, 15 * M, false, reachedDown), 0);
+  assert.equal(ask("slack", down, 20 * M), 0, "the next incident");
+  assert.equal(ask("slack", down, 30 * M), 0, "one after a stop on purpose, which nobody was told about");
+  // A recovery that had to wait for the end of its minute, and down once more in what is still the same incident.
+  assert.equal(ask("slack", up, 31 * M, false, reachedDown), 0);
+  assert.equal(ask("slack", down, 31 * M, false), 0);
+  assert.equal(ask("slack", up, 31.5 * M, false, reachedDown), 0.5 * M);
+  assert.equal(ask("slack", up, 32 * M, true), 0);
+  assert.equal(ask("slack", down, 33 * M, false, reachedDown), 0, "the channel believes that it is fine");
+});
+
+test("a recovery is only said to who was told of the problem; after a restart, to who would have been", () => {
+  const [down, up] = [svc("service.down"), svc("service.recovered")];
+  assert.equal(createGate()("slack", up, 0, false, { type: "service.degraded", heard: false }), undefined, "it was degraded, which this one doesn't get");
+  assert.equal(createGate()("slack", up, 0, false, { type: "service.down", heard: true }), 0);
+  assert.equal(createGate()("slack", down, 0, false, { type: "service.down", heard: true }), undefined, "still open after a restart: said before it");
+  assert.equal(createGate()("slack", down, 0, false, { type: "service.degraded", heard: false }), 0, "the first it hears of it");
+  const ask = createGate();
+  assert.deepEqual([ask("slack", down, 0), ask("slack", up, 10, false, { type: "service.down", heard: true })], [0, 0]);
+  assert.equal(ask("slack", up, 600_000, false, { type: "service.degraded", heard: false }), undefined, "the last it heard was a recovery");
 });
 
 test("event keys: service transitions share a key across time; actions and CI attempts don't collide", () => {

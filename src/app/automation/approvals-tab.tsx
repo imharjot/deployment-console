@@ -66,8 +66,8 @@ export function ApprovalsTab() {
           ) : waiting.length ? (
             <ul className="space-y-3">
               <AnimatePresence initial={false}>
-                {waiting.map((a, i) => (
-                  <Row key={a.id} index={i}>
+                {waiting.map((a) => (
+                  <Row key={a.id}>
                     <PendingCard a={a} />
                   </Row>
                 ))}
@@ -231,7 +231,7 @@ function TokenPendingCard({ a }: { a: ApprovalView }) {
 }
 
 const historyColumns: Column<ApprovalView>[] = [
-  { key: "when", header: "Requested", slot: "meta", className: "whitespace-nowrap text-fg-2", cell: (a) => <span title={stamp(a.createdAt)}><TimeAgo at={a.createdAt} /></span> },
+  { key: "when", header: "Requested", slot: "meta", className: "whitespace-nowrap text-fg-2", cell: (a) => <TimeAgo at={a.createdAt} /> },
   {
     key: "what",
     header: "Request",
@@ -303,7 +303,7 @@ function AgentPendingCard({ a }: { a: ApprovalView }) {
   const toast = useToast();
   const { mutate } = useSWRConfig();
   const runId = a.run!.id;
-  const { data: run } = useSWR<RunDetail>(runKey(runId), fetchRun, { refreshInterval: 30_000, shouldRetryOnError: false });
+  const { data: run } = useSWR<RunDetail>(runKey(runId), fetchRun, { refreshInterval: 30_000 });
   const envLabel = useEnvInfo(a.env ?? "")?.label ?? a.env ?? undefined;
   const found = run?.proposals?.find((p) => p.approvalId === a.id || (!!a.run?.grantId && p.grantId === a.run.grantId));
   // Without the runs API (or before the run is read), the request itself still says what it would change.

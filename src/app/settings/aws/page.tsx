@@ -10,7 +10,6 @@ import Link from "next/link";
 import { useMemo, useState, type ReactNode } from "react";
 import useSWR, { mutate } from "swr";
 import { useConfirm } from "@/components/confirm";
-import { hue } from "@/components/hue";
 import { useToast } from "@/components/toast";
 import { Button, CopyButton, Empty, PasswordInput, Segmented, Skeleton, TimeAgo, cx } from "@/components/ui";
 import { ROLE_INFO, useMe } from "@/components/user-menu";
@@ -169,11 +168,11 @@ function Editor({ view }: { view: ConnectionView }) {
   }
 
   return (
-    <div className="stagger max-w-3xl space-y-4">
+    <div className="max-w-3xl space-y-4">
       <Current view={view} />
 
       <section className="rounded-2xl border border-line bg-panel p-5 shadow-card">
-        <Head icon={<Cloud className="size-[18px]" />} tone="hue-blue" title="Account">
+        <Head icon={<Cloud className="size-[18px]" />} title="Account">
           {lockHint(locked.source, "What the console shows and acts on.")}
         </Head>
         {locked.source ? (
@@ -193,7 +192,7 @@ function Editor({ view }: { view: ConnectionView }) {
       {form.source === "aws" && (
         <>
           <section className="rounded-2xl border border-line bg-panel p-5 shadow-card">
-            <Head icon={<KeyRound className="size-[18px]" />} tone="hue-indigo" title="How it signs in to AWS">
+            <Head icon={<KeyRound className="size-[18px]" />} title="How it signs in to AWS">
               {lockHint(locked.signIn, <>Pick the one that fits where the console runs. Its database never holds AWS keys. <Link href="/docs/connect-aws" className="text-accent hover:underline">Connect AWS</Link> has the details.</>)}
             </Head>
             {locked.signIn ? (
@@ -283,7 +282,7 @@ function Editor({ view }: { view: ConnectionView }) {
           </section>
 
           <section className="rounded-2xl border border-line bg-panel p-5 shadow-card">
-            <Head icon={<MapPin className="size-[18px]" />} tone="hue-teal" title="Regions">
+            <Head icon={<MapPin className="size-[18px]" />} title="Regions">
               Environments are your ECS clusters in the home region (and the other regions read). Test the connection to see where they are.
             </Head>
             <div className="mt-4 grid gap-4 sm:grid-cols-2">
@@ -373,7 +372,7 @@ function Current({ view }: { view: ConnectionView }) {
   return (
     <section className="rounded-2xl border border-line bg-panel p-5 shadow-card">
       <div className="flex items-start gap-3.5">
-        <span className="hue-chip grid size-10 flex-none place-items-center rounded-xl" style={hue(aws ? "hue-orange" : "hue-slate")}>
+        <span className="grid size-10 flex-none place-items-center rounded-xl border border-line bg-panel-2 text-fg-2">
           {aws ? <Cloud className="size-[18px]" /> : <FlaskConical className="size-[18px]" />}
         </span>
         <div className="min-w-0 flex-1">
@@ -447,10 +446,10 @@ function lockHint(lockedBy: string | undefined, hint: ReactNode): ReactNode {
   );
 }
 
-function Head({ icon, tone, title, children }: { icon: ReactNode; tone: string; title: string; children: ReactNode }) {
+function Head({ icon, title, children }: { icon: ReactNode; title: string; children: ReactNode }) {
   return (
     <div className="flex min-w-0 gap-3.5">
-      <span className="hue-chip grid size-10 flex-none place-items-center rounded-xl" style={hue(tone)}>
+      <span className="grid size-10 flex-none place-items-center rounded-xl border border-line bg-panel-2 text-fg-2">
         {icon}
       </span>
       <div className="min-w-0">

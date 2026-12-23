@@ -76,8 +76,8 @@ export default async function agentsSmoke({ get, post, call, check, BASE }) {
   const text = await sse(`/api/events?after=0&run=${encodeURIComponent(t.json?.runId ?? "")}`);
   check("events: ?after= replays a run's persisted events with ids (its run states and approvals)", /^id: \d+$/m.test(text) && /event: approval/.test(text) && /event: run/.test(text) && /event: replayed/.test(text), `${(text.match(/^id: /gm) ?? []).length} events`);
   // The stop and the switch are audited (intent first, then the result) and go out as people-only action events.
-  const audit = (await get("/api/audit?limit=200")).json;
-  const rows = Array.isArray(audit) ? audit.filter((e) => e.target === "agents") : [];
+  const audit = (await get("/api/audit?limit=200")).json.rows.flatMap((o) => o.entries);
+  const rows = audit.filter((e) => e.target === "agents");
   check(
     "agents: the stop and the switch are audited, intent then result",
     ["agents.emergency_stop", "agents.emergency_stop_lifted", "agents.disable", "agents.enable"].every((a) => rows.some((e) => e.action === a && e.phase === "intent") && rows.some((e) => e.action === a && e.result === "ok")),

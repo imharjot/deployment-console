@@ -58,8 +58,8 @@ export default function IntegrationsPage() {
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">{Array.from({ length: 6 }, (_, i) => <Skeleton key={i} className="h-44 rounded-2xl" />)}</div>
       ) : (
         <div className="grid gap-4 sm:grid-cols-2 2xl:grid-cols-3">
-          {data?.integrations.map((it, i) => (
-            <Card key={it.id} it={it} index={i} admin={!!data.admin} onConfigure={() => setOpen(it.id)} />
+          {data?.integrations.map((it) => (
+            <Card key={it.id} it={it} admin={!!data.admin} onConfigure={() => setOpen(it.id)} />
           ))}
         </div>
       )}
@@ -82,15 +82,10 @@ function Status({ it }: { it: IntegrationView }) {
   );
 }
 
-function Card({ it, index, admin, onConfigure }: { it: IntegrationView; index: number; admin: boolean; onConfigure(): void }) {
+function Card({ it, admin, onConfigure }: { it: IntegrationView; admin: boolean; onConfigure(): void }) {
   const notify = it.capabilities.includes("notify");
   return (
-    <motion.article
-      initial={{ opacity: 0, scale: 0.98 }}
-      animate={{ opacity: 1, scale: 1 }}
-      transition={{ duration: 0.22, delay: index * 0.03 }}
-      className="flex min-w-0 flex-col rounded-2xl border border-line bg-panel p-4 shadow-card"
-    >
+    <article className="flex min-w-0 flex-col rounded-2xl border border-line bg-panel p-4 shadow-card">
       <div className="flex items-start gap-3">
         <div className={cx("grid size-10 flex-none place-items-center rounded-xl border bg-panel-2", it.enabled ? "border-line-strong text-fg" : "border-line text-fg-3")}>
           <IntegrationIcon name={it.icon} className="size-5" />
@@ -134,7 +129,7 @@ function Card({ it, index, admin, onConfigure }: { it: IntegrationView; index: n
           </Button>
         )}
       </div>
-    </motion.article>
+    </article>
   );
 }
 

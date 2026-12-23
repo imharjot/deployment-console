@@ -1,7 +1,7 @@
 // Notes on resources — the pure half: input validation, search patterns, safe rendering (plain text plus http(s)
 // links, nothing else interpreted) and where a note's resource opens. Shared by the server (src/lib/server/notes.ts),
 // the operations, the UI (src/components/notes.tsx, /notes) and the tests, so browser and server agree on what is valid.
-import { keys, type Note } from "./inventory/types.ts";
+import { keys, overviewKey, type Note } from "./inventory/types.ts";
 
 export const NOTE_LIMITS = {
   body: 10_000, // characters after trimming (UTF-16 units, like a textarea's maxLength)
@@ -297,22 +297,10 @@ export function ecsNoteTarget(
   }
 }
 
-// Resources the ECS overview shows open there (its `r` parameter); everything else on the cloud map.
-const OVERVIEW: [RegExp, (m: RegExpExecArray) => string][] = [
-  [/^ecs:service\/[^/]+\/(.+)$/, (m) => `service:${m[1]}`],
-  [/^elb:.+$/, () => "loadbalancer:alb"],
-  [/^rds:(.+)$/, (m) => `database:${m[1]}`],
-  [/^elasticache:(.+)$/, (m) => `cache:${m[1]}`],
-  [/^ec2:(.+)$/, (m) => `box:${m[1]}`],
-];
-
 export const mapHref = (key: string) => `/map?r=${encodeURIComponent(key)}`;
 
+// A note opens on the environment's overview when that shows the resource, and on the cloud map otherwise.
 export function resourceHref(n: Pick<Note, "key" | "env">): string {
-  if (n.env)
-    for (const [re, view] of OVERVIEW) {
-      const m = re.exec(n.key);
-      if (m) return `/?env=${encodeURIComponent(n.env)}&r=${encodeURIComponent(view(m))}`;
-    }
-  return mapHref(n.key);
+  const r = n.env ? overviewKey(n.key) : undefined;
+  return r ? `/?env=${encodeURIComponent(n.env!)}&r=${encodeURIComponent(r)}` : mapHref(n.key);
 }

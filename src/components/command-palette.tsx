@@ -1,47 +1,45 @@
 "use client";
-// ⌘K: pages, environments, every ECS resource and everything on the cloud map, saved views and dashboards, plus
-// "Save this view". An ARIA combobox (F21): focus stays in the field, the highlighted option is announced through
-// aria-activedescendant and scrolled into view; options are not buttons (no nested tab stops).
+// ⌘K: pages, settings sections, automation tabs, environments, every ECS resource and everything on the cloud map, saved
+// views and dashboards, what can be done to a service (it opens the usual confirmation; nothing runs from here), plus
+// "Save this view". Going somewhere is only following a link: the URL says what the page shows. An ARIA combobox:
+// focus stays in the field, the highlighted option is announced through aria-activedescendant and scrolled into view;
+// options are not buttons (no nested tab stops).
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowRight, Bookmark, LayoutDashboard, Search, Siren } from "lucide-react";
-import { useRouter } from "next/navigation";
+import { ArrowRight, Bookmark, LayoutDashboard, Search, Zap } from "lucide-react";
 import { createElement, useEffect, useMemo, useRef, useState } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import { postJson } from "@/lib/client/api";
 import { SAVED_VIEWS_KEY, useDashboards, useEnv, useEnvList, useSavedViews } from "@/lib/client/env";
 import { savedViewHref } from "@/lib/client/format";
 import { readRegionFilter, useRegions } from "@/lib/client/region";
+import { useTheme } from "@/lib/client/theme";
+import { useLeavingRouter } from "@/lib/client/unsaved";
 import { categoryOf, kindLabelOf, type InventoryView } from "@/lib/inventory/types";
-import type { EnvName, ResourceKind, State } from "@/lib/types";
+import { useShownPath } from "@/lib/client/shown-page";
+import { PAGES, pageOf } from "@/lib/nav";
+import { searchPalette, type PaletteEntry } from "@/lib/palette";
+import type { ActionName, ActionSpec, EnvName, ResourceKind, State } from "@/lib/types";
+import { SETTINGS_SECTIONS } from "@/app/settings/sections";
+import { AUTOMATION_TABS, AUTOMATION_TAB_LABEL } from "./agents/rules";
+import { useServiceAction } from "./confirm";
 import { Modal, springFast } from "./motion";
 import { KIND_ICON } from "./overview/card";
 import { INVENTORY_KEY, fetchInventory } from "./map/data";
 import { iconOf } from "./map/kinds";
-import { catHue, hue, kindHue } from "./hue";
-import { NAV, NAV_FOOT, useTheme } from "./shell";
+import { catHue, kindHue } from "./hue";
 import { StateDot } from "./state";
 import { useToast } from "./toast";
 import { Kbd, cx } from "./ui";
 
-interface Res { env: EnvName; envLabel: string; key: string; id: string; kind: ResourceKind; name: string; subtitle: string; state: State; logs: boolean }
+interface Res { env: EnvName; envLabel: string; key: string; id: string; kind: ResourceKind; name: string; subtitle: string; state: State; logs: boolean; actions?: ActionSpec[] }
 
-interface Item {
+interface Item extends PaletteEntry {
   id: string;
-  label: string;
-  hint: string;
   icon?: React.ReactNode;
   run(): void;
 }
 
-// Fuller names for some pages, so "audit log" or "promotion" finds them.
-const PAGE_LABEL: Record<string, string> = {
-  "/ci": "CI runs",
-  "/releases": "Releases · promotion chain",
-  "/audit": "Audit log",
-  "/resources": "Resources · every resource in a table",
-  "/settings": "Settings · environments, users, integrations",
-  "/docs": "Docs · connect AWS, roles, integrations",
-};
+const MAX_SHOWN = 40;
 const MAX_GENERIC = 500; // aws-resource rows (Resource Explorer's long tail): enough to find, never thousands (D.11)
 
 // The region filter as the URL (or the last choice) has it when the palette opens.
@@ -54,8 +52,9 @@ export function CommandPalette() {
   const [idx, setIdx] = useState(0);
   const [region, setRegion] = useState("all");
   const [busy, setBusy] = useState(false);
-  const router = useRouter();
+  const router = useLeavingRouter();
   const { env, setEnv } = useEnv();
+  const path = useShownPath();
   const { toggle } = useTheme();
   const toast = useToast();
   const { mutate } = useSWRConfig();
@@ -107,11 +106,7 @@ export function CommandPalette() {
     };
   }, []);
 
-  const openResource = (e: EnvName, key: string) => {
-    setEnv(e);
-    router.push(`/?env=${e}&r=${encodeURIComponent(key)}`);
-    setTimeout(() => window.dispatchEvent(new Event("console:open")), 50);
-  };
+  const serviceAction = useServiceAction();
 
   const items = useMemo<Item[]>(() => {
     const regionOf = new Map(envs.map((e) => [e.id, e.region]));
@@ -125,15 +120,32 @@ export function CommandPalette() {
         id: `${r.env}:${r.key}`,
         label: r.name,
         hint: `${r.envLabel} · ${r.subtitle}`,
+        env: r.envLabel,
         icon: (
           <span className="relative">
             <Icon className="hue-text size-4" style={kindHue(r.kind)} strokeWidth={1.7} />
             <StateDot state={r.state} className="absolute -right-1 -top-1 !size-1.5" />
           </span>
         ),
-        run: () => openResource(r.env, r.key),
+        run: () => router.push(`/?env=${r.env}&r=${encodeURIComponent(r.key)}`),
       });
-      if (r.logs) res.push({ id: `${r.env}:logs:${r.id}`, label: `Logs · ${r.name}`, hint: `${r.envLabel} live tail`, run: () => router.push(`/logs?env=${r.env}&service=${r.id}`) });
+      if (r.logs) res.push({ id: `${r.env}:logs:${r.id}`, label: `Logs · ${r.name}`, hint: `${r.envLabel} live tail`, env: r.envLabel, run: () => router.push(`/logs?env=${r.env}&service=${r.id}`) });
+      for (const a of r.actions ?? []) {
+        const pick = a.name === "switch"; // a revision is chosen in the panel first
+        res.push({
+          id: `${r.env}:${a.name}:${r.id}`,
+          label: `${pick ? "Switch revision of" : a.label} ${r.name}`,
+          hint: `${r.envLabel} · ${!a.enabled ? (a.why ?? "not available now") : pick ? "choose a revision" : "asks first"}`,
+          env: r.envLabel,
+          also: pick ? "roll back rollback deploy" : "action",
+          after: a.enabled ? 1 : 2,
+          icon: <Zap className="size-3.5 text-fg-3" strokeWidth={1.75} />,
+          run: () =>
+            pick
+              ? router.push(`/?env=${r.env}&r=${encodeURIComponent(r.key)}&tab=revisions`)
+              : serviceAction(r.env, r.id, r.name, a.name as ActionName, undefined, { warnings: a.warning ? [a.warning] : [] }),
+        });
+      }
     }
     let generic = 0;
     for (const r of Array.isArray(inventory?.resources) ? inventory.resources : []) {
@@ -145,10 +157,7 @@ export function CommandPalette() {
         label: r.name,
         hint: `${kindLabelOf(r)} · ${r.env ?? "shared"}${region === "all" && r.region && r.region !== inventory?.homeRegion && r.region !== "global" ? ` · ${r.region}` : ""} · cloud map`,
         icon: createElement(iconOf(r), { className: "hue-text size-4", style: catHue(categoryOf(r)), strokeWidth: 1.7 }),
-        run: () => {
-          router.push(`/map?r=${encodeURIComponent(r.key)}`);
-          setTimeout(() => window.dispatchEvent(new Event("console:open")), 50);
-        },
+        run: () => router.push(`/map?r=${encodeURIComponent(r.key)}`),
       });
     }
     const views: Item[] = (saved ?? []).map((v) => ({
@@ -169,23 +178,21 @@ export function CommandPalette() {
       run: () => router.push(`/dashboards/${encodeURIComponent(d.id)}`),
     }));
     return [
-      ...[...NAV, ...NAV_FOOT].map((n) => ({ id: `nav:${n.href}`, label: PAGE_LABEL[n.href] ?? n.label, hint: `page · g ${n.key}`, icon: <n.icon className="hue-text size-3.5" style={hue(n.hue)} strokeWidth={1.75} />, run: () => router.push(n.href) })),
-      { id: "nav:/incident", label: "Incident view", hint: "page", icon: <Siren className="size-3.5 text-fg-3" strokeWidth={1.75} />, run: () => router.push("/incident") },
+      ...PAGES.map((n) => ({ id: `nav:${n.href}`, label: n.find ?? n.label, hint: n.key ? `page · g ${n.key}` : "page", icon: <n.icon className="size-3.5 text-fg-3" strokeWidth={1.75} />, run: () => router.push(n.href) })),
       ...(Array.isArray(saved) ? [{ id: "save-view", label: "Save this view…", hint: "name it, find it here later", icon: <Bookmark className="size-3.5 text-fg-3" strokeWidth={1.75} />, run: () => {} }] : []),
       ...views,
       ...boards,
-      ...envs.filter((e) => e.id !== env && inRegion(e.region)).map((e) => ({ id: `env:${e.id}`, label: `Switch to ${e.label}`, hint: `environment${regionList && regionList.length > 1 ? ` · ${e.region}` : ""}`, run: () => setEnv(e.id) })),
+      ...envs.filter((e) => e.id !== env && inRegion(e.region)).map((e) => ({ id: `env:${e.id}`, label: `Switch to ${e.label}`, hint: `environment${regionList && regionList.length > 1 ? ` · ${e.region}` : ""}`, env: e.label, run: () => (pageOf(path)?.env ? setEnv(e.id) : router.push(`/?env=${encodeURIComponent(e.id)}`)) })), // elsewhere the choice would change nothing on screen,
       { id: "theme", label: "Toggle theme", hint: "appearance", run: toggle },
       ...res,
+      // Found by name; last, so that what is listed before anything is typed stays pages and services.
+      ...SETTINGS_SECTIONS.filter((s) => s.href.startsWith("/settings/")).map((s) => ({ id: `nav:${s.href}`, label: s.label, hint: "settings", icon: <s.icon className="size-3.5 text-fg-3" strokeWidth={1.75} />, run: () => router.push(s.href) })),
+      ...AUTOMATION_TABS.map((t) => ({ id: `nav:/automation#${t}`, label: AUTOMATION_TAB_LABEL[t], hint: "automation", run: () => router.push(`/automation#${t}`) })),
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resources, inventory, envs, env, region, saved, dashboards, regionList]);
+  }, [resources, inventory, envs, env, path, region, saved, dashboards, regionList, serviceAction]);
 
-  const filtered = useMemo(() => {
-    const t = q.trim().toLowerCase();
-    if (!t) return items.slice(0, 40);
-    return items.filter((i) => `${i.label} ${i.hint}`.toLowerCase().includes(t)).slice(0, 40);
-  }, [items, q]);
+  const filtered = useMemo(() => searchPalette(items, q, MAX_SHOWN), [items, q]);
 
   // Keep the highlighted option visible while moving with the arrow keys.
   useEffect(() => {
@@ -193,7 +200,7 @@ export function CommandPalette() {
   }, [idx, filtered]);
 
   const choose = (i: Item | undefined) => {
-    if (!i) return;
+    if (!i || i.after === 2) return; // an action that can't run now: its row says why
     if (i.id === "save-view") {
       setMode("save");
       setQ(defaultName());
@@ -297,15 +304,16 @@ export function CommandPalette() {
                     id={`palette-opt-${k}`}
                     role="option"
                     aria-selected={k === idx}
+                    aria-disabled={i.after === 2 || undefined}
                     data-idx={k}
                     onMouseMove={() => k !== idx && setIdx(k)}
                     onClick={() => choose(i)}
-                    className={cx("relative flex w-full cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-left text-[14px] pointer-coarse:py-3 pointer-coarse:text-[16px]", k === idx ? "text-fg" : "text-fg-2")}
+                    className={cx("relative flex w-full cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-left text-[14px] pointer-coarse:py-3 pointer-coarse:text-[16px]", k === idx ? "text-fg" : "text-fg-2", i.after === 2 && "!cursor-default opacity-60")}
                   >
                     {k === idx && <motion.span layoutId="palette-hl" className="absolute inset-0 -z-10 rounded-lg bg-panel-3" transition={springFast} />}
                     <span className="grid w-5 flex-none place-items-center" aria-hidden>{i.icon ?? <ArrowRight className="size-3.5 text-fg-3" strokeWidth={1.75} />}</span>
                     <span className="min-w-0 flex-1 truncate">{i.label}</span>
-                    <span className="max-w-[40%] truncate text-xs text-fg-3">{i.hint}</span>
+                    <span className="max-w-[45%] truncate text-xs text-fg-3" title={i.hint}>{i.hint}</span>
                   </li>
                 ))}
                 {!filtered.length && <li role="presentation" className="fade-in px-3 py-8 text-center text-xs text-fg-3">No match</li>}

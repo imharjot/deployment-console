@@ -16,6 +16,7 @@ const SRC = ${JSON.stringify(new URL("src/", root).href)};
 const file = (p) => existsSync(p) && !statSync(p).isDirectory();
 export async function resolve(spec, ctx, next) {
   let target;
+  if (/^next.[a-z]+$/.test(spec)) return next(spec + ".js", ctx); // "next/navigation": no exports map, a bundler adds .js
   if (spec.startsWith("@/")) target = new URL(spec.slice(2), SRC).href;
   else if ((spec.startsWith("./") || spec.startsWith("../")) && ctx.parentURL?.startsWith("file:")) target = new URL(spec, ctx.parentURL).href;
   else return next(spec, ctx);

@@ -68,7 +68,8 @@ workflow called "CI" can deploy production). Bind files in `console.config.json`
   `main` → Production); a dispatched run, whose inputs GitHub doesn't expose, counts as a deploy to the protected one.
 - A workflow that isn't bound but ran on a protected environment's branch is treated as a deploy there (*unknown
   deployment scope*).
-- Successful deploy runs become chart markers; all runs appear in the activity feed.
+- A deploy run lends its commit and link to the ECS deployment it caused, on the activity feed and on charts; the other runs
+  are under **CI** there ([What changed](changes.md)).
 
 A run's panel says where a re-run deploys (bound to an environment, *unknown scope — treated as …*, or no deploy) and
 why. Re-run modes:

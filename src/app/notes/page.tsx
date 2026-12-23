@@ -11,6 +11,7 @@ import { NoteTags, NoteText, useNoteTags } from "@/components/notes";
 import { Chip, Empty, Skeleton, TimeAgo, cx } from "@/components/ui";
 import { useEnvList } from "@/lib/client/env";
 import { stamp } from "@/lib/client/format";
+import { useUrlState } from "@/lib/client/url-state";
 import type { Note } from "@/lib/inventory/types";
 import { NOTE_LIMITS, isEdited, mapHref, resourceHref } from "@/lib/notes";
 import { SearchField, SelectField } from "../_components/fields";
@@ -20,44 +21,26 @@ import { ScrollX } from "../_components/scroll-x";
 const LIMIT = NOTE_LIMITS.searchResults;
 
 export default function NotesPage() {
-  const [text, setText] = useState(""); // what is typed
-  const [q, setQ] = useState(""); // what is searched (debounced)
-  const [tag, setTag] = useState("");
-  const [env, setEnv] = useState("");
-  const [ready, setReady] = useState(false);
+  const [text, setText] = useUrlState("q", "");
+  const [tag, setTag] = useUrlState("tag", "");
+  const [env, setEnv] = useUrlState("env", ""); // this page's own filter, not the console's environment (env-choice.ts)
+  const [q, setQ] = useState(text.trim()); // what is searched: the text once typing pauses
   const envs = useEnvList().data;
   const tags = useNoteTags();
 
-  // The address bar is only readable after hydration.
-  useEffect(() => {
-    const p = new URLSearchParams(window.location.search);
-    /* eslint-disable react-hooks/set-state-in-effect */
-    setText(p.get("q") ?? "");
-    setQ(p.get("q") ?? "");
-    setTag(p.get("tag") ?? "");
-    setEnv(p.get("env") ?? "");
-    setReady(true);
-    /* eslint-enable react-hooks/set-state-in-effect */
-  }, []);
   useEffect(() => {
     const t = setTimeout(() => setQ(text.trim()), 250);
     return () => clearTimeout(t);
   }, [text]);
-  const qs = new URLSearchParams({ ...(q ? { q } : {}), ...(tag ? { tag } : {}), ...(env ? { env } : {}) }).toString();
-  useEffect(() => {
-    if (!ready) return;
-    const u = new URL(window.location.href);
-    u.search = qs;
-    window.history.replaceState(null, "", u);
-  }, [ready, qs]);
+  const qs = new URLSearchParams({ ...(q ? { q } : {}), ...(tag ? { tag } : {}), ...(env ? { env } : {}), limit: String(LIMIT) }).toString();
 
-  const { data, error, isLoading } = useSWR<{ notes: Note[] }>(ready ? `/api/notes?${qs}${qs ? "&" : ""}limit=${LIMIT}` : null, { keepPreviousData: true, refreshInterval: 60_000 });
+  const { data, error, isLoading } = useSWR<{ notes: Note[] }>(`/api/notes?${qs}`, { keepPreviousData: true, refreshInterval: 60_000 });
   const notes = data?.notes ?? [];
   const filtered = !!(q || tag || env);
   const envLabel = (id?: string) => envs?.find((e) => e.id === id)?.label ?? id;
   // Environments people wrote notes in may include ones the ECS side doesn't know (tags, names on the cloud map).
   const envOptions = [...new Set([...(envs ?? []).map((e) => e.id), ...notes.map((n) => n.env).filter((x): x is string => !!x), ...(env ? [env] : [])])];
-  const state = !ready || (isLoading && !data) ? "loading" : error && !data ? "error" : notes.length ? "list" : filtered ? "none" : "empty";
+  const state = isLoading && !data ? "loading" : error && !data ? "error" : notes.length ? "list" : filtered ? "none" : "empty";
 
   return (
     <Page>
@@ -150,9 +133,7 @@ function NoteCard({ n, envLabel, onTag }: { n: Note; envLabel?: string; onTag(t:
         </div>
         <div className="flex-none text-xs text-fg-3">
           <span title={n.author}>{n.author.split("@")[0]}</span> ·{" "}
-          <span title={stamp(n.createdAt)}>
-            <TimeAgo at={n.createdAt} />
-          </span>
+          <TimeAgo at={n.createdAt} />
           {isEdited(n) && <span title={`edited ${stamp(n.updatedAt)}`}> · edited</span>}
         </div>
       </header>

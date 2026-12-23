@@ -47,7 +47,7 @@ test("the simulated Acme account becomes one connected cloud map, without a secr
   const api = "ecs:service/acme-production/api";
   assert.equal(byKey.get(api)?.env, "production");
   const db = has(api, "rds:acme-production-pg", "sql");
-  assert.ok(db && db.confidence === "allowed" && db.evidence.includes("env DATABASE_URL") && db.evidence.some((x) => x.startsWith("security group")), JSON.stringify(db));
+  assert.ok(db && db.confidence === "confirmed" && db.evidence.includes("env DATABASE_URL") && db.evidence.some((x) => x.startsWith("security group")), JSON.stringify(db));
   assert.ok(has("elb:acme-production", api, "route"), "listener rule → service");
   assert.ok(has("ecs:service/acme-staging/api", "ecs:service/acme-staging/worker", "http"), "localhost peer on the shared host network");
   assert.ok(!has("ecs:service/acme-staging/api", "rds:acme-production-pg"), "staging never talks to production");

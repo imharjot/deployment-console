@@ -1,30 +1,39 @@
 "use client";
-// The thirteen widgets. Each reads an existing API (never one of its own), honours the global region filter, reports
-// its own freshness (R21) and says which role it needs when the API refuses the viewer. Rules that can be tested
-// without a browser live in src/lib/dashboards.ts.
+// The widgets. Each reads an existing API (never one of its own), honours the global region filter, reports
+// its own freshness, is one line when it has nothing to show, and says
+// which role it needs when the API refuses the viewer. Rules that can be tested without a browser live in src/lib/dashboards.ts.
 import Link from "next/link";
 import {
-  Activity, BellRing, CircleCheck, Gauge, GitBranch, Globe, Hand, LayoutGrid, LineChart, Network, Rocket, ScrollText, Server, Star, TriangleAlert, Type, Wallet, X,
+  Activity, BellRing, Gauge, GitBranch, Hand, LineChart, Network, Rocket, ScrollText, Server, Star, TriangleAlert, Type, Wallet, X,
 } from "lucide-react";
-import { useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ComponentType, type ReactNode } from "react";
+import { useMemo, useState, type CSSProperties, type ComponentType, type ReactNode } from "react";
 import useSWR, { useSWRConfig } from "swr";
-import { Sparkline } from "@/components/charts";
+import { MetricChart, Sparkline } from "@/components/charts";
 import { PINS_KEY } from "@/components/pin-button";
 import { STATE, StateBadge, StateDot } from "@/components/state";
 import { Chip, TimeAgo, cx } from "@/components/ui";
 import { getJson } from "@/lib/client/api";
+import { useZone } from "@/lib/client/clock-zone";
 import { regionLabel } from "@/lib/client/region";
 import {
-  currentFailures, filterActivity, logsHref, neighbourhood, pinHref, regionMatches, safeHref, sampledFreshness, textSegments, widgetFreshness,
+  activityHref, currentFailures, filterActivity, inRange, logRefreshMs, logsHref, neighbourhood, pinHref, regionMatches, requestCharts, safeHref,
+  sampledFreshness, textSegments, widgetFreshness,
   type LogQueryPayload, type Pin, type SavedItem, type WidgetType,
 } from "@/lib/dashboards";
+import { asOf } from "@/lib/client/format";
+import { fmtNumber } from "@/lib/chart-scale";
 import { effectiveState, type Freshness } from "@/lib/freshness";
 import { coverageFreshness } from "@/lib/inventory/vanish";
 import { kindLabelOf, type InventoryView, type Resource } from "@/lib/inventory/types";
-import type { ActivityItem, CiRun, EnvInfo, EnvOverview, LogPage, MetricSeries, State } from "@/lib/types";
+import { noIssuesText } from "@/lib/incident";
+import { metricsHref, rangeQuery } from "@/lib/metric-links";
+import { rangeLabel, resolveRange, spanText, type TimeRange } from "@/lib/timerange";
+import type { ActivityFeed, CiRun, EnvInfo, EnvOverview, MetricSeries, Performance, State } from "@/lib/types";
 import type { CostsView } from "@/lib/spend";
-import { send, useApi, useRefresh } from "./data";
-import { Frame, Loading, Quiet, WidgetError, useFrame } from "./frame";
+import { refreshOf, send, useApi, useIssues, useRefresh } from "./data";
+import { Frame, Loading, Quiet, WidgetError, useFrame, useWindow } from "./frame";
+import { IssueBlocks } from "./incident-issues";
+import { LogLines, matchText, missingFrom, useLogLines } from "./log-lines";
 
 type EnvRow = EnvInfo & { worst?: State; summary?: Record<State, number>; sampledAt?: number; stale?: boolean; staleReason?: string };
 type Icon = ComponentType<{ className?: string; strokeWidth?: number; style?: CSSProperties; "aria-hidden"?: boolean }>;
@@ -42,11 +51,17 @@ function useEnvs() {
 }
 const regionOf = (envs: EnvRow[] | undefined, id: string | undefined) => envs?.find((e) => e.id === id)?.region;
 
-function OutOfRegion({ region }: { region: string }) {
+// Why a widget of one environment shows nothing while the region filter leaves that environment out.
+const outOfRegion = (filter: string, region: string | undefined) =>
+  region && !regionMatches(filter, region) ? `In ${regionLabel(region)}, hidden by the region filter.` : undefined;
+
+// The window a widget shows, in its header: short for the last N, named in full on hover.
+function WindowChip({ range }: { range: TimeRange }) {
+  const utc = useZone() === "utc";
   return (
-    <Quiet icon={<Globe className="size-4" aria-hidden />}>
-      <span>In {regionLabel(region)} — hidden by the region filter.</span>
-    </Quiet>
+    <span title={rangeLabel(range, utc)}>
+      <Chip tone="muted" className="flex-none">{range.kind === "last" ? spanText(range.minutes) : "custom"}</Chip>
+    </span>
   );
 }
 
@@ -61,14 +76,19 @@ function EnvStatus() {
   const want = strs(widget.config.envs);
   const envs = (r.data ?? []).filter((e) => (!want.length || want.includes(e.id)) && regionMatches(region, e.region));
   const multiRegion = new Set((r.data ?? []).map((e) => e.region)).size > 1;
-  const f = r.data ? sampledFreshness(envs, 90_000) : undefined;
+  const f = r.data ? sampledFreshness(envs) : undefined;
   const freshness = f && r.error ? { ...f, error: errText(r.error), ...(r.failedAt ? { refreshFailedAt: r.failedAt } : {}) } : f;
   const compact = widget.h === 1;
   return (
-    <Frame icon={Server} href="/settings/environments" hrefLabel="Environments" freshness={freshness} onRetry={r.reload}>
-      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading rows={compact ? 1 : 3} />) : !envs.length ? (
-        <Quiet>{want.length ? "None of the chosen environments are in view." : "No environments found."}</Quiet>
-      ) : (
+    <Frame
+      icon={Server}
+      href="/settings/environments"
+      hrefLabel="Environments"
+      freshness={freshness}
+      onRetry={r.reload}
+      line={r.data && !envs.length ? (want.length ? "None of the chosen environments are in view." : "No environments found.") : undefined}
+    >
+      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading rows={compact ? 1 : 3} />) : (
         <ul className={cx(compact ? "flex flex-wrap gap-2 pt-1" : "space-y-0.5")}>
           {envs.map((e) => {
             const worst: State = e.stale ? "UNKNOWN" : (e.worst ?? "UNKNOWN");
@@ -105,12 +125,18 @@ function ServiceStatus() {
   const svc = r.data?.services.find((s) => s.id === id || s.key === `service:${id}`);
   const f = fresh(r, 30_000, "overview", r.data?.freshness);
   const state = svc ? effectiveState(svc.state, f, "UNKNOWN" as State) : undefined;
-  const inRegion = !r.data?.region || regionMatches(region, r.data.region);
+  const away = outOfRegion(region, r.data?.region);
   return (
-    <Frame icon={Activity} title={svc ? `${svc.name} · ${env}` : `${id} · ${env}`} href={svc ? overviewHref(env, svc.key) : undefined} hrefLabel="Open the service" freshness={inRegion ? f : undefined} onRetry={r.reload}>
-      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading rows={2} />) : !inRegion ? <OutOfRegion region={r.data.region!} /> : !svc ? (
-        <Quiet>No service “{id}” in {env}.</Quiet>
-      ) : (
+    <Frame
+      icon={Activity}
+      title={svc ? `${svc.name} · ${env}` : `${id} · ${env}`}
+      href={svc ? overviewHref(env, svc.key) : undefined}
+      hrefLabel="Open the service"
+      freshness={away ? undefined : f}
+      onRetry={r.reload}
+      line={away ?? (r.data && !svc ? `No service “${id}” in ${env}.` : undefined)}
+    >
+      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading rows={2} />) : svc && (
         <div className="flex h-full min-h-0 flex-col gap-2 pt-0.5">
           <div className="flex min-w-0 items-center gap-2">
             <StateBadge state={state!} />
@@ -121,9 +147,9 @@ function ServiceStatus() {
               <Chip key={s.label} mono>{s.label} {s.value}</Chip>
             ))}
           </div>
-          {svc.spark && svc.spark.length > 1 && (
-            <div className="mt-auto min-w-0" title="CPU, last hour">
-              <Sparkline values={svc.spark} height={widget.h > 1 ? 64 : 26} color={STATE[state!]?.color === "var(--up)" ? "var(--accent)" : STATE[state!].color} />
+          {svc.trends?.[0] && (
+            <div className="mt-auto min-w-0" title={`${svc.trends[0].label} ${svc.trends[0].value}, last hour`}>
+              <Sparkline values={svc.trends[0].points} height={widget.h > 1 ? 64 : 26} color={STATE[state!]?.color === "var(--up)" ? "var(--accent)" : STATE[state!].color} />
             </div>
           )}
         </div>
@@ -134,100 +160,69 @@ function ServiceStatus() {
 
 // ---------- metric-chart ----------
 
-function MiniChart({ series }: { series: MetricSeries }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const id = useId();
-  const [box, setBox] = useState({ w: 320, h: 100 });
-  const [hover, setHover] = useState<number | null>(null);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const ro = new ResizeObserver(([e]) => setBox({ w: Math.max(120, e.contentRect.width), h: Math.max(36, e.contentRect.height) }));
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-  const pts = useMemo(() => series.points.filter((p) => Number.isFinite(p[0]) && Number.isFinite(p[1])), [series.points]);
-  const fmt = (v: number) => `${v >= 100 ? Math.round(v).toLocaleString("en-US") : v.toFixed(1)}${series.unit === "%" ? "%" : series.unit ? ` ${series.unit}` : ""}`;
-  const geo = useMemo(() => {
-    if (pts.length < 2) return null;
-    const t0 = pts[0][0];
-    const t1 = pts[pts.length - 1][0];
-    const max = Math.max(series.unit === "%" ? 10 : 1, ...pts.map((p) => p[1])) * 1.15;
-    const x = (t: number) => ((t - t0) / Math.max(1, t1 - t0)) * box.w;
-    const y = (v: number) => box.h - 2 - (Math.max(0, v) / max) * (box.h - 4);
-    const line = pts.map((p, i) => `${i ? "L" : "M"}${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join("");
-    return { line, area: `${line}L${box.w},${box.h}L0,${box.h}Z`, x, y, t0, t1, max };
-  }, [pts, box, series.unit]);
-  const shown = hover !== null ? pts[hover] : pts[pts.length - 1];
-  return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col">
-      <div className="flex min-w-0 items-baseline justify-between gap-2">
-        <span className="truncate text-[12.5px] text-fg-3">{hover !== null && shown ? new Date(shown[0]).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : series.label}</span>
-        <span className="font-display text-[24px] leading-none tabular-nums">{shown ? fmt(shown[1]) : "—"}</span>
-      </div>
-      <div
-        ref={ref}
-        className="relative mt-1.5 min-h-0 min-w-0 flex-1"
-        onPointerLeave={() => setHover(null)}
-        onPointerMove={(e) => {
-          if (!geo) return;
-          const rect = e.currentTarget.getBoundingClientRect();
-          const t = geo.t0 + ((e.clientX - rect.left) / Math.max(1, rect.width)) * (geo.t1 - geo.t0);
-          let best = 0;
-          for (let i = 1; i < pts.length; i++) if (Math.abs(pts[i][0] - t) < Math.abs(pts[best][0] - t)) best = i;
-          setHover(best);
-        }}
-      >
-        {!geo ? (
-          <Quiet>No data points in this window.</Quiet>
-        ) : (
-          <svg viewBox={`0 0 ${box.w} ${box.h}`} preserveAspectRatio="none" className="absolute inset-0 h-full w-full overflow-visible" role="img" aria-label={`${series.label}: latest ${shown ? fmt(shown[1]) : "no data"}`}>
-            <defs>
-              <linearGradient id={id} x1="0" x2="0" y1="0" y2="1">
-                <stop offset="0" stopColor="var(--accent)" stopOpacity="0.18" />
-                <stop offset="1" stopColor="var(--accent)" stopOpacity="0" />
-              </linearGradient>
-            </defs>
-            <line x1="0" x2={box.w} y1={box.h - 0.5} y2={box.h - 0.5} stroke="var(--border)" />
-            <path d={geo.area} fill={`url(#${id})`} />
-            <path d={geo.line} fill="none" stroke="var(--accent)" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
-            {hover !== null && shown && <line x1={geo.x(shown[0])} x2={geo.x(shown[0])} y1="0" y2={box.h} stroke="var(--border-strong)" vectorEffect="non-scaling-stroke" />}
-            {hover !== null && shown && <circle cx={geo.x(shown[0])} cy={geo.y(shown[1])} r="3" fill="var(--accent)" />}
-          </svg>
-        )}
-      </div>
-    </div>
-  );
-}
-
-const WINDOW: Record<number, string> = { 60: "1 h", 360: "6 h", 1440: "24 h", 10080: "7 d" };
-
 function MetricChartWidget() {
   const { widget, region } = useFrame();
   const env = str(widget.config.env) ?? "";
   const key = str(widget.config.key) ?? "";
   const metric = str(widget.config.metric) ?? "cpu";
-  const minutes = num(widget.config.minutes, 360);
+  const range = useWindow(num(widget.config.minutes, 360));
   const envs = useEnvs();
-  const r = useApi<MetricSeries[]>(env && key ? `/api/metrics?env=${encodeURIComponent(env)}&key=${encodeURIComponent(key)}&minutes=${minutes}` : null, 60_000);
+  const url = env && key ? `/api/metrics?env=${encodeURIComponent(env)}&key=${encodeURIComponent(key)}&${rangeQuery(range)}` : null;
+  const r = useApi<MetricSeries[]>(url, refreshOf(range, 60_000));
   const series = r.data?.find((s) => s.id === metric);
-  const envRegion = regionOf(envs.data, env);
-  const inRegion = regionMatches(region, envRegion);
+  const away = outOfRegion(region, regionOf(envs.data, env));
+  const none = !r.data || series ? undefined
+    : r.data.length ? `No “${metric}” for this resource. It has ${r.data.map((s) => s.id).join(", ")}.` : "No metrics for this resource.";
   return (
     <Frame
       icon={LineChart}
-      title={`${series?.label ?? metric} · ${key.replace(/^service:/, "")} (${env})`}
-      href={`/metrics?env=${encodeURIComponent(env)}`}
+      title={`${series?.label ?? metric} · ${key.slice(key.indexOf(":") + 1)} (${env})`}
+      href={metricsHref(env, key, range)}
       hrefLabel="Open metrics"
-      freshness={inRegion ? fresh(r, 3 * 60_000, "CloudWatch") : undefined}
+      freshness={away ? undefined : fresh(r, 3 * 60_000, "CloudWatch")}
       onRetry={r.reload}
-      extra={<Chip tone="muted" className="flex-none">{WINDOW[minutes] ?? `${minutes} min`}</Chip>}
+      extra={<WindowChip range={range} />}
+      line={away ?? none}
     >
-      {!inRegion && envRegion ? <OutOfRegion region={envRegion} /> : !r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading rows={2} />) : !series ? (
-        <Quiet>{r.data.length ? `No “${metric}” for this resource — try ${r.data.map((s) => s.id).join(", ")}.` : "No metrics for this resource."}</Quiet>
-      ) : (
-        <div className="flex h-full min-h-0 flex-col">
-          <MiniChart series={series} />
+      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading rows={2} />)
+        : series && <MetricChart series={series} bare compact={widget.h === 1} height="fill" />}
+    </Frame>
+  );
+}
+
+// ---------- requests ----------
+
+function Requests() {
+  const { widget, region } = useFrame();
+  const env = str(widget.config.env) ?? "";
+  const range = useWindow(num(widget.config.minutes, 360));
+  const envs = useEnvs();
+  const r = useApi<Performance>(env ? `/api/performance?env=${encodeURIComponent(env)}&${rangeQuery(range)}` : null, refreshOf(range, 60_000));
+  const p = r.data;
+  const charts = useMemo(() => (p && p.source !== "none" ? requestCharts(p) : []), [p]);
+  const away = outOfRegion(region, regionOf(envs.data, env));
+  const pct = p?.total.errPct;
+  return (
+    <Frame
+      icon={Gauge}
+      title={`Requests · ${envs.data?.find((e) => e.id === env)?.label ?? env}`}
+      href={metricsHref(env, undefined, range)}
+      hrefLabel="Open metrics"
+      freshness={away || p?.source === "none" ? undefined : fresh(r, 3 * 60_000, "CloudWatch", p?.freshness)}
+      onRetry={r.reload}
+      extra={
+        <>
+          {pct !== undefined && pct !== null && (
+            <Chip tone={pct >= 1 ? "bad" : pct > 0.1 ? "warn" : "muted"} className="flex-none tabular-nums">{fmtNumber(pct)}% failed</Chip>
+          )}
+          <WindowChip range={range} />
+        </>
+      }
+      line={away ?? (p?.source === "none" ? (p.note ?? "Requests aren't measured here.") : undefined)}
+    >
+      {!p ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading />) : (
+        <div className="grid h-full auto-rows-[minmax(150px,1fr)] gap-x-6 gap-y-4 md:grid-cols-3">
+          {charts.map((s) => <MetricChart key={s.id} series={s} bare height="fill" />)}
         </div>
       )}
     </Frame>
@@ -266,10 +261,14 @@ function Alarms() {
       freshness={inventoryFresh(r)}
       onRetry={r.reload}
       extra={firing.length ? <Chip tone="bad" className="flex-none tabular-nums">{firing.length} firing</Chip> : undefined}
+      line={
+        !r.data || shown.length ? undefined
+          : list.length ? `None firing, ${list.length} OK.`
+            : provider && provider.state !== "ok" ? `Alarms aren't read: ${[provider.state, provider.error].filter(Boolean).join(", ")}.`
+              : "No CloudWatch alarms here."
+      }
     >
-      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading />) : !list.length ? (
-        <Quiet>{provider && provider.state !== "ok" ? `Alarms aren't read: ${provider.state}${provider.error ? ` — ${provider.error}` : ""}.` : "No CloudWatch alarms here."}</Quiet>
-      ) : (
+      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading />) : (
         <ul className="space-y-0.5">
           {shown.map((a) => (
             <li key={a.key}>
@@ -317,10 +316,16 @@ function MapNeighbourhood() {
     });
   }
   return (
-    <Frame icon={Network} title={center ? `Around ${center.name}` : undefined} href={`/map?r=${encodeURIComponent(key)}`} hrefLabel="Open on the map" freshness={inventoryFresh(r)} onRetry={r.reload}>
-      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading />) : !center ? (
-        <Quiet>Not on the map: <span className="font-mono [overflow-wrap:anywhere]">{key}</span></Quiet>
-      ) : (
+    <Frame
+      icon={Network}
+      title={center ? `Around ${center.name}` : undefined}
+      href={`/map?r=${encodeURIComponent(key)}`}
+      hrefLabel="Open on the map"
+      freshness={inventoryFresh(r)}
+      onRetry={r.reload}
+      line={r.data && !center ? `Not on the map: ${key}` : undefined}
+    >
+      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading />) : center && (
         <div className={cx("grid min-w-0 gap-2", widget.w >= 8 && "grid-cols-[minmax(0,1fr)_minmax(0,1fr)] items-start")}>
           {others.length > 0 && widget.h >= 2 && (
             <svg viewBox={`0 0 ${W} ${H}`} className="h-auto w-full max-w-[420px] justify-self-center" role="img" aria-label={`${center.name} and ${others.length} connected resources`}>
@@ -382,10 +387,13 @@ function Pinned() {
     }
   };
   return (
-    <Frame icon={Star} freshness={fresh(r, 10 * 60_000, "pins")} onRetry={r.reload}>
-      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading />) : !pins.length ? (
-        <Quiet icon={<Star className="size-4" aria-hidden />}>Star a resource on the overview or the map and it shows up here.</Quiet>
-      ) : (
+    <Frame
+      icon={Star}
+      freshness={fresh(r, 10 * 60_000, "pins")}
+      onRetry={r.reload}
+      line={r.data && !pins.length ? "Star a resource on the overview or the map and it shows up here." : undefined}
+    >
+      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading />) : (
         <ul className="space-y-0.5">
           {pins.map((p) => (
             <li key={p.rkey} className="group flex min-w-0 items-center gap-1">
@@ -407,21 +415,8 @@ function Pinned() {
 
 // ---------- log-query ----------
 
-function useLogQuery(q: LogQueryPayload | undefined) {
-  const services = q?.services?.length ? q.services.join(",") : "all";
-  const minutes = Math.min(1440, Math.max(5, q?.minutes ?? 60)); // a search spans at most a day
-  const key = q?.env ? (["dash-logs", q.env, services, q.query, minutes] as const) : null;
-  return useSWR(
-    key,
-    async ([, e, s, query, m]) => {
-      const end = Date.now();
-      const p = new URLSearchParams({ env: e, services: s, q: query, mode: "text", start: String(end - m * 60_000), end: String(end) });
-      return { value: await getJson<LogPage>(`/api/logs/search?${p}`), at: end };
-    },
-    { refreshInterval: 120_000, revalidateOnFocus: false },
-  );
-}
-
+// The Logs page's own reader and filter language. A query that can't run is an error, never "no matches", and the link
+// opens exactly the window that was read.
 function LogQuery() {
   const { widget, region } = useFrame();
   const c = widget.config;
@@ -431,39 +426,48 @@ function LogQuery() {
     ? saved.data?.item.kind === "log-query" ? (saved.data.item.payload as LogQueryPayload) : undefined
     : { env: str(c.env), services: strs(c.services), query: str(c.query) ?? "", minutes: num(c.minutes, 60) };
   const envs = useEnvs();
-  const r = useLogQuery(q);
-  const envRegion = regionOf(envs.data, q?.env);
-  const inRegion = regionMatches(region, envRegion);
-  const page = r.data?.value;
-  const lines = page ? page.lines.slice(-8).reverse() : [];
-  const title = savedId ? (saved.data?.item.name ?? "Saved log query") : `“${q?.query}” in ${q?.env}`;
-  const f = r.data ? widgetFreshness({ at: r.data.at, error: r.error ? errText(r.error) : undefined, staleAfterMs: 5 * 60_000, source: "CloudWatch Logs" }) : undefined;
+  const utc = useZone() === "utc";
+  const range = useWindow(q?.minutes ?? 60);
+  const { start, end } = resolveRange(range, 0);
+  const every = refreshOf(range, logRefreshMs(end - start));
+  const away = outOfRegion(region, regionOf(envs.data, q?.env));
+  const r = useLogLines(q?.env && !away ? { env: q.env, services: q.services, query: q.query } : undefined, rangeQuery(range), (now) => {
+    const w = resolveRange(range, now);
+    return { from: w.start, to: w.end };
+  }, !every);
+  const page = r.data?.page;
+  const missing = page ? missingFrom(page) : [];
+  const f = r.data
+    ? widgetFreshness({ at: r.data.at, error: errText(r.error), staleAfterMs: every ? every * 2.5 : Infinity, source: "CloudWatch Logs" })
+    : undefined;
+  const line =
+    savedId && saved.data && !q ? "That saved item isn't a log query."
+      : q && !q.env ? "This query names no environment: open it in Logs."
+        : away ?? (page?.complete && !page.lines.length ? `No matches ${inRange(range, utc)}.` : undefined);
   return (
     <Frame
       icon={ScrollText}
-      title={title}
-      href={q ? logsHref(q) : "/logs"}
+      title={savedId ? (saved.data?.item.name ?? "Saved log query") : `“${q?.query}” in ${q?.env}`}
+      href={q ? logsHref({ ...q, window: page?.window }) : "/logs"}
       hrefLabel="Open in Logs"
-      freshness={inRegion ? f : undefined}
+      freshness={away ? undefined : f && missing.length ? { ...f, completeness: "partial", notes: missing } : f}
       onRetry={() => r.mutate()}
-      extra={page ? <Chip tone={page.lines.length ? "warn" : "muted"} className="flex-none tabular-nums">{page.lines.length}{page.cursor ? "+" : ""} {page.lines.length === 1 ? "match" : "matches"}</Chip> : undefined}
+      extra={
+        <>
+          {page && <Chip tone={page.lines.length ? "warn" : "muted"} className="flex-none tabular-nums">{matchText(page)}</Chip>}
+          <WindowChip range={range} />
+        </>
+      }
+      line={line}
     >
-      {savedId && !saved.data ? (saved.error ? <WidgetError error={saved.error} onRetry={saved.reload} /> : <Loading />) : !q ? (
-        <Quiet>That saved item isn&apos;t a log query.</Quiet>
-      ) : !q.env ? (
-        <Quiet>This query names no environment — open it in Logs.</Quiet>
-      ) : !inRegion && envRegion ? <OutOfRegion region={envRegion} /> : !page ? (r.error ? <WidgetError error={r.error} onRetry={() => r.mutate()} /> : <Loading />) : !lines.length ? (
-        <Quiet icon={<CircleCheck className="size-4" aria-hidden />}>No matches in the last {Math.min(1440, q.minutes) >= 60 ? `${Math.round(Math.min(1440, q.minutes) / 60)} h` : `${q.minutes} min`}.</Quiet>
-      ) : (
-        <ol className="space-y-1 font-mono text-[12px] leading-snug">
-          {lines.map(([ts, , msg], i) => (
-            <li key={`${ts}-${i}`} className="flex min-w-0 gap-2">
-              <time className="flex-none text-fg-3" dateTime={new Date(ts).toISOString()}>{new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time>
-              <span className="min-w-0 truncate text-fg-2" title={msg}>{msg}</span>
-            </li>
-          ))}
-        </ol>
-      )}
+      {savedId && !saved.data ? (saved.error ? <WidgetError error={saved.error} onRetry={saved.reload} /> : <Loading />)
+        : !page ? (r.error ? <WidgetError error={r.error} onRetry={() => r.mutate()} /> : <Loading />)
+          : !page.lines.length ? <Quiet>Not everything could be read: {missing[0] ?? "open it in Logs to go on"}.</Quiet> : (
+            <>
+              <LogLines page={page} max={widget.h > 2 ? 20 : 10} />
+              {page.note && <p className="mt-1.5 text-[12px] text-fg-3">{page.note}</p>}
+            </>
+          )}
     </Frame>
   );
 }
@@ -480,11 +484,18 @@ function Costs() {
   const server: Freshness | undefined = ok
     ? { observedAt: ok.fetchedAt, staleAfterMs: Math.max(60_000, ok.expiresAt - ok.fetchedAt), source: "Cost Explorer", completeness: "complete", ...(ok.warning ? { error: ok.warning } : {}) }
     : undefined;
+  const estimate = r.data?.estimate ? ` Run-rate estimate ${usd(r.data.estimate.monthly)}/mo.` : "";
+  const line = r.data && !ok ? `${a?.status === "unavailable" ? a.reason : "Spend isn't available."}${estimate}` : undefined;
   return (
-    <Frame icon={Wallet} href="/costs" hrefLabel="Open costs" freshness={fresh(r, 6 * 3_600_000, "Cost Explorer", server)} onRetry={r.reload}>
-      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading rows={2} />) : !ok ? (
-        <Quiet>{a && a.status === "unavailable" ? a.reason : "Spend isn't available."} {r.data.estimate ? `Run-rate estimate ${usd(r.data.estimate.monthly)}/mo.` : ""}</Quiet>
-      ) : (
+    <Frame
+      icon={Wallet}
+      href="/costs"
+      hrefLabel="Open costs"
+      freshness={fresh(r, 6 * 3_600_000, "Cost Explorer", server)}
+      onRetry={r.reload}
+      line={line}
+    >
+      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading rows={2} />) : ok && (
         <div className="flex h-full flex-col gap-2 pt-0.5">
           <div>
             <div className="text-[12.5px] text-fg-3">This month so far{ok.estimated ? " (estimated)" : ""}</div>
@@ -517,39 +528,67 @@ function Costs() {
 
 // ---------- activity ----------
 
-const KIND_ICON: Record<string, Icon> = { deploy: Rocket, ci: GitBranch, ecs: LayoutGrid, action: Hand };
+const MAX_FEEDS = 6; // one request each
+const KIND_ICON: Record<string, Icon> = { deploy: Rocket, ci: GitBranch, problem: TriangleAlert, action: Hand };
 const TONE: Record<string, string> = { ok: "var(--up)", bad: "var(--down)", warn: "var(--degraded)", info: "var(--deploying)" };
 
 function ActivityWidget() {
   const { widget, region } = useFrame();
   const env = str(widget.config.env);
   const kind = str(widget.config.kind) ?? "deploys";
-  const hours = num(widget.config.hours, 24);
+  const range = useWindow(num(widget.config.hours, 24) * 60);
+  const query = rangeQuery(range);
+  const zone = useZone();
   const envs = useEnvs();
-  const ids = env ? [env] : (envs.data ?? []).filter((e) => regionMatches(region, e.region)).slice(0, 6).map((e) => e.id);
-  const envRegion = env ? regionOf(envs.data, env) : undefined;
-  const inRegion = !env || regionMatches(region, envRegion);
+  const inView = env ? [env] : (envs.data ?? []).filter((e) => regionMatches(region, e.region)).map((e) => e.id);
+  const ids = inView.slice(0, MAX_FEEDS);
+  const away = env ? outOfRegion(region, regionOf(envs.data, env)) : undefined;
   const r = useSWR(
-    ids.length && inRegion ? (["dash-activity", ids.join(",")] as const) : null,
-    async ([, list]) => {
-      const got = await Promise.allSettled(list.split(",").map((id) => getJson<ActivityItem[]>(`/api/activity?env=${encodeURIComponent(id)}`)));
+    ids.length && !away ? (["dash-activity", ids.join(","), query] as const) : null,
+    async ([, list, q]) => {
+      const got = await Promise.allSettled(list.split(",").map((id) => getJson<ActivityFeed>(`/api/activity?env=${encodeURIComponent(id)}&${q}`)));
       const failed = list.split(",").filter((_, i) => got[i].status === "rejected");
       if (failed.length === got.length) throw (got[0] as PromiseRejectedResult).reason;
-      return { items: got.flatMap((g) => (g.status === "fulfilled" ? g.value : [])), failed, at: Date.now() };
+      const feeds = got.flatMap((g) => (g.status === "fulfilled" ? [g.value] : []));
+      return {
+        items: feeds.flatMap((f) => f.items), at: Date.now(),
+        notes: [
+          ...failed.map((x) => `${x} unavailable`), ...feeds.flatMap((f) => f.freshness.notes ?? []),
+          ...feeds.filter((f) => f.omitted).map((f) => `${f.omitted.toLocaleString("en-US")} older entries of ${f.env} left out`),
+        ],
+        short: feeds.flatMap((f) => f.history),
+      };
     },
-    { refreshInterval: 60_000, revalidateOnFocus: false },
+    { refreshInterval: refreshOf(range, 60_000), revalidateOnFocus: false },
   );
-  const items = r.data ? filterActivity(r.data.items, { kind, hours }).slice(0, 40) : [];
+  const items = r.data ? filterActivity(r.data.items, kind).slice(0, 40) : [];
+  const notes = [...(r.data?.notes ?? []), ...(inView.length > ids.length ? [`only ${MAX_FEEDS} of ${inView.length} environments are read`] : [])];
   const f = r.data
-    ? widgetFreshness({ at: r.data.at, error: r.error ? errText(r.error) : undefined, staleAfterMs: 3 * 60_000, source: "activity" })
+    ? widgetFreshness({ at: r.data.at, error: errText(r.error), staleAfterMs: 3 * 60_000, source: "activity" })
     : undefined;
-  const freshness = f && r.data?.failed.length ? { ...f, completeness: "partial" as const, notes: r.data.failed.map((x) => `${x} unavailable`) } : f;
+  const freshness = f && notes.length ? { ...f, completeness: "partial" as const, notes } : f;
+  // How far back ECS's history goes, when that isn't the whole window: without it, "no deploys" would claim too much.
+  const short = r.data?.short ?? [];
+  const starts = short.slice(0, 3).map((h) => `${asOf(h.since, undefined, zone)} for ${h.service}`).join(", ");
+  const since = short.length ? `ECS history starts ${starts}${short.length > 3 ? ` and within this range for ${short.length - 3} more` : ""}.` : undefined;
+  const nothing = kind === "deploys" ? "No deploys or rollbacks" : "Nothing happened";
+  const none = r.data && !items.length ? [`${nothing} ${inRange(range, zone === "utc")}.`, since].filter(Boolean).join(" ") : undefined;
   const many = ids.length > 1;
+  // The Activity page shows one environment: for a list of several, the one whose deployment failed last, by name.
+  const newest = items.find((i) => i.kind === "deploy" && i.tone === "bad") ?? items[0];
+  const opens = env ?? (many ? newest?.env : ids[0]);
   return (
-    <Frame icon={kind === "deploys" ? Rocket : Activity} title={kind === "deploys" ? "Deploys and rollbacks" : "Activity"} href={`/activity${env ? `?env=${encodeURIComponent(env)}` : ""}`} hrefLabel="Open activity" freshness={freshness} onRetry={() => r.mutate()} extra={<Chip tone="muted" className="flex-none">{hours >= 168 ? "7 d" : `${hours} h`}</Chip>}>
-      {!inRegion && envRegion ? <OutOfRegion region={envRegion} /> : !r.data ? (r.error ? <WidgetError error={r.error} onRetry={() => r.mutate()} /> : envs.data && !ids.length ? <Quiet>No environments in view.</Quiet> : <Loading />) : !items.length ? (
-        <Quiet>{kind === "deploys" ? "No deploys or rollbacks" : "Nothing happened"} in the last {hours >= 168 ? "7 days" : `${hours} hours`}.</Quiet>
-      ) : (
+    <Frame
+      icon={kind === "deploys" ? Rocket : Activity}
+      title={kind === "deploys" ? "Deploys and rollbacks" : "Activity"}
+      href={activityHref({ env: opens, kind: kind === "deploys" ? "deploy" : undefined }, query)}
+      hrefLabel={many && opens ? `Open activity of ${envs.data?.find((e) => e.id === opens)?.label ?? opens}` : "Open activity"}
+      freshness={freshness}
+      onRetry={() => r.mutate()}
+      extra={<WindowChip range={range} />}
+      line={away ?? (envs.data && !ids.length ? "No environments in view." : none)}
+    >
+      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={() => r.mutate()} /> : <Loading />) : (
         <ol className="space-y-0.5">
           {items.map((i) => {
             const K = KIND_ICON[i.kind] ?? Activity;
@@ -558,7 +597,12 @@ function ActivityWidget() {
                 <K className="mt-0.5 size-3.5 flex-none" style={{ color: TONE[i.tone] }} aria-hidden />
                 <div className="min-w-0 flex-1">
                   <div className="flex min-w-0 items-baseline gap-1.5">
-                    <span className={cx("min-w-0 truncate text-[13.5px] font-medium", i.tone === "bad" && "text-down")}>{i.title}</span>
+                    <Link
+                      href={activityHref({ env: i.env, kind: i.kind, service: i.service }, query)}
+                      className={cx("min-w-0 truncate text-[13.5px] font-medium hover:underline", i.tone === "bad" && "text-down")}
+                    >
+                      {i.title}
+                    </Link>
                     {i.service && <span className="flex-none text-[12px] text-fg-3">{i.service}</span>}
                     {many && i.env && <Chip tone="muted" className="flex-none">{i.env}</Chip>}
                     <TimeAgo at={i.at} className="ml-auto flex-none text-[12px] text-fg-3" />
@@ -568,6 +612,7 @@ function ActivityWidget() {
               </li>
             );
           })}
+          {since && <li className="px-0.5 pt-1 text-[12.5px] text-fg-3">{since}</li>}
         </ol>
       )}
     </Frame>
@@ -595,10 +640,16 @@ function Approvals() {
   const r = useApi<{ approvals: ApprovalRow[] }>("/api/approvals?status=pending&limit=50", 15_000);
   const list = (r.data?.approvals ?? []).filter((a) => !a.env || regionMatches(region, regionOf(envs.data, a.env)));
   return (
-    <Frame icon={Hand} href="/automation#approvals" hrefLabel="Open approvals" freshness={fresh(r, 60_000, "approvals")} onRetry={r.reload} extra={list.length ? <Chip tone="accent" className="flex-none tabular-nums">{list.length}</Chip> : undefined}>
-      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading rows={2} />) : !list.length ? (
-        <Quiet icon={<CircleCheck className="size-4" aria-hidden />}>Nothing waiting for a person.</Quiet>
-      ) : (
+    <Frame
+      icon={Hand}
+      href="/automation#approvals"
+      hrefLabel="Open approvals"
+      freshness={fresh(r, 60_000, "approvals")}
+      onRetry={r.reload}
+      extra={list.length ? <Chip tone="accent" className="flex-none tabular-nums">{list.length}</Chip> : undefined}
+      line={r.data && !list.length ? "Nothing waiting for a person." : undefined}
+    >
+      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading rows={2} />) : (
         <ul className="space-y-0.5">
           {list.map((a) => (
             <li key={a.id}>
@@ -618,32 +669,28 @@ function Approvals() {
 
 // ---------- issues ----------
 
-interface IssueRow {
-  env: string;
-  envLabel: string;
-  protected: boolean;
-  key: string;
-  kind: string;
-  name: string;
-  state: State;
-  reasons: string[];
-  since?: number;
-}
-
 function Issues() {
-  const { region } = useFrame();
+  const { widget, region } = useFrame();
   const envs = useEnvs();
-  const r = useApi<IssueRow[]>("/api/issues", 15_000);
-  const list = (r.data ?? []).filter((i) => regionMatches(region, regionOf(envs.data, i.env)));
+  const r = useIssues();
+  const list = r.issues.filter((i) => regionMatches(region, regionOf(envs.data, i.env)));
+  const empty = r.status === "issues" || r.status === "unread" ? "No issues in this region." : noIssuesText(r.status);
   return (
-    <Frame icon={TriangleAlert} href="/?view=overview" hrefLabel="Open the overview" freshness={fresh(r, 90_000, "sampler")} onRetry={r.reload} extra={list.length ? <Chip tone="bad" className="flex-none tabular-nums">{list.length}</Chip> : undefined}>
-      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading />) : !list.length ? (
-        <Quiet icon={<CircleCheck className="size-4 text-up" aria-hidden />}>No issues — everything the console watches is up.</Quiet>
-      ) : (
+    <Frame
+      icon={TriangleAlert}
+      href="/?view=overview"
+      hrefLabel="Open the overview"
+      freshness={fresh(r, 90_000, "sampler")}
+      onRetry={r.reload}
+      extra={list.length ? <Chip tone="bad" className="flex-none tabular-nums">{list.length}</Chip> : undefined}
+      line={r.data && !list.length ? empty : undefined}
+    >
+      {!r.data ? (r.error ? <WidgetError error={r.error} onRetry={r.reload} /> : <Loading />)
+        : str(widget.config.show) === "blocks" ? <IssueBlocks issues={list} /> : (
         <ul className="space-y-0.5">
           {list.map((i) => (
             <li key={`${i.env}/${i.key}`}>
-              <Link href={overviewHref(i.env, i.key === "env" ? undefined : i.key)} className={cx(ROW, "items-start")}>
+              <Link href={i.href ?? overviewHref(i.env, i.key === "env" ? undefined : i.key)} className={cx(ROW, "items-start")}>
                 <StateDot state={i.state} className="mt-1 flex-none" />
                 <span className="min-w-0 flex-1">
                   <span className="flex min-w-0 items-baseline gap-1.5">
@@ -684,11 +731,19 @@ function CiFailures() {
   const f = r.data ? widgetFreshness({ at: r.data.at, error: r.error ? errText(r.error) : undefined, staleAfterMs: 10 * 60_000, source: "GitHub" }) : undefined;
   const freshness = f && r.data?.failed.length ? { ...f, completeness: "partial" as const, notes: r.data.failed.map((x) => `${x} unavailable`) } : f;
   const err = repos.error ?? r.error;
+  const line = repos.data && !list.length ? "No repositories are connected."
+    : r.data && !failures.length ? "Every workflow's latest run passed." : undefined;
   return (
-    <Frame icon={GitBranch} href={`/ci${only ? `?repo=${encodeURIComponent(only)}` : ""}`} hrefLabel="Open CI" freshness={freshness} onRetry={() => r.mutate()} extra={failures.length ? <Chip tone="bad" className="flex-none tabular-nums">{failures.length}</Chip> : undefined}>
-      {!r.data ? (err && !r.data ? <WidgetError error={err} onRetry={() => (repos.error ? repos.reload() : r.mutate())} /> : repos.data && !list.length ? <Quiet>No repositories are connected.</Quiet> : <Loading />) : !failures.length ? (
-        <Quiet icon={<CircleCheck className="size-4 text-up" aria-hidden />}>Every workflow&apos;s latest run passed.</Quiet>
-      ) : (
+    <Frame
+      icon={GitBranch}
+      href={`/ci${only ? `?repo=${encodeURIComponent(only)}` : ""}`}
+      hrefLabel="Open CI"
+      freshness={freshness}
+      onRetry={() => r.mutate()}
+      extra={failures.length ? <Chip tone="bad" className="flex-none tabular-nums">{failures.length}</Chip> : undefined}
+      line={line}
+    >
+      {!r.data ? (err ? <WidgetError error={err} onRetry={() => (repos.error ? repos.reload() : r.mutate())} /> : <Loading />) : (
         <ul className="space-y-0.5">
           {failures.map((run) => (
             <li key={`${run.repo}#${run.id}`}>
@@ -749,6 +804,7 @@ export const WIDGET_VIEWS: Record<WidgetType, { icon: Icon; View: ComponentType 
   activity: { icon: Rocket, View: ActivityWidget },
   approvals: { icon: Hand, View: Approvals },
   issues: { icon: TriangleAlert, View: Issues },
+  requests: { icon: Gauge, View: Requests },
   "ci-failures": { icon: GitBranch, View: CiFailures },
   text: { icon: Type, View: Text },
 };

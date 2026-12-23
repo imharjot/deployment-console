@@ -49,6 +49,7 @@ export interface VarView {
 
 export interface VarsView {
   revision: string; // task definition ARN the list was read from — saves must name it
+  deployment?: string; // the service's current deployment then: a restart has another one on the same revision
   containers: { name: string; main: boolean }[];
   vars: VarView[];
   files: { container: string; file: string; label: string; error?: string; sharedWith?: SharedWith[]; lockedWhy?: string }[];
@@ -92,7 +93,8 @@ async function load(envId: string, service: string) {
   const cloud = await cloudFor(env);
   const [meta, containers] = await Promise.all([metaOf(env, live), cloud.containerEnv(arn)]);
   const main = live.taskDef?.main ?? containers[0]?.container;
-  return { env, live, arn, meta, containers, main, cloud };
+  const deployment = live.deployments.find((d) => d.status === "PRIMARY")?.id;
+  return { env, live, arn, deployment, meta, containers, main, cloud };
 }
 
 // Each env file once, however many containers list it.
@@ -237,7 +239,7 @@ function capabilities(vars: VarView[], files: { file: string }[]) {
 // ---------- list ----------
 
 export async function listVars(envId: string, service: string, user: User): Promise<VarsView> {
-  const { env, live, arn, meta, containers, main, cloud } = await load(envId, service);
+  const { env, live, arn, deployment, meta, containers, main, cloud } = await load(envId, service);
   const [files, index] = await Promise.all([readFiles(cloud, containers), refIndex()]);
   const me = { env: env.id, service };
   const unknownWhy = unknownText(index);
@@ -279,6 +281,7 @@ export async function listVars(envId: string, service: string, user: User): Prom
 
   return {
     revision: arn,
+    ...(deployment ? { deployment } : {}),
     containers: containers.map((c) => ({ name: c.container, main: c.container === main })),
     vars,
     files: fileViews,
@@ -309,7 +312,7 @@ export async function varsProtected(envId: string, service: string): Promise<boo
 // values leave only after the coordinator has committed the audit intent (it refuses with 503 when it can't). No
 // resource is locked — a reveal changes nothing.
 export async function revealVars(envId: string, service: string, user: User, ip: string | undefined) {
-  const { env, arn, meta, containers, cloud } = await load(envId, service);
+  const { env, arn, deployment, meta, containers, cloud } = await load(envId, service);
   if (!can(user, "env", env.protected)) throw new HttpError(403, `your role (${user.role}) can't read variable values — needs ${roleFor("env", env.protected)}`);
   // The console's own secrets (database URL, CONSOLE_SECRET_KEY, GitHub token) would hand whoever reads them the
   // console itself — every session, token and sealed secret. Nobody reads them through the console, admins included.
@@ -347,7 +350,7 @@ export async function revealVars(envId: string, service: string, user: User, ip:
           if (got?.ok) for (const v of envFileVars(parseEnvFile(got.value.text))) values.push({ container: c.container, name: v.name, source: "file", file, ...(why ? { error: why } : { value: v.value }) });
         }
       await h.intent({ names: [...new Set(values.filter((v) => v.value !== undefined).map((v) => v.name))], withheld: [...new Set(values.filter((v) => v.value === undefined).map((v) => v.name))] });
-      return { revision: arn, values };
+      return { revision: arn, ...(deployment ? { deployment } : {}), values };
     },
   );
   return r.result;
@@ -495,7 +498,10 @@ export async function saveVars(envId: string, service: string, body: unknown, us
     const r = await mutate(
       {
         action: "env.update", actor: actorOf(user, ip), env: { id: env.id, label: env.label, protected: strict, region: env.region }, target: service, keys, reason: req.reason,
-        params: { from: arn, objects: [...writes.secrets.map((w) => w.label), ...writes.files.map((w) => w.label)], alsoUsedBy },
+        // `deploys`: a new revision goes live (else the service restarts on the same one). The result keeps its ARN as `to`,
+        // so the verification can tell this change from the revision a circuit breaker went back to.
+        params: { from: arn, deploys: plainEdits.length > 0, objects: [...writes.secrets.map((w) => w.label), ...writes.files.map((w) => w.label)], alsoUsedBy },
+        summarize: (x) => ({ requestId: (x as { requestId: string }).requestId, ...(newRevision ? { to: newRevision } : {}) }),
       },
       async (h) => {
         // Under the lock: the service, the files and the secret versions as they are now.

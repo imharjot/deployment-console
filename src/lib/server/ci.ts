@@ -10,7 +10,7 @@ import { cached, invalidate } from "./cache.ts";
 import { HttpError, errText } from "./errors.ts";
 import { consoleConfig, knownRepos, listEnvs } from "./discovery.ts";
 import { mutate, type MutationActor } from "./mutations.ts";
-import { getCi, getCloud } from "./sources.ts";
+import { getCi, getCloud, type RunFilter } from "./sources.ts";
 
 // Only repositories that discovery mapped to a running service can be read or re-run through the console.
 export async function assertRepo(repo: string | null): Promise<string> {
@@ -18,10 +18,20 @@ export async function assertRepo(repo: string | null): Promise<string> {
   return repo;
 }
 
-export async function runs(repo: string, branch: string | undefined): Promise<CiRun[]> {
-  const ci = await getCi();
-  return (await cached(`runs:${repo}:${branch ?? "*"}`, 10_000, () => ci.runs(repo, branch, 25))).value;
+// A repository's newest runs, cached for 15 s unless told otherwise: the one way the console reads them. Everything that
+// changes the answer is in the key, or a reader that asks for more would get whatever shorter list was asked for first.
+export async function recentRuns(
+  repo: string, branch: string | undefined, count: number, filter: RunFilter = {}, ttlMs = 15_000,
+): Promise<CiRun[]> {
+  const key = ["runs", repo, branch ?? "*", count, filter.status ?? "", filter.from ?? "", filter.to ?? ""].join(":");
+  return (await cached(key, ttlMs, async () => (await getCi()).runs(repo, branch, count, filter))).value;
 }
+
+// What a branch's readers share (chart markers, the activity feed, a revision's CI result): one entry per branch.
+export const BRANCH_RUNS = 50;
+// One page of the CI page's list. Fewer than this means there are no older ones.
+const RUNS_PAGE = 25;
+export const runs = (repo: string, branch: string | undefined, filter?: RunFilter) => recentRuns(repo, branch, RUNS_PAGE, filter);
 
 // What the run detail says about deploying (R03): the resolved environment, how sure that is, and what each re-run
 // mode needs. The CI page shows it next to the re-run buttons; the server re-checks everything on the re-run itself.

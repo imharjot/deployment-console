@@ -9,11 +9,26 @@ test("list-price estimates: Fargate, EC2 sizes, RDS, unknown types", () => {
   assert.equal(ec2Hourly("t3.micro"), 0.0104);
   assert.equal(ec2Hourly("m5.2xlarge"), 0.384);
   assert.equal(ec2Hourly("x9.large"), undefined);
-  assert.equal(rdsHourly("db.t4g.micro")?.toFixed(4), "0.0161");
-  assert.equal(rdsHourly("db.t4g.micro", true)! / rdsHourly("db.t4g.micro")!, 2);
+  assert.equal(rdsHourly("db.t4g.micro", "postgres")?.toFixed(4), "0.0161");
+  assert.equal(rdsHourly("db.t4g.micro", "postgres", true)! / rdsHourly("db.t4g.micro", "postgres")!, 2);
   assert.equal(Math.round(monthly(0.1)), 73);
   assert.equal(usd(12.345), "$12.35");
   assert.equal(usd(1234.5), "$1,235");
+});
+
+test("a database is priced as its own engine or not at all; sizes scale to any xlarge", () => {
+  for (const engine of ["oracle-ee", "sqlserver-se", "db2-se", ""]) assert.equal(rdsHourly("db.m6g.large", engine), undefined, engine);
+  const r = ratesFrom(undefined, "ap-south-1");
+  for (const engine of ["mysql", "mariadb", "aurora-postgresql", "aurora-mysql"]) {
+    const own = LIST_PRICES["ap-south-1"].rds[engine]?.["db.m6g"];
+    assert.equal(rdsHourly("db.m6g.large", engine, false, r), own, `${engine}: the table's own price, never PostgreSQL's`);
+  }
+  const ledger = { id: "ledger", instanceClass: "db.m6g.large", multiAz: false, status: "available", engine: "oracle-ee" };
+  const est = estimateRunRate({ services: [], hosts: [], caches: [], databases: [ledger] });
+  assert.deepEqual([est.monthly, est.unpriced, est.items[0].monthly, est.items[0].note], [0, ["ledger"], null, "oracle-ee isn't in the price table"]);
+  assert.equal(ec2Hourly("m5.24xlarge"), 48 * 0.096);
+  assert.equal(ec2Hourly("m5.9xlarge"), 18 * 0.096);
+  assert.equal(ec2Hourly("m5.metal"), undefined);
 });
 
 test("cache prices: node size scaling, Valkey discount, unknown node types", () => {
@@ -32,13 +47,13 @@ test("list prices are the resource's region's; a region the table lacks is price
   const r = ratesFrom(undefined, "ap-south-1");
   const table = LIST_PRICES["ap-south-1"];
   assert.deepEqual([r.region, r.fargateVcpuHour, r.fargateGbHour], ["ap-south-1", ...table.fargate!]);
-  assert.equal(rdsHourly("db.m7g.large", false, r), table.rds["db.m7g"]);
-  assert.ok(rdsHourly("db.m7g.large", false, r)! > 1.3 * rdsHourly("db.m7g.large")!, "RDS in ap-south-1 lists well above us-east-1");
+  assert.equal(rdsHourly("db.m7g.large", "postgres", false, r), table.rds.postgres["db.m7g"]);
+  assert.ok(rdsHourly("db.m7g.large", "postgres", false, r)! > 1.3 * rdsHourly("db.m7g.large", "postgres")!, "RDS in ap-south-1 lists well above us-east-1");
   assert.equal(ec2Hourly("t3a.small", r), table.ec2.t3a / 4);
   assert.equal(cacheHourly("cache.t4g.micro", "valkey", r), (table.cache["cache.t4g"] / 8) * 0.8);
   assert.equal(ratesFrom({ fargateVcpuHour: 0.05 }, "ap-south-1").fargateVcpuHour, 0.05, "console.config.json still wins");
   assert.deepEqual(ratesFrom(undefined, "xx-nowhere-1"), DEFAULT_RATES);
-  for (const [region, p] of Object.entries(LIST_PRICES)) assert.ok(p.fargate && Object.keys(p.ec2).length && Object.keys(p.rds).length, region);
+  for (const [region, p] of Object.entries(LIST_PRICES)) assert.ok(p.fargate && Object.keys(p.ec2).length && Object.keys(p.rds.postgres).length, region);
 });
 
 test("leftovers: the inventory's tag-only environments and loose resources, minus what was already priced", () => {
@@ -58,7 +73,7 @@ test("leftovers: the inventory's tag-only environments and loose resources, minu
   assert.deepEqual(got[1].caches[0], { id: "acme-sessions", nodeType: "cache.t4g.micro", nodes: 2, engine: "valkey", status: "available" });
   const staging = estimateRunRate({ services: [], ...got[0] }, ratesFrom(undefined, got[0].region));
   const p = LIST_PRICES["eu-west-1"];
-  assert.equal(staging.monthly.toFixed(6), monthly(p.ec2.t3a / 4 + p.rds["db.t4g"] / 4).toFixed(6));
+  assert.equal(staging.monthly.toFixed(6), monthly(p.ec2.t3a / 4 + p.rds.postgres["db.t4g"] / 4).toFixed(6));
 });
 
 test("run-rate estimate: Fargate by size × running, EC2 services ride on their host, stopped things cost nothing", () => {
@@ -85,7 +100,7 @@ test("run-rate estimate: Fargate by size × running, EC2 services ride on their 
   assert.equal(by("idle").monthly, 0);
   assert.equal(by("i-1").monthly, monthly(ec2Hourly("t3a.small")!));
   assert.equal(by("i-2").monthly, 0);
-  assert.equal(by("pg").monthly, monthly(rdsHourly("db.t4g.micro", true)!));
+  assert.equal(by("pg").monthly, monthly(rdsHourly("db.t4g.micro", "postgres", true)!));
   assert.equal(by("old").monthly, 0);
   assert.equal(by("kv").monthly, monthly(cacheHourly("cache.t4g.small")! * 2));
   assert.deepEqual(est.unpriced, ["nosize", "odd"], "EC2-hosted services are not 'unpriced'");

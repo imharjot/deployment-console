@@ -18,6 +18,10 @@ export const DOCS: { section: string; pages: { slug: string; title: string }[] }
     { slug: "notes", title: "Notes" },
   ] },
   { section: "Operate", pages: [
+    { slug: "changes", title: "What changed" },
+    { slug: "metrics", title: "Metrics" },
+    { slug: "logs", title: "Logs" },
+    { slug: "log-queries", title: "Log filters" },
     { slug: "dashboards", title: "Dashboards" },
     { slug: "auth", title: "Sign-in & roles" },
     { slug: "integrations", title: "Integrations" },
@@ -39,3 +43,13 @@ export const DOCS: { section: string; pages: { slug: string; title: string }[] }
 ];
 
 export const ALL_PAGES = DOCS.flatMap((s) => s.pages);
+
+const REPO_FILES = "https://github.com/imharjot/deployment-console/blob/master/";
+
+// Where a link in docs/ leads inside the console, so that one link works here and on GitHub: another page
+// ("discovery.md#tags" → "/docs/discovery#tags"), or a file outside docs/, which only GitHub has ("../infra/x.yml").
+export function docHref(href: string): string {
+  if (href.startsWith("../")) return REPO_FILES + href.slice(3);
+  const page = /^([\w-]+)\.md(#.*)?$/.exec(href);
+  return page ? `/docs/${page[1] === "index" ? "" : page[1]}${page[2] ?? ""}` : href;
+}

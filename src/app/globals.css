@@ -4,11 +4,12 @@
 
 /* ==========================================================================
    Obsidian & Porcelain — the console's visual language.
-   Quiet and editorial: flat surfaces separated by hairlines, one warm metallic
-   accent (champagne) for focus, the active item, links and the selected
-   environment, state colours for health, and identity hues (--hue-*, --kind-*,
-   --cat-*, --edge-*) that tell kinds of things apart: compute blue, data violet,
-   caches teal, the edge cyan, messaging pink.
+   Quiet and plain: flat surfaces separated by hairlines, and colour only where it
+   says something. One blue accent for links, focus, the active item and the
+   selected environment. Green, amber and red mean state or a warning, never decoration.
+   Identity hues (--kind-*, --cat-*, --edge-*) tell kinds of things apart on the
+   maps and in resource lists; pages, tiles and navigation stay neutral. The rules
+   are checked in src/lib/theme-colours.test.ts.
 
    Usage
    - Surfaces: bg-bg (page) → bg-panel (cards) → bg-panel-2 (wells, inputs) → bg-panel-3 (hover, pressed).
@@ -19,7 +20,7 @@
    - Destructive: text-down border-down/40 bg-down/8 (see <Button variant="danger">).
    - State colours: up, degraded, down, deploying, stopped, boxstopped, unknown. Use them as text, as
      8–10% tints and as 25–30% hairlines; healthy things stay neutral.
-   - Type: font-display (Bricolage Grotesque, semibold) for page titles and hero numbers; every h1 uses it.
+   - Type: font-display (Bricolage Grotesque, semibold) for page titles (20–22px) and headline numbers; every h1 uses it.
      `eyebrow` for small uppercase section labels; Manrope / JetBrains Mono for everything else.
      Body text is 14px; captions 12–13px. Nothing below 11px.
    - Radius: rounded-lg 10px controls · rounded-xl 12px wells · rounded-2xl 14px cards · rounded-3xl 18px canvases.
@@ -43,12 +44,12 @@
   --primary: #111111;
   --primary-fg: #fafaf9;
   --primary-hover: #2a2a2a;
-  --accent: #806337;
+  --accent: #1f5fbf;
   --accent-fg: #ffffff;
   /* The checkbox tick, in --accent-fg. */
   --check-mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23ffffff' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 8.25l2.6 2.6L12 5.4'/%3E%3C/svg%3E");
-  --accent-soft: rgba(128, 99, 55, 0.1);
-  --focus: rgba(128, 99, 55, 0.6);
+  --accent-soft: rgba(31, 95, 191, 0.08);
+  --focus: rgba(31, 95, 191, 0.65);
 
   --shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.02), 0 1px 2px rgba(0, 0, 0, 0.04), 0 6px 16px -10px rgba(0, 0, 0, 0.1);
   --shadow-lg: 0 1px 2px rgba(0, 0, 0, 0.04), 0 16px 40px -16px rgba(0, 0, 0, 0.16), 0 40px 80px -40px rgba(0, 0, 0, 0.2);
@@ -62,33 +63,34 @@
   --boxstopped: #6a5f4f;
   --unknown: #5a5a5a;
 
-  /* categorical series (charts); lines only, ≥3:1 on the surface */
-  --series-1: #4a7aa3;
-  --series-2: #9a7644;
-  --series-3: #4f8a64;
-  --series-4: #b8574a;
-  --series-5: #7a6aa3;
-  --series-6: #3f8a82;
-  --series-7: #93802f;
+  /* Categorical series (charts, a log line's service): lines and swatches, ≥ 3:1 on panels. No green, amber or red. The
+     five a chart uses first (1, 3, 5, 6, 8) stay apart for colour-blind readers too, any pair of them. */
+  --series-1: #0f5199;
+  --series-2: #945198;
+  --series-3: #37a1b8;
+  --series-4: #1174b4;
+  --series-5: #796eda;
+  --series-6: #8b1d67;
+  --series-7: #4693f1;
   --series-8: #6e6e6e;
 
-  /* identity hues: what a thing IS (compute, data, network…). State colours above say how it's doing; these never do.
-     Icons, chips, lane titles and connection lines only, at ≥ 3:1 on panels. */
+  /* identity hues: what a thing IS (compute, data, network…), on the maps and in resource lists only. State colours
+     above say how it's doing; these never do, and none of them is green, amber or red. ≥ 3:1 on panels. */
   --hue-blue: #2563c9;
   --hue-violet: #7446cf;
-  --hue-teal: #0b8a7e;
-  --hue-cyan: #0e7fa3;
-  --hue-pink: #c03a85;
-  --hue-orange: #c25a1c;
+  --hue-teal: #0a8390;
+  --hue-cyan: #1480bd;
+  --hue-pink: #c03a90;
+  --hue-plum: #83407f;
   --hue-indigo: #4a52d0;
-  --hue-rose: #c0405a;
-  --hue-lime: #5b8a14;
+  --hue-mauve: #a2559c;
+  --hue-steel: #45749b;
   --hue-slate: #5d6878;
 
   --log-bg: #fcfcfb;
   --log-row-hover: #f2f2f0;
-  --log-sel: rgba(128, 99, 55, 0.12);
-  --log-mark: rgba(214, 170, 80, 0.35);
+  --log-sel: rgba(31, 95, 191, 0.1);
+  --log-mark: rgba(31, 95, 191, 0.24);
 
   /* motion: enters land softly, exits accelerate away (mirrors src/components/motion.tsx) */
   --ease-out-soft: cubic-bezier(0.32, 0.72, 0, 1);
@@ -111,11 +113,11 @@
   --primary: #edebe6;
   --primary-fg: #0a0a0b;
   --primary-hover: #ffffff;
-  --accent: #cdb38b;
-  --accent-fg: #17130c;
-  --check-mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%2317130c' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 8.25l2.6 2.6L12 5.4'/%3E%3C/svg%3E");
-  --accent-soft: rgba(205, 179, 139, 0.12);
-  --focus: rgba(205, 179, 139, 0.65);
+  --accent: #8ab4f8;
+  --accent-fg: #0a1424;
+  --check-mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%230a1424' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 8.25l2.6 2.6L12 5.4'/%3E%3C/svg%3E");
+  --accent-soft: rgba(138, 180, 248, 0.12);
+  --focus: rgba(138, 180, 248, 0.7);
 
   /* Dark elevation is a faint top highlight, not a shadow; floating layers add depth below. */
   --shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
@@ -130,37 +132,37 @@
   --boxstopped: #b0a899;
   --unknown: #9e9e9e;
 
-  --series-1: #a8c0d6;
-  --series-2: #d4b58a;
-  --series-3: #93bba2;
-  --series-4: #e0968a;
-  --series-5: #b3a8cf;
-  --series-6: #8fbfb8;
-  --series-7: #d2bd7e;
+  --series-1: #2171cc;
+  --series-2: #f7add6;
+  --series-3: #45dcfc;
+  --series-4: #3292b3;
+  --series-5: #a484f3;
+  --series-6: #955a89;
+  --series-7: #9eacf1;
   --series-8: #a8a8a8;
 
   --hue-blue: #6ea8fe;
   --hue-violet: #b195f7;
-  --hue-teal: #45c9bc;
-  --hue-cyan: #5ec6e6;
-  --hue-pink: #ee7fbd;
-  --hue-orange: #f0975f;
+  --hue-teal: #4cc6d6;
+  --hue-cyan: #62b6f0;
+  --hue-pink: #ee7fc6;
+  --hue-plum: #c98bc4;
   --hue-indigo: #8f97fb;
-  --hue-rose: #f28b9b;
-  --hue-lime: #a6d36a;
+  --hue-mauve: #dca4d6;
+  --hue-steel: #8fb2d3;
   --hue-slate: #a0aab8;
 
   --log-bg: #0c0c0d;
   --log-row-hover: #141416;
-  --log-sel: rgba(205, 179, 139, 0.14);
-  --log-mark: rgba(214, 170, 80, 0.28);
+  --log-sel: rgba(138, 180, 248, 0.14);
+  --log-mark: rgba(138, 180, 248, 0.32);
 }
 
 /* What each identity hue stands for. Overview kinds, cloud-map categories and connection kinds share one vocabulary:
    compute is blue, data violet, caches and storage teal, the edge and load balancers cyan, messaging pink. */
 :root {
   --kind-service: var(--hue-blue);
-  --kind-box: var(--hue-orange);
+  --kind-box: var(--hue-plum);
   --kind-database: var(--hue-violet);
   --kind-cache: var(--hue-teal);
   --kind-loadbalancer: var(--hue-cyan);
@@ -173,9 +175,9 @@
   --cat-storage: var(--hue-teal);
   --cat-external: var(--hue-slate);
   --cat-network: var(--hue-indigo);
-  --cat-security: var(--hue-rose);
-  --cat-observability: var(--hue-lime);
-  --cat-delivery: var(--hue-orange);
+  --cat-security: var(--hue-mauve);
+  --cat-observability: var(--hue-steel);
+  --cat-delivery: var(--hue-plum);
   --cat-other: var(--hue-slate);
 
   --edge-http: var(--hue-blue);
@@ -336,7 +338,7 @@ body {
     font-weight: 600;
     letter-spacing: -0.02em;
   }
-  /* Keyboard focus only: a champagne ring that follows each element's own radius. */
+  /* Keyboard focus only: an accent ring that follows each element's own radius. */
   :focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
@@ -511,7 +513,7 @@ body {
   }
 }
 
-/* Newly arrived list rows: a champagne tint that fades back to the row's own background. */
+/* Newly arrived list rows: an accent tint that fades back to the row's own background. */
 .row-arrive {
   animation: row-arrive 1.4s var(--ease-out-soft);
 }
@@ -524,29 +526,6 @@ body {
 .fade-in {
   animation: fade-in 0.28s var(--ease-out-soft) both;
 }
-/* Grids and lists arrive in a quick cascade: each child rises 6px, 35ms after the one before (the first 12; the rest
-   with the twelfth). Transform and opacity only. */
-.stagger > * {
-  animation: rise-in 0.42s var(--ease-out-soft) both;
-}
-.stagger > :nth-child(2) { animation-delay: 35ms; }
-.stagger > :nth-child(3) { animation-delay: 70ms; }
-.stagger > :nth-child(4) { animation-delay: 105ms; }
-.stagger > :nth-child(5) { animation-delay: 140ms; }
-.stagger > :nth-child(6) { animation-delay: 175ms; }
-.stagger > :nth-child(7) { animation-delay: 210ms; }
-.stagger > :nth-child(8) { animation-delay: 245ms; }
-.stagger > :nth-child(9) { animation-delay: 280ms; }
-.stagger > :nth-child(10) { animation-delay: 315ms; }
-.stagger > :nth-child(11) { animation-delay: 350ms; }
-.stagger > :nth-child(n + 12) { animation-delay: 385ms; }
-@keyframes rise-in {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-}
-
 @keyframes fade-in {
   from {
     opacity: 0;
@@ -610,9 +589,6 @@ mark.hl {
   animation: none !important;
   display: none;
 }
-[data-perf="lite"] .stagger > * {
-  animation: none;
-}
 
 @media (prefers-reduced-motion: reduce) {
   .dot,
@@ -622,7 +598,6 @@ mark.hl {
   .skeleton::after,
   .row-arrive,
   .fade-in,
-  .stagger > *,
   .edge-pulse {
     animation: none !important;
   }

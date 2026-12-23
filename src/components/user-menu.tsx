@@ -1,21 +1,24 @@
 "use client";
-// The signed-in user in the sidebar footer: avatar, name, role. The menu opens Account, Settings (admins) and Sign out.
+// The signed-in user in the sidebar footer: avatar, name, role. The menu opens Account, the theme, the keyboard shortcuts,
+// the docs and Sign out: what someone looks for once, not on every page.
 // Also home to the small identity pieces other pages reuse (useMe, Avatar, RoleChip, ROLE_INFO).
 import { AnimatePresence, motion } from "motion/react";
-import { LogOut, Settings, UserRound } from "lucide-react";
+import { BookOpen, Keyboard, LogOut, Moon, Settings, Sun, UserRound } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import useSWR from "swr";
 import { postJson } from "@/lib/client/api";
+import { useTheme } from "@/lib/client/theme";
 import type { Perm, Role } from "@/lib/rbac";
 import { Modal, Portal, popover, usePhone } from "./motion";
-import { Chip, cx } from "./ui";
+import { Chip, Kbd, cx } from "./ui";
 
 export interface Me {
   email: string;
   user: { id: string; email: string; name: string | null; role: Role };
   perms: Perm[];
   source: string;
+  connection?: string; // the AWS connection this page was loaded with
   authMode: "session" | "alb" | "dev" | null;
   loginMethods: { password: boolean; sso: { label: string } | null };
   via: "session" | "alb" | "dev" | null;
@@ -78,8 +81,10 @@ export async function signOut() {
   }
 }
 
-export function UserMenu({ collapsed }: { collapsed: boolean }) {
+// `onKeys` opens the shortcuts' help.
+export function UserMenu({ collapsed, onKeys }: { collapsed: boolean; onKeys(): void }) {
   const me = useMe().data;
+  const { theme, toggle: toggleTheme } = useTheme();
   const phone = usePhone();
   const [pos, setPos] = useState<CSSProperties | null>(null); // open when set
   const trigger = useRef<HTMLButtonElement>(null);
@@ -109,6 +114,11 @@ export function UserMenu({ collapsed }: { collapsed: boolean }) {
       window.removeEventListener("resize", close);
     };
   }, [pos, phone]);
+  // The menu is drawn at the end of the page, out of Tab's way: focus goes into it, and Escape brings it back.
+  const open = !!pos;
+  useEffect(() => {
+    if (open) menu.current?.querySelector<HTMLElement>("[role=menuitem]")?.focus({ preventScroll: true });
+  }, [open]);
 
   if (!me) return <div className={cx("skeleton rounded-lg", collapsed ? "mx-auto size-9" : "h-11")} />;
 
@@ -121,6 +131,15 @@ export function UserMenu({ collapsed }: { collapsed: boolean }) {
     setPos(collapsed ? { left: r.right + 8, bottom: window.innerHeight - r.bottom } : { left: r.left, bottom: window.innerHeight - r.top + 8, width: Math.max(r.width, 248) });
   };
   const close = () => setPos(null);
+  const onKeyDown = (e: ReactKeyboardEvent) => {
+    if (e.key === "Tab" && !phone) return close(); // on, from the button the menu belongs to
+    const items = [...(menu.current?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])];
+    const at = items.indexOf(document.activeElement as HTMLElement);
+    const to = e.key === "ArrowDown" ? at + 1 : e.key === "ArrowUp" ? at - 1 : e.key === "Home" ? 0 : e.key === "End" ? -1 : undefined;
+    if (to === undefined || !items.length) return;
+    e.preventDefault();
+    items.at(to % items.length)?.focus();
+  };
   const item = "press flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[14px] text-fg-2 hover:bg-panel-3 hover:text-fg pointer-coarse:py-3 pointer-coarse:text-[16px]";
   const body = (
     <>
@@ -144,6 +163,15 @@ export function UserMenu({ collapsed }: { collapsed: boolean }) {
           <Settings className="size-4" strokeWidth={1.75} /> Settings
         </Link>
       )}
+      <button role="menuitem" onClick={toggleTheme} className={item}>
+        {theme === "dark" ? <Sun className="size-4" strokeWidth={1.75} /> : <Moon className="size-4" strokeWidth={1.75} />} {theme === "dark" ? "Light theme" : "Dark theme"}
+      </button>
+      <button role="menuitem" onClick={() => { close(); onKeys(); }} className={item}>
+        <Keyboard className="size-4" strokeWidth={1.75} /> Keyboard shortcuts <span className="ml-auto"><Kbd>?</Kbd></span>
+      </button>
+      <Link role="menuitem" href="/docs" onClick={close} className={item}>
+        <BookOpen className="size-4" strokeWidth={1.75} /> Docs
+      </Link>
       <div className="my-1 h-px bg-line" />
       {me.via === "alb" ? (
         <div className="px-2.5 py-2 text-[12px] text-fg-3">Signed in through the load balancer. Sign out of your identity provider to end the session.</div>
@@ -180,7 +208,7 @@ export function UserMenu({ collapsed }: { collapsed: boolean }) {
         <AnimatePresence>
           {pos && (
             <Modal onClose={close} z="z-[80]" aria-label="Account">
-              <div ref={menu} role="menu" className="p-2 pb-3">
+              <div ref={menu} role="menu" onKeyDown={onKeyDown} className="p-2 pb-3">
                 {body}
               </div>
             </Modal>
@@ -196,6 +224,7 @@ export function UserMenu({ collapsed }: { collapsed: boolean }) {
                 initial={{ opacity: 0, scale: 0.97, y: 4 }}
                 role="menu"
                 aria-label="Account"
+                onKeyDown={onKeyDown}
                 style={{ ...pos, transformOrigin: collapsed ? "bottom left" : "bottom center" }}
                 className={cx("fixed z-[80] rounded-xl border border-line bg-panel p-1.5 text-left shadow-float", collapsed && "w-64")}
               >

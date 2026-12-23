@@ -51,6 +51,15 @@ export function nameProblem(name: string): string | undefined {
   return undefined;
 }
 
+// The rollout a service's variables were read in. The revision alone doesn't tell: saving a secret or an env file
+// restarts the service on the same revision, as a new deployment (undefined where ECS lists none).
+export interface Rollout {
+  revision: string;
+  deployment?: string;
+}
+// Whether values revealed at `a` are still what the service runs at `b`.
+export const sameRollout = (a: Rollout, b: Rollout) => a.revision === b.revision && a.deployment === b.deployment;
+
 // ---------- env files (KEY=VALUE, one per line) ----------
 
 export type EnvLine = { kind: "var"; name: string; value: string; text: string } | { kind: "other"; text: string };
@@ -88,7 +97,8 @@ export function editEnvFile(text: string, set: Record<string, string>, remove: s
   return `${out.join(eol).replace(/(\r?\n)+$/, "")}${eol}`;
 }
 
-// "Edit as .env" in the UI: text → ordered name/value pairs (last one wins), with problems reported per line.
+// .env text as a person types or pastes it: ordered name/value pairs (last one wins), with problems reported per line. formatDotenv and
+// applyDotenv below are the editor's way out to text and back.
 export function parseDotenv(text: string): { vars: { name: string; value: string }[]; problems: string[] } {
   const problems: string[] = [];
   const vars = new Map<string, string>();
@@ -112,6 +122,131 @@ export interface VarChanges {
   secrets: { container: string; name: string; value: string }[]; // new value for an existing secret reference
   files: { container: string; file: string; set: Record<string, string>; remove: string[] }[];
 }
+
+// ---------- the editor's draft ----------
+
+// One variable being edited. `original` is the value it had when editing started; undefined for one the person added.
+export interface DraftVar {
+  id: string;
+  container: string;
+  name: string;
+  source: VarSource;
+  file?: string;
+  value: string;
+  original?: string;
+  deleted?: boolean;
+}
+
+// An edit in progress. `revision` is the task definition its values were read from: a save names it, so an edit started
+// before a deploy is refused instead of undoing that deploy. `text` is set while "Edit as .env" is open.
+export interface VarsDraft<T extends DraftVar = DraftVar> {
+  revision: string;
+  main: string; // the container whose plain variables "Edit as .env" shows
+  rows: T[];
+  text?: string;
+}
+
+export const isSecret = (source: VarSource) => source === "ssm" || source === "secretsmanager";
+export const hasLineBreak = (value: string) => /[\r\n]/.test(value);
+
+const plainOf = (d: DraftVar, container: string) => d.source === "plain" && d.container === container;
+// Whether NAME=value on one line reads back as exactly this variable.
+function fitsLine(d: DraftVar): boolean {
+  const { vars, problems } = parseDotenv(`${d.name}=${d.value}`);
+  return !problems.length && vars.length === 1 && vars[0].name === d.name && vars[0].value === d.value;
+}
+
+// A container's plain variables as .env text. A value of several lines (a certificate, formatted JSON) or a name the
+// text form can't hold is left out and named, never cut short: applyDotenv leaves those as they are.
+export function formatDotenv(rows: readonly DraftVar[], container: string): { text: string; leftOut: string[] } {
+  const mine = rows.filter((d) => plainOf(d, container) && !d.deleted);
+  return {
+    text: mine.filter(fitsLine).map((d) => `${d.name}=${d.value}`).join("\n"),
+    leftOut: mine.filter((d) => !fitsLine(d) && (d.name || d.value)).map((d) => d.name || "a variable with no name yet"),
+  };
+}
+
+// The text replaces what formatDotenv put in it: changed values, new names, and a removal for each name no longer there.
+export function applyDotenv<T extends DraftVar>(rows: T[], container: string, text: string): { rows: (T | DraftVar)[]; problems: string[] } {
+  const { vars, problems } = parseDotenv(text);
+  const kept = new Set(rows.filter((d) => plainOf(d, container) && !d.deleted && !fitsLine(d)).map((d) => d.name));
+  for (const v of vars) if (kept.has(v.name)) problems.push(`${v.name} isn't in this text because a line can't hold its value: change it in the list`);
+  if (problems.length) return { rows, problems };
+  const typed = new Map(vars.map((v) => [v.name, v.value]));
+  const next = rows.flatMap((d): (T | DraftVar)[] => {
+    if (!plainOf(d, container) || (!d.deleted && !fitsLine(d))) return [d];
+    const value = typed.get(d.name);
+    typed.delete(d.name);
+    if (value === undefined) return d.original === undefined ? [] : [d.deleted ? d : { ...d, deleted: true }];
+    return [d.deleted || value !== d.value ? { ...d, value, deleted: false } : d];
+  });
+  for (const [name, value] of typed) next.push({ id: `text:${name}`, container, name, value, source: "plain" });
+  return { rows: next, problems };
+}
+
+// What saving a draft changes. A row nobody touched is never sent.
+export function varChanges(rows: readonly DraftVar[]): VarChanges {
+  const plain = new Map<string, VarChanges["plain"][number]>();
+  const files = new Map<string, VarChanges["files"][number]>();
+  const secrets: VarChanges["secrets"] = [];
+  for (const d of rows) {
+    const changed = d.original === undefined || d.value !== d.original;
+    if (isSecret(d.source)) {
+      if (changed && d.value) secrets.push({ container: d.container, name: d.name, value: d.value });
+      continue;
+    }
+    const bucket = d.source === "file"
+      ? files.get(d.file!) ?? files.set(d.file!, { container: d.container, file: d.file!, set: {}, remove: [] }).get(d.file!)!
+      : plain.get(d.container) ?? plain.set(d.container, { container: d.container, set: {}, remove: [] }).get(d.container)!;
+    if (d.deleted) {
+      if (d.original !== undefined) bucket.remove.push(d.name);
+    } else if (changed && d.name) bucket.set[d.name] = d.value;
+  }
+  const keep = <T extends { set: Record<string, string>; remove: string[] }>(x: T) => Object.keys(x.set).length > 0 || x.remove.length > 0;
+  return { plain: [...plain.values()].filter(keep), secrets, files: [...files.values()].filter(keep) };
+}
+
+// Why a draft can't be saved yet: everything a save would refuse, or drop without a word.
+export function draftProblems(rows: readonly DraftVar[]): string[] {
+  const out: string[] = [];
+  const groups = new Map<string, DraftVar[]>();
+  for (const d of rows) {
+    if (d.deleted) continue;
+    const added = d.original === undefined;
+    if (added && !d.name) {
+      out.push("a new variable has no name");
+      continue;
+    }
+    const bad = added ? nameProblem(d.name) : undefined;
+    if (bad) out.push(bad);
+    if (d.source === "file" && hasLineBreak(d.value)) out.push(`${d.name}: a value in an env file can't contain a line break`);
+    if (isSecret(d.source) && d.original && !d.value) out.push(`${d.name}: a secret's value can't be empty`);
+    const k = `${d.file ?? d.container}|${d.name}`;
+    groups.set(k, [...(groups.get(k) ?? []), d]);
+  }
+  // An env file may repeat a name already (the last one counts): only a row added here is a mistake.
+  for (const same of groups.values())
+    if (same.length > 1 && same.some((d) => d.source !== "file" || d.original === undefined))
+      out.push(`${same[0].name} is defined more than once in ${same[0].file?.split("/").pop() ?? same[0].container}`);
+  return out;
+}
+
+// Whether going back from "Edit as .env" to the list would lose something typed.
+export const textDirty = (d: VarsDraft) => d.text !== undefined && d.text !== formatDotenv(d.rows, d.main).text;
+
+// Whether closing the editor would lose anything typed: also a half-filled new row, or text not applied yet.
+export function draftDirty(d: VarsDraft | null): boolean {
+  if (!d) return false;
+  const c = varChanges(d.rows);
+  return (
+    c.plain.length + c.secrets.length + c.files.length > 0 ||
+    d.rows.some((r) => r.original === undefined ? !!(r.name || r.value) : isSecret(r.source) && r.value !== r.original) ||
+    textDirty(d)
+  );
+}
+
+// What was typed into a textarea, which turns every line ending into \n, with the endings the value had before.
+export const keepLineEndings = (before: string, typed: string) => (before.includes("\r\n") ? typed.replace(/\r?\n/g, "\r\n") : typed);
 
 export interface Summary {
   source: VarSource | "task-definition";

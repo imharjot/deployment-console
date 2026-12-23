@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DEMO_CONNECTION_ID } from "../../lib/agents/connection-rules.ts";
-import { DEMO_CONNECTION, MAX_QUESTION, NOT_SENT, checkQuestion, ecsStateWord, ecsUnhealthy, mapStateWord, mapUnhealthy, myAssistantRuns, normalizeConnections, normalizeRunList, parseThread, pickConnection, questionFor, questionToKeep, startError } from "./model.ts";
+import { DEMO_CONNECTION, MAX_QUESTION, NOT_SENT, checkQuestion, ecsStateWord, ecsUnhealthy, mapStateWord, mapUnhealthy, myAssistantRuns, normalizeConnections, normalizeRunList, parseThread, pickConnection, questionFor, questionToKeep, startError, whyLabel } from "./model.ts";
 
 test("pickConnection: the last one used if usable, else the demo model, else the first usable", () => {
   const all = normalizeConnections({
@@ -32,6 +32,18 @@ test("questionFor names the resource and its key, so the run is scoped to it", (
   assert.equal(mapUnhealthy("error") && mapUnhealthy("warning"), true);
   assert.equal(mapUnhealthy("unknown") || mapUnhealthy("stopped") || mapUnhealthy("ok"), false);
   assert.match(questionFor("why", { key: "arn:aws:sqs:us-east-1:123456789012:orders", name: "orders", kind: "SQS queue", stateWord: mapStateWord("warning") }), /^Why is the SQS queue orders showing a warning\? /);
+});
+
+test("a question about an issue names what is wrong: the state only when the state is", () => {
+  const pg = { key: "k", name: "pg", kind: "database", envLabel: "Production", stateWord: ecsStateWord("DEGRADED") };
+  const asked = (["state", "rollout", "alarm", "requests"] as const).map((source) => [whyLabel({ ...pg, source }), questionFor("why", { ...pg, source }).split("? ")[0]]);
+  assert.deepEqual(asked, [
+    ["Why is pg in Production degraded?", "Why is the database pg in Production degraded"],
+    ["Why did the last rollout of pg in Production fail?", "Why did the last rollout of the database pg in Production fail"],
+    ["Why is an alarm on pg in Production firing?", "Why is an alarm on the database pg in Production firing"],
+    ["Why are requests to pg in Production failing?", "Why are requests to the database pg in Production failing"],
+  ]);
+  assert.equal(whyLabel({ name: "queue-depth", kind: "alarm", envLabel: "us-east-1", source: "alarm" }), "Why is the alarm queue-depth in us-east-1 firing?");
 });
 
 test("checkQuestion blocks text that looks like a secret and never echoes it", () => {

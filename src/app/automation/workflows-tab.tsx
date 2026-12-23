@@ -71,11 +71,11 @@ const columns: Column<WorkflowItem>[] = [
   { key: "state", header: "State", slot: "end", cell: (w) => <Chip tone={STATE_TONE[w.state] ?? "muted"}>{w.state}</Chip> },
   { key: "trigger", header: "Trigger", label: "trigger", slot: "meta", className: "text-fg-2", cell: (w) => triggerLabel((Array.isArray(w.trigger) ? w.trigger[0] : w.trigger) as Parameters<typeof triggerLabel>[0]) },
   { key: "scope", header: "Acts on", label: "on", slot: "meta", className: "text-fg-2 @min-2xl:max-w-[260px]", cell: (w) => (w.scope ? scopeText(w.scope) : null) },
-  { key: "published", header: "Published", label: "published", slot: "meta", className: "whitespace-nowrap text-fg-2", cell: (w) => (w.publishedAt ? <span title={stamp(w.publishedAt)}><TimeAgo at={w.publishedAt} /></span> : null) },
+  { key: "published", header: "Published", label: "published", slot: "meta", className: "whitespace-nowrap text-fg-2", cell: (w) => (w.publishedAt ? <TimeAgo at={w.publishedAt} /> : null) },
 ];
 
 function WorkflowList() {
-  const { data, error, isLoading } = useSWR<{ workflows: WorkflowItem[] }>(BASE, { refreshInterval: 60_000, shouldRetryOnError: false });
+  const { data, error, isLoading } = useSWR<{ workflows: WorkflowItem[] }>(BASE, { refreshInterval: 60_000 });
   const [creating, setCreating] = useState(false);
   const unavailable = error instanceof ApiError && error.status === 404;
   return (

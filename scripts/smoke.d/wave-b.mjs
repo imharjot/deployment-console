@@ -71,6 +71,9 @@ export default async function waveBSmoke({ get, post, call, check, BASE }) {
   const id = saved.json.item?.id;
   check("saved: a log query is created", saved.status === 201 && typeof id === "string", saved.json.error ?? "");
   check("saved: a view pointing at another site is refused", (await post("/api/saved", { kind: "view", name: "x", payload: { path: "//evil.example", search: "" } })).status === 400);
+  const one = await post("/api/saved", { kind: "log-query", name: "smoke container", payload: { env: "production", services: ["billing/pdf"], query: "", minutes: 60 } });
+  check("saved: a log query of one container", one.status === 201, one.json.error ?? "");
+  if (one.json.item?.id) await call("DELETE", `/api/saved/${encodeURIComponent(one.json.item.id)}`);
   if (id) {
     check("saved: listed", ((await get("/api/saved?kind=log-query")).json.items ?? []).some((x) => x.id === id));
     check("saved: delete", (await call("DELETE", `/api/saved/${encodeURIComponent(id)}`)).status === 200 && (await get(`/api/saved/${encodeURIComponent(id)}`)).status === 404);

@@ -286,10 +286,16 @@ export interface Edge {
   kind: EdgeKind;
   label?: string; // "postgres:5432", "orders-dlq (redrive)", "/api/* → alb"
   evidence: string[]; // how we know: "event source mapping (enabled, batch 10)", "env ORDERS_QUEUE_URL", "security group sg-1 allows sg-2 on 5432"
-  confidence: "config" | "allowed" | "mentioned"; // read from AWS config > allowed by SG/IAM > a string mentions it
+  confidence: Confidence;
   routing?: Routing;
   observedAt?: number;
 }
+
+// How sure the console is of an edge, strongest first: read from AWS configuration; named by a setting and let in by a
+// security group or IAM policy; let in only; named only.
+export type Confidence = "config" | "confirmed" | "allowed" | "mentioned";
+export const CONFIDENCES: readonly Confidence[] = ["config", "confirmed", "allowed", "mentioned"];
+export const confidenceRank = (c: Confidence) => CONFIDENCES.indexOf(c); // 0 = strongest
 
 // What a provider hands the inventory.
 export interface Link {
@@ -440,6 +446,24 @@ export function keyRegion(key: string, home: string): string {
   if (suffix) return suffix;
   if (key.startsWith("arn:")) return key.split(":")[3] || home;
   return home;
+}
+
+// What the environment overview calls the same resource (its ?r= parameter: "service:api"), or undefined for what only
+// the map shows. The overview's keys never carry a region: its environment already says which one.
+const OVERVIEW_KEYS: [RegExp, (id: string) => string][] = [
+  [/^ecs:service\/[^/]+\/(.+)$/, (id) => `service:${id}`],
+  [/^elb:(.+)$/, () => "loadbalancer:alb"],
+  [/^rds:(.+)$/, (id) => `database:${id}`],
+  [/^elasticache:(.+)$/, (id) => `cache:${id}`],
+  [/^ec2:(.+)$/, (id) => `box:${id}`],
+];
+export function overviewKey(key: string): string | undefined {
+  const local = key.replace(REGION_SUFFIX, "");
+  for (const [re, of] of OVERVIEW_KEYS) {
+    const id = re.exec(local)?.[1];
+    if (id) return of(id);
+  }
+  return undefined;
 }
 
 // Notes people attach to any resource (src/lib/server/notes.ts, /api/notes). Plain text with line breaks; links are

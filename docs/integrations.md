@@ -35,20 +35,37 @@ Pick which events each notification integration receives, and from which environ
 
 | Event | When |
 |---|---|
-| Service down | a service or resource becomes DOWN |
-| Service degraded | … becomes DEGRADED |
-| Service recovered | … returns to UP after DOWN, DEGRADED or UNKNOWN |
+| Service down | a service or resource becomes DOWN. Once per problem, however often it goes back and forth before it is UP again |
+| Service degraded | … becomes DEGRADED; not after a *down* of the same problem |
+| Service recovered | … is UP again, whatever came between (a deployment, a failed read), with how long the problem lasted. Only to an integration that was told of the problem |
 | Console actions | anyone changes something through the console — restart, stop/start, switch revision, power, variable reveals and edits, create & scale — with who, why and the result |
 | CI failures | a GitHub Actions run fails on a watched repository |
 
-State changes and CI failures come from the background sync, which runs every `CONSOLE_SYNC_MINUTES` (5) while someone
-uses the console and pauses after 15 minutes with nobody signed in ([Configuration](configuration.md#environment-variables)).
-While it's paused these alerts wait: a CI failure is announced at the next sync, a state change only if it still holds
-then. Console actions are always sent at once.
+State changes are noticed by whatever reads an environment first: an open page (every 10 s) or the background sync, which
+runs every `CONSOLE_SYNC_MINUTES` (5) while someone uses the console. **After 15 minutes with nobody signed in, monitoring
+pauses and no alerts are sent** ([Configuration](configuration.md#environment-variables)): a CI failure is announced at
+the next sync, a state change only if it still holds then. The issues drawer says when monitoring was last paused.
+Console actions are always sent at once.
+
+What doesn't send an alert:
+
+- the first look at a resource (there is nothing to compare it with), and recovering from what it showed;
+- a deployment, also one that stops the old task before it starts the new one, unless nothing runs for 3 minutes or its
+  tasks fail to start or crash. The same goes for starting a stopped service, and for the load balancer in front of either;
+- a rollout that failed and was rolled back entirely between two background syncs: it is an
+  [issue](actions.md#states-and-issues). When it was noticed in time, the *recovered* that follows says what became of it;
+- something stopped on purpose: an open problem ends without a *recovered*;
+- a resource that can't be read (UNKNOWN). It shows at once, and counts as a change only when a second read fails too;
+- a firing CloudWatch alarm or failing requests. They are [issues](actions.md#states-and-issues); let the alarm notify
+  through its own SNS action.
+
+An open problem survives a restart of the console: it is not announced twice, and its recovery is.
 
 Delivery is fire-and-forget with a 5 s timeout and one retry. The same state change is sent at most once a minute per
-integration, so a flapping service doesn't flood a channel; every console action is sent. The last deliveries (and failures) are listed on the
-settings page.
+integration, so a flapping service doesn't flood a channel. One that comes back sooner waits for the end of that
+minute and is sent if it is still so. The last message says how the service is, except that a problem that eases from *down* to
+*degraded* sends nothing. Every console action is sent.
+The last deliveries (and failures) are listed on the settings page.
 
 ### Webhook payload
 
@@ -64,6 +81,8 @@ settings page.
   "env": "production", "envLabel": "Production", "protected": true,
   "key": "service:api", "name": "Public API", "state": "DOWN", "previous": "UP", "reasons": ["0/1 tasks running"] }
 ```
+
+`service.recovered` also carries `since`, when the problem began (ms).
 
 Verify the signature before trusting the body.
 
