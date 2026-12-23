@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { coverageText, keptText, quietText, widerHelps, windowText } from "./coverage.ts";
+import { coverageText, keptText, namesOf, quietText, widerHelps, windowText } from "./coverage.ts";
 
 const at = (s: string) => Date.parse(`2026-12-${s}Z`);
 const NOW = at("22T10:00:00");
@@ -32,13 +32,20 @@ test("the status line says what is covered and never claims more", () => {
 });
 
 test("quiet services are named with their last line", () => {
-  assert.equal(quietText([{ service: "worker", lastAt: at("22T07:00:00") }, { service: "api", container: "pdf" }], (x) => x, {}, NOW, "utc"), "worker: no lines, last one 07:00 UTC · api / pdf: no lines");
-  assert.equal(quietText([{ service: "worker", lastAt: at("22T07:00:00") }], (x) => x, { since: at("22T08:00:00") }, NOW, "utc"), "worker: no lines since 08:00 UTC, last one 07:00 UTC");
-  assert.equal(quietText([{ service: "worker", container: "worker", lastAt: NOW }], (x) => x, { filtered: true }, NOW, "utc"), "worker: no matching lines");
+  assert.equal(quietText([{ service: "worker", lastAt: at("22T07:00:00") }, { service: "api", container: "pdf" }], namesOf([]), {}, NOW, "utc"), "worker: no lines, last one 07:00 UTC · api / pdf: no lines");
+  assert.equal(quietText([{ service: "worker", lastAt: at("22T07:00:00") }], namesOf([]), { since: at("22T08:00:00") }, NOW, "utc"), "worker: no lines since 08:00 UTC, last one 07:00 UTC");
+  assert.equal(quietText([{ service: "worker", container: "worker", lastAt: NOW }], namesOf([]), { filtered: true }, NOW, "utc"), "worker: no matching lines");
+});
+
+test("a container named like its service is told apart from the service's other containers", () => {
+  const names = namesOf([{ id: "console", name: "Console", containers: [{ name: "console" }, { name: "mcp" }] }, { id: "api", name: "API", containers: [{ name: "api" }] }]);
+  const quiet = [{ service: "console", container: "console" }, { service: "console", container: "mcp" }, { service: "api", container: "api" }, { service: "gone", container: "gone" }];
+  assert.equal(quietText(quiet, names, {}, NOW, "utc"), "Console / console: no lines · Console / mcp: no lines · API: no lines · gone: no lines");
+  assert.match(keptText([{ service: "console", container: "console", days: 7, from: at("15T10:00:00") }], names, NOW, "utc")[0], /^Console \/ console keeps 7 days/);
 });
 
 test("a range that begins before what the log groups keep says so, and isn't widened further into nothing", () => {
-  const from = at("15T10:00:00"), name = (x: string) => x[0].toUpperCase() + x.slice(1);
+  const from = at("15T10:00:00"), name = namesOf(["billing", "api", "worker"].map((id) => ({ id, name: id[0].toUpperCase() + id.slice(1) })));
   const kept = [{ service: "billing", container: "billing", days: 7, from }, { service: "api", days: 7, from }, { service: "worker", days: 1, from: at("21T10:00:00") }];
   assert.deepEqual(keptText(kept, name, NOW, "utc"), ["Billing, Api keep 7 days of logs: nothing before 15 Dec 10:00 UTC", "Worker keeps 1 day of logs: nothing before 21 Dec 10:00 UTC"]);
   const two = kept.slice(0, 2), quiet = two.map(({ service, container }) => ({ service, container }));
