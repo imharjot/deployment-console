@@ -242,8 +242,8 @@ aws ecs create-service --cluster acme-tools --service-name deployment-console \
   --deployment-configuration 'deploymentCircuitBreaker={enable=true,rollback=true}'
 ```
 
-Run **exactly one task**. Action locks, notifications, sign-in rate limits and uptime history live in the process, so
-a second task would send duplicate notifications and couldn't see the first one's locks.
+Run **exactly one task**. Notifications, sign-in rate limits and caches live in the process, so a second task would send
+duplicate notifications. An upgrade is the exception: two run side by side for a minute or two (see [Upgrades](#upgrades)).
 
 After a minute or two the target turns healthy. `https://console.example.com` should show the setup page.
 
@@ -329,6 +329,18 @@ push a new image (step 1), register a new task-definition revision with it, and 
 ```bash
 aws ecs update-service --cluster acme-tools --service deployment-console --task-definition deployment-console
 ```
+
+**There is no outage** when the service keeps ECS's defaults, `minimumHealthyPercent=100` and `maximumPercent=200`, as the
+CloudFormation stack and the deploy workflow set them: the new task starts next to the old one, and the old one stops once
+the new one is healthy. With 0 and 100 the old one stops first, and the console is down for a minute or two. While both run:
+
+- a change is still made only once: its lock is in the database, and so are the leases of agent steps;
+- a service that goes down or recovers in just that minute can be reported twice, and sign-in attempts are counted by each
+  task;
+- the old version works on the tables the new one has migrated, so a migration may add tables and columns, never rename or
+  remove what the version before it uses.
+
+A second container in the same task overlaps with its own copy too: check that it can.
 
 Database migrations run on start. On SIGTERM the console stops accepting changes and lets the ones in flight finish
 (up to 25 seconds) before it exits: the image sets `NEXT_MANUAL_SIG_HANDLE=true` and the template's `stopTimeout` is 30
