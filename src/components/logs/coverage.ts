@@ -51,14 +51,22 @@ export function coverageText(c: Coverage, now = Date.now(), z?: Zone): string[] 
   return [total, ...(c.window ? [windowText(c.window, now, z)] : []), rest];
 }
 
-type NameOf = (id: string) => string;
-const whoOf = (q: { service: string; container?: string }, nameOf: NameOf) =>
-  q.container && q.container !== q.service ? `${nameOf(q.service)} / ${q.container}` : nameOf(q.service);
+export type NameOf = (service: string, container?: string) => string;
+
+// "Billing", or "Billing / pdf" for one of its containers. The container named like its service goes by the service's name
+// alone, unless the service has others: "Billing: no lines" beside lines of its second container would be untrue.
+export function namesOf(services: { id: string; name: string; containers?: { name: string }[] }[]): NameOf {
+  const of = new Map(services.map((s) => [s.id, s]));
+  return (service, container) => {
+    const s = of.get(service), name = s?.name ?? service;
+    return container && (container !== service || (s?.containers?.length ?? 0) > 1) ? `${name} / ${container}` : name;
+  };
+}
 
 // "Billing keeps 7 days of logs: nothing before 15 Dec 21:28 IST", one sentence per retention.
 export function keptText(kept: LogRetention[], nameOf: NameOf, now = Date.now(), z?: Zone): string[] {
   return [...groupBy(kept, (k) => k.days)].map(([days, list]) => {
-    const who = list.map((k) => whoOf(k, nameOf));
+    const who = list.map((k) => nameOf(k.service, k.container));
     return `${who.join(", ")} ${who.length === 1 ? "keeps" : "keep"} ${plural(days, "day")} of logs: nothing before ${asOf(list[0].from, now, z)}`;
   });
 }
@@ -74,5 +82,5 @@ export function widerHelps(wider: TimeRange, kept: LogRetention[] | undefined, q
 // have others. `since`: where Live's lines begin; a range is spoken of as a whole.
 export function quietText(quiet: LogPage["quiet"], nameOf: NameOf, o: { filtered?: boolean; since?: number }, now = Date.now(), z?: Zone): string {
   const none = o.filtered ? "no matching lines" : `no lines${o.since === undefined ? "" : ` since ${asOf(o.since, now, z)}`}`;
-  return quiet.map((q) => `${whoOf(q, nameOf)}: ${none}${q.lastAt && !o.filtered ? `, last one ${asOf(q.lastAt, now, z)}` : ""}`).join(" · ");
+  return quiet.map((q) => `${nameOf(q.service, q.container)}: ${none}${q.lastAt && !o.filtered ? `, last one ${asOf(q.lastAt, now, z)}` : ""}`).join(" · ");
 }

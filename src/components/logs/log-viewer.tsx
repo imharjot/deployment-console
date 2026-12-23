@@ -19,7 +19,7 @@ import type { LogContext } from "@/lib/types";
 import { TimeRangePicker } from "../time-range";
 import { Button, IconButton, Segmented, cx } from "../ui";
 import { AdvancedQuery } from "./advanced-query";
-import { coverageText, keptText, plural, quietText, widerHelps, windowText } from "./coverage";
+import { coverageText, keptText, type NameOf, namesOf, plural, quietText, widerHelps, windowText } from "./coverage";
 import { addTerm } from "./detail";
 import { ExportMenu } from "./export-menu";
 import { Facets } from "./facets";
@@ -80,7 +80,7 @@ export function LogViewer({ scope, services, view, onView, onServices, onOpenSav
 
   // ---------- services ----------
   const ids = useMemo(() => (scope.services ? chosenServices(scope.services, services) : []), [scope, services]);
-  const nameOf = useCallback((id: string) => services.find((s) => s.id === id)?.name ?? id, [services]);
+  const nameOf = useMemo(() => namesOf(services), [services]);
   // Colours follow the list of services, not the choice: leaving one out doesn't repaint the others.
   // One service that writes from several containers is told apart by those.
   const places = store.containers.length;
@@ -95,13 +95,13 @@ export function LogViewer({ scope, services, view, onView, onServices, onOpenSav
       };
     }
     const order = services.length ? services.map((s) => s.id) : ids;
-    const short = shortNames(ids.map(nameOf));
+    const short = shortNames(ids.map((id) => nameOf(id)));
     const of = new Map(ids.map((id, i) => [id, { name: short[i], color: colorOf(order, id) }]));
     return (source: number) => {
       const id = store.services[source] ?? "";
       const container = store.containers[source];
       // Two services that write to one place: "a, b".
-      return { ...(of.get(id) ?? { name: id, color: "var(--text-3)" }), title: [nameOf(id), container !== id && container].filter(Boolean).join(" / ") };
+      return { ...(of.get(id) ?? { name: id, color: "var(--text-3)" }), title: nameOf(id, container) };
     };
   }, [ids, services, store, places, nameOf]);
   const slow = useThrottled(version, 1_000);
@@ -348,7 +348,7 @@ function Status({ feed: { state, refresh }, live, services, filtered, broken, on
 }
 
 // What is missing or worth knowing, one line each: a source that failed, moments Live didn't catch, the reader's note.
-function Notices({ feed: { state }, live, filtered, nameOf, onRange }: { feed: Feed; live: boolean; filtered: boolean; nameOf(id: string): string; onRange(r: TimeRange): void }) {
+function Notices({ feed: { state }, live, filtered, nameOf, onRange }: { feed: Feed; live: boolean; filtered: boolean; nameOf: NameOf; onRange(r: TimeRange): void }) {
   const zone = useZone();
   const { problems, gaps, note, everyMs, quiet, kept, store, covered } = state;
   const row = "flex items-baseline gap-2 px-3 py-1";
@@ -388,7 +388,7 @@ function Head({ feed: { state, loadOlder, restore }, live, onRange }: { feed: Fe
 }
 
 // No line on screen: why, and the next step.
-function Nothing({ feed, view, broken, nameOf, onView, onClear }: { feed: Feed; view: LogView; broken?: string; nameOf(id: string): string; onView(v: Partial<LogView>): void; onClear(): void }) {
+function Nothing({ feed, view, broken, nameOf, onView, onClear }: { feed: Feed; view: LogView; broken?: string; nameOf: NameOf; onView(v: Partial<LogView>): void; onClear(): void }) {
   const zone = useZone();
   const { state } = feed;
   const { store, covered, window: w, phase } = state;

@@ -91,7 +91,11 @@ jobs:
         env:
           TASKDEF: ${{ steps.taskdef.outputs.arn }}
         run: |
-          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$TASKDEF" --query service.serviceName --output text
+          # The new task starts next to the old one, which stops once the new one answers: no outage (docs/deploy.md, Upgrades).
+          # Set here as well as in the stack, so a service created before the stack said so gets it with its next deploy.
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$TASKDEF" \
+            --deployment-configuration 'deploymentCircuitBreaker={enable=true,rollback=true},minimumHealthyPercent=100,maximumPercent=200' \
+            --query service.serviceName --output text
           aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
           # The circuit breaker rolls a failed rollout back; services-stable is then satisfied by the old revision.
           running=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --query 'services[0].taskDefinition' --output text)
